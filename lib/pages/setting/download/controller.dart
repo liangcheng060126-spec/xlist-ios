@@ -1,4 +1,7 @@
+import 'dart:async';
+import 'dart:io';
 import 'package:get/get.dart';
+import 'package:path/path.dart' as p;
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:adaptive_dialog/adaptive_dialog.dart';
@@ -8,16 +11,25 @@ import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:xlist/helper/index.dart';
 import 'package:xlist/models/index.dart';
 import 'package:xlist/services/index.dart';
-import 'package:xlist/storages/index.dart';
-import 'package:xlist/routes/app_pages.dart';
+import 'package:xlist/helper/local_media_playback.dart';
 import 'package:xlist/database/entity/index.dart';
+import 'package:xlist/helper/download_transfer.dart';
+import 'package:xlist/services/diagnostic_log.dart';
 
-class DownloadController extends GetxController {
+class DownloadController extends GetxController with WidgetsBindingObserver {
   final entities = <DownloadEntity>[].obs; // 下载列表
   final tasks = <DownloadTask>[].obs; // 任务列表
   final isFirstLoading = true.obs; // 是否是第一次加载
   final totalSize = 0.obs; // 总大小
-  final serverId = Get.find<UserStorage>().serverId.val.obs;
+  final transfers = <String, DownloadTransfer>{}.obs;
+  final _meter = DownloadTransferMeter();
+  final _clock = Stopwatch()..start();
+  final _versions = <String, int>{};
+  Timer? _timer;
+  StreamSubscription<DownloadUpdate>? _subscription;
+  bool _sampling = false;
+  bool _foreground = true;
+  int _ticks = 0;
 
   // ScrollController
   final ScrollController scrollController = ScrollController();
@@ -26,32 +38,117 @@ class DownloadController extends GetxController {
   void onInit() async {
     super.onInit();
 
-    // 加载完成
-    isFirstLoading.value = false;
-
-    // 绑定进度监听
-    DownloadService.to.bindBackgroundIsolate((id, status, progress) {
-      updateDownloadStatus(id, DownloadTaskStatus.fromInt(status), progress);
+    WidgetsBinding.instance.addObserver(this);
+    _subscription = DownloadService.to.updates.listen((event) {
+      if (!isClosed)
+        updateDownloadStatus(
+            event.id, DownloadTaskStatus.fromInt(event.status), event.progress);
     });
+    await sample(refreshTasks: true);
+    if (!isClosed) {
+      isFirstLoading.value = false;
+      if (_foreground) _startSampling();
+    }
+  }
 
-    // 监听下载状态
-    await FlutterDownloader.registerCallback(downloadCallback);
+  void _startSampling() {
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(seconds: 1),
+        (_) => sample(refreshTasks: ++_ticks % 3 == 0));
+  }
 
-    // 获取任务列表 & 翻转
-    final taskList = await FlutterDownloader.loadTasks() ?? [];
-    tasks.value = taskList.reversed.toList();
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _foreground = false;
+      _timer?.cancel();
+      _meter.reset();
+    } else if (state == AppLifecycleState.resumed && !isClosed) {
+      _foreground = true;
+      sample(refreshTasks: true);
+      _startSampling();
+    }
+  }
 
-    // 获取下载列表
-    entities.value =
-        await DatabaseService.to.database.downloadDao.findAllDownload();
+  String filePath(DownloadTask task, DownloadEntity entity) =>
+      p.join(task.savedDir, task.filename ?? entity.name);
 
-    // 总大小
-    resetTotalSize();
+  DownloadTransfer transferFor(DownloadTask task, DownloadEntity entity) =>
+      transfers[task.taskId] ??
+      DownloadTransfer(
+          status: task.status,
+          progress: task.progress,
+          totalBytes: entity.size);
+
+  Future<void> sample({bool refreshTasks = false}) async {
+    if (_sampling || isClosed || !_foreground) return;
+    _sampling = true;
+    try {
+      if (refreshTasks) {
+        final versions = Map<String, int>.from(_versions);
+        final loaded = await FlutterDownloader.loadTasks() ?? [];
+        final stored =
+            await DatabaseService.to.database.downloadDao.findAllDownload();
+        if (isClosed || !_foreground) return;
+        final current = {for (final task in tasks) task.taskId: task};
+        entities.assignAll(stored);
+        final ids = stored.map((e) => e.taskId).toSet();
+        tasks.assignAll(loaded.reversed
+            .where((t) => ids.contains(t.taskId))
+            .map((task) => _versions[task.taskId] != versions[task.taskId] &&
+                    current.containsKey(task.taskId)
+                ? current[task.taskId]!
+                : task));
+      }
+      final byId = {for (final entity in entities) entity.taskId: entity};
+      final snapshot = tasks.toList();
+      final next = <String, DownloadTransfer>{};
+      for (final task in snapshot) {
+        final entity = byId[task.taskId];
+        if (entity == null) continue;
+        int? bytes;
+        try {
+          final file = File(filePath(task, entity));
+          bytes = await file.exists() ? await file.length() : 0;
+        } on FileSystemException {
+          bytes = null;
+        }
+        if (isClosed || !_foreground) return;
+        final latest = tasks.firstWhereOrNull((t) => t.taskId == task.taskId);
+        if (latest == null) continue;
+        next[task.taskId] = _meter.sample(
+            id: task.taskId,
+            status: latest.status,
+            progress: latest.progress,
+            totalBytes: entity.size,
+            receivedBytes: bytes,
+            timestampMicros: _clock.elapsedMicroseconds);
+      }
+      if (isClosed) return;
+      transfers.assignAll(next);
+      _meter.retain(next.keys.toSet());
+      resetTotalSize();
+      if (refreshTasks)
+        DiagnosticLog.instance.record('downloads.snapshot', {
+          'tasks': tasks.length,
+          'running':
+              tasks.where((t) => t.status == DownloadTaskStatus.running).length,
+          'received_bytes': totalSize.value,
+          'bytes_per_second': transfers.values
+              .fold<double>(0, (sum, t) => sum + (t.bytesPerSecond ?? 0)),
+        });
+    } catch (error, stack) {
+      DiagnosticLog.instance.error('downloads.sample_error', error, stack);
+    } finally {
+      _sampling = false;
+    }
   }
 
   /// 重新获取总大小
   void resetTotalSize() {
-    totalSize.value = entities.fold<int>(0, (sum, e) => sum + e.size);
+    totalSize.value =
+        transfers.values.fold<int>(0, (sum, t) => sum + (t.receivedBytes ?? 0));
   }
 
   /// 更新下载状态
@@ -64,6 +161,8 @@ class DownloadController extends GetxController {
     int progress,
   ) {
     final index = tasks.indexWhere((t) => t.taskId == id);
+    if (index < 0) return;
+    _versions[id] = (_versions[id] ?? 0) + 1;
     final task = tasks[index];
     tasks[index] = DownloadTask(
       taskId: id,
@@ -78,6 +177,16 @@ class DownloadController extends GetxController {
 
     // 刷新数据
     tasks.refresh();
+    final transfer = transfers[id];
+    if (transfer != null)
+      transfers[id] = DownloadTransfer(
+          status: status,
+          progress: progress,
+          totalBytes: transfer.totalBytes,
+          receivedBytes: transfer.receivedBytes,
+          bytesPerSecond: status == DownloadTaskStatus.running
+              ? transfer.bytesPerSecond
+              : null);
   }
 
   /// 打开文件
@@ -90,12 +199,17 @@ class DownloadController extends GetxController {
     }
 
     // 允许播放的视频 & 音频
+    if (!await File(filePath(task, entity)).exists()) {
+      SmartDialog.showToast('本地文件不存在，可能已移动或删除');
+      return;
+    }
+
     final _arguments = {
       'name': entity.name,
       'path': entity.path,
       'serverId': entity.serverId,
       'downloadId': entity.id,
-      'file': '${task.savedDir}/${entity.name}',
+      'file': filePath(task, entity),
       'objects': [
         ObjectModel.fromJson({
           'name': entity.name,
@@ -107,33 +221,40 @@ class DownloadController extends GetxController {
     };
 
     if (PreviewHelper.isVideo(entity.name)) {
-      Get.toNamed(Routes.VIDEO_PLAYER, arguments: _arguments);
+      await LocalMediaPlayback.openDownloaded(
+          video: true, arguments: _arguments);
       return;
     }
 
     if (PreviewHelper.isAudio(entity.name)) {
-      Get.toNamed(Routes.AUDIO_PLAYER, arguments: _arguments);
+      await LocalMediaPlayback.openDownloaded(
+          video: false, arguments: _arguments);
       return;
     }
 
     // 打开文件
     if (!await FlutterDownloader.open(taskId: task.taskId)) {
-      Share.shareXFiles([XFile('${task.savedDir}/${entity.name}')]);
+      Share.shareXFiles([XFile(filePath(task, entity))]);
     }
   }
 
   /// 恢复下载
   /// [id] 下载 id
   /// [taskId] 任务 id
-  void resume(int id, String taskId) async {
+  Future<void> resume(int id, String taskId) async {
+    // Keep metadata before awaiting native resume: periodic reconciliation can
+    // temporarily remove the old task ID once native has replaced it.
+    final task = tasks.firstWhereOrNull((t) => t.taskId == taskId);
+    final entity = entities.firstWhereOrNull((e) => e.id == id);
+    if (task == null || entity == null) return;
     final newTaskId = await FlutterDownloader.resume(taskId: taskId);
+    if (newTaskId == null || isClosed) return;
 
     // 更新任务
     final index = tasks.indexWhere((t) => t.taskId == taskId);
-    final task = tasks[index];
-    tasks[index] = DownloadTask(
-      taskId: newTaskId!,
-      status: task.status,
+    final updatedTask = DownloadTask(
+      taskId: newTaskId,
+      status: DownloadTaskStatus.enqueued,
       progress: task.progress,
       url: task.url,
       filename: task.filename,
@@ -141,11 +262,15 @@ class DownloadController extends GetxController {
       timeCreated: task.timeCreated,
       allowCellular: task.allowCellular,
     );
+    if (index < 0) {
+      tasks.insert(0, updatedTask);
+    } else {
+      tasks[index] = updatedTask;
+    }
 
     // 更新数据库
     final downloadIndex = entities.indexWhere((e) => e.id == id);
-    final entity = entities[downloadIndex];
-    entities[downloadIndex] = DownloadEntity(
+    final updatedEntity = DownloadEntity(
       id: id,
       taskId: newTaskId,
       serverId: entity.serverId,
@@ -154,9 +279,17 @@ class DownloadController extends GetxController {
       name: entity.name,
       size: entity.size,
     );
+    if (downloadIndex < 0) {
+      entities.add(updatedEntity);
+    } else {
+      entities[downloadIndex] = updatedEntity;
+    }
     await DatabaseService.to.database.downloadDao.updateDownload(
-      entities[downloadIndex],
+      updatedEntity,
     );
+    transfers.remove(taskId);
+    _versions[newTaskId] = (_versions[newTaskId] ?? 0) + 1;
+    await sample(refreshTasks: true);
   }
 
   /// 删除下载
@@ -178,6 +311,7 @@ class DownloadController extends GetxController {
     await FlutterDownloader.remove(taskId: taskId, shouldDeleteContent: true);
     entities.removeWhere((element) => element.id == id);
     tasks.removeWhere((element) => element.taskId == taskId);
+    transfers.remove(taskId);
     resetTotalSize();
 
     SmartDialog.dismiss();
@@ -186,7 +320,11 @@ class DownloadController extends GetxController {
 
   @override
   void onClose() {
-    DownloadService.to.unbindBackgroundIsolate();
+    _timer?.cancel();
+    _subscription?.cancel();
+    _clock.stop();
+    WidgetsBinding.instance.removeObserver(this);
+    scrollController.dispose();
     super.onClose();
   }
 }

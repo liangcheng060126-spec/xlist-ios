@@ -7,6 +7,8 @@ import 'package:get/get_instance/src/extension_instance.dart';
 
 import 'package:xlist/helper/index.dart';
 import 'package:xlist/storages/index.dart';
+import 'package:xlist/helper/media_request.dart';
+import 'package:xlist/services/diagnostic_log.dart';
 
 // Dio
 class DioService extends GetxService {
@@ -18,10 +20,10 @@ class DioService extends GetxService {
   Map<String, String> defaultHeaders = {}; // 默认请求头
 
   // 连接超时时间
-  static const Duration CONNECT_TIMEOUT = Duration(seconds: 10 * 1000);
+  static const Duration CONNECT_TIMEOUT = Duration(seconds: 10);
 
   // 响应超时时间 5 min
-  static const Duration RECEIVE_TIMEOUT = Duration(seconds: 300 * 1000);
+  static const Duration RECEIVE_TIMEOUT = Duration(minutes: 5);
 
   // Init
   Future<DioService> init() async {
@@ -54,16 +56,32 @@ class DioService extends GetxService {
 class DioInterceptors extends Interceptor {
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
-    final token = Get.find<UserStorage>().token.val;
-    options.headers.addAll(
-      Map.from(DioService.to.defaultHeaders)
-        ..addAll({HttpHeaders.authorizationHeader: token}),
-    );
+    options.extra['diagnostic_started'] = DateTime.now().millisecondsSinceEpoch;
+    final user = Get.find<UserStorage>();
+    // Explicit media headers (for example Baidu's UA) take precedence.
+    for (final entry in DioService.to.defaultHeaders.entries) {
+      if (!options.headers.keys
+          .any((key) => key.toLowerCase() == entry.key.toLowerCase())) {
+        options.headers[entry.key] = entry.value;
+      }
+    }
+    final server = Uri.tryParse(user.serverUrl.val);
+    if (server != null &&
+        MediaRequest.sameOrigin(options.uri, server) &&
+        !options.uri.path.endsWith('/api/auth/login') &&
+        user.token.val.isNotEmpty) {
+      options.headers[HttpHeaders.authorizationHeader] = user.token.val;
+    }
     return super.onRequest(options, handler);
   }
 
   @override
   void onResponse(Response response, ResponseInterceptorHandler handler) {
+    _log(response.requestOptions,
+        status: response.statusCode,
+        code: response.data is Map && response.data['code'] is num
+            ? response.data['code'] as num
+            : null);
     // 错误处理
     if (response.data == null) {
       response.data = {'message': '您的网络不太好, 请刷新页面重试吧', 'code': -1};
@@ -75,6 +93,30 @@ class DioInterceptors extends Interceptor {
 
   @override
   void onError(DioError err, ErrorInterceptorHandler handler) {
+    _log(err.requestOptions,
+        status: err.response?.statusCode, error: err.type.name);
     return super.onError(err, handler);
+  }
+
+  void _log(RequestOptions options, {int? status, num? code, String? error}) {
+    final started = options.extra['diagnostic_started'];
+    final path = options.uri.path;
+    // Only fixed API names, never hosts, queries, headers or request/response bodies.
+    const apis = {
+      '/api/fs/list',
+      '/api/fs/get',
+      '/api/fs/dirs',
+      '/api/auth/login',
+      '/api/me'
+    };
+    DiagnosticLog.instance.record('http.complete', {
+      'api': apis.contains(path) ? path : '[other]',
+      'method': options.method,
+      'status': status,
+      'code': code,
+      'error': error,
+      if (started is int)
+        'elapsed_ms': DateTime.now().millisecondsSinceEpoch - started,
+    });
   }
 }

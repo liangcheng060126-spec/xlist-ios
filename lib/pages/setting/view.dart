@@ -1,3 +1,13 @@
+import 'package:xlist/pages/setting/lan_library_page.dart';
+import 'package:xlist/pages/setting/cache_storage_page.dart';
+import 'package:xlist/pages/setting/gesture_page.dart';
+import 'package:xlist/pages/setting/diagnostic_log_page.dart';
+import 'package:xlist/pages/setting/navigation_page.dart';
+import 'package:xlist/pages/setting/proxy_page.dart';
+import 'package:xlist/pages/setting/lan_share_page.dart';
+import 'package:xlist/services/proxy_service.dart';
+import 'package:xlist/pages/setting/hidden_folders_page.dart';
+import 'package:xlist/pages/local_files/view.dart';
 import 'package:get/get.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
@@ -12,19 +22,25 @@ import 'package:xlist/pages/setting/index.dart';
 import 'package:xlist/pages/homepage/index.dart';
 
 class SettingPage extends GetView<SettingController> {
-  const SettingPage({Key? key}) : super(key: key);
+  const SettingPage({Key? key, this.embedded = false}) : super(key: key);
+  final bool embedded;
 
   // NavigationBar
   CupertinoNavigationBar _buildNavigationBar() {
     return CupertinoNavigationBar(
       backgroundColor: CommonUtils.backgroundColor,
       border: Border.all(width: 0, color: Colors.transparent),
-      leading: CupertinoButton(
-        padding: EdgeInsets.zero,
-        alignment: Alignment.centerLeft,
-        child: Icon(FontAwesomeIcons.xmark, size: CommonUtils.navIconSize),
-        onPressed: () => Get.back(),
-      ),
+      transitionBetweenRoutes: !embedded,
+      automaticallyImplyLeading: !embedded,
+      leading: embedded
+          ? null
+          : CupertinoButton(
+              padding: EdgeInsets.zero,
+              alignment: Alignment.centerLeft,
+              child:
+                  Icon(FontAwesomeIcons.xmark, size: CommonUtils.navIconSize),
+              onPressed: () => Get.back(),
+            ),
       middle: Text('setting'.tr),
     );
   }
@@ -95,6 +111,34 @@ class SettingPage extends GetView<SettingController> {
 
     final mediaPreview = [
       _buildListTile(
+          title: '手势设置',
+          icon: Icons.swipe_rounded,
+          onTap: () => Get.to(() => const GestureSettingsPage())),
+      _buildListTile(
+          title: '本地缩略图缓存',
+          icon: Icons.storage_rounded,
+          onTap: () => Get.to(() => const CacheStoragePage())),
+      _buildListTile(
+          title: '局域网目录缩略图缓存',
+          icon: Icons.folder_copy_outlined,
+          onTap: () => showCupertinoDialog<void>(
+              context: Get.context!,
+              builder: (context) => CupertinoAlertDialog(
+                      title: const Text('局域网目录缩略图缓存'),
+                      content: const Text(
+                          '仅对局域网服务器的 Local 本地挂载生效。开启后在视频所在目录创建 .xlist-thumbnails 隐藏缓存文件夹，复用已生成的视频封面。公网与网盘挂载不写入；需目录写入权限，失败时继续使用手机缓存。关闭不会删除已有缓存。'),
+                      actions: [
+                        CupertinoDialogAction(
+                            onPressed: () => Navigator.pop(context),
+                            child: const Text('知道了'))
+                      ])),
+          trailing: Obx(() => CupertinoSwitch(
+              value: controller.lanThumbnailStore.value,
+              onChanged: (value) {
+                controller.lanThumbnailStore.value = value;
+                Get.find<PreferencesStorage>().lanThumbnailStore.val = value;
+              }))),
+      _buildListTile(
         title: 'setting_preview_image'.tr,
         icon: Icons.perm_media_rounded,
         trailing: Obx(
@@ -135,7 +179,12 @@ class SettingPage extends GetView<SettingController> {
                       title: 'server'.tr,
                       icon: Icons.cloud,
                       additionalInfo: controller.serverInfo.value.username,
-                      onTap: () => Get.toNamed(Routes.SETTING_SERVER),
+                      onTap: () => embedded &&
+                              Get.find<HomepageController>()
+                                  .navigationTabs
+                                  .contains(1)
+                          ? Get.find<HomepageController>().tabIndex.value = 1
+                          : Get.toNamed(Routes.SETTING_SERVER),
                     ),
                     _buildListTile(
                       title: 'setting_theme'.tr,
@@ -144,6 +193,38 @@ class SettingPage extends GetView<SettingController> {
                       onTap: () => controller.changeTheme(),
                     ),
                     ...favorite,
+                    Obx(() => _buildListTile(
+                          title: '内置代理',
+                          icon: Icons.vpn_key_outlined,
+                          additionalInfo:
+                              ProxyService.to.enabled ? '已开启' : '已关闭',
+                          onTap: () => Get.to(() => const ProxySettingsPage()),
+                        )),
+                    _buildListTile(
+                      title: '局域网网页端',
+                      icon: Icons.devices_rounded,
+                      onTap: () => Get.to(() => const LanLibraryPage()),
+                    ),
+                    _buildListTile(
+                      title: '局域网分享',
+                      icon: Icons.connected_tv_rounded,
+                      onTap: () => Get.to(() => const LanSharePage()),
+                    ),
+                    _buildListTile(
+                      title: '本地文件',
+                      icon: Icons.phone_android_rounded,
+                      onTap: () => Get.to(() => const LocalFilesPage()),
+                    ),
+                    _buildListTile(
+                      title: '隐藏的文件夹',
+                      icon: Icons.folder_off_outlined,
+                      onTap: () => Get.to(() => const HiddenFoldersPage()),
+                    ),
+                    _buildListTile(
+                      title: '自定义导航栏',
+                      icon: Icons.dashboard_customize_outlined,
+                      onTap: () => Get.to(() => const NavigationSettingsPage()),
+                    ),
                     ...recent,
                     _buildListTile(
                       title: 'download_manager'.tr,
@@ -212,7 +293,7 @@ class SettingPage extends GetView<SettingController> {
                   ),
                   ...mediaPreview,
                   _buildListTile(
-                    title: 'setting_background_playback'.tr,
+                    title: '音频后台播放',
                     icon: Icons.personal_video_rounded,
                     trailing: Obx(
                       () => CupertinoSwitch(
@@ -239,6 +320,11 @@ class SettingPage extends GetView<SettingController> {
                       Uri.parse(
                           'mailto:hello@gaozihang.com?subject=${'app_name'.tr}, v${controller.version.value}}'),
                     ),
+                  ),
+                  _buildListTile(
+                    title: '诊断日志',
+                    icon: Icons.bug_report_outlined,
+                    onTap: () => Get.to(() => const DiagnosticLogPage()),
                   ),
                   _buildListTile(
                     title: 'setting_review'.tr,

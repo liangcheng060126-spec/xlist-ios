@@ -14,6 +14,7 @@ const List<dynamic> kSupportPreviewImageTypes = [
 
 // 支持预览的视频类型
 const List<dynamic> kSupportPreviewVideoTypes = [
+  'iso',
   'mp4',
   'mkv',
   'avi',

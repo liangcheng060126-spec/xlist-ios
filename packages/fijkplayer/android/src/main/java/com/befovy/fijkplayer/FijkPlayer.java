@@ -159,7 +159,7 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler, IjkEventList
             return mSurfaceTextureEntry.id();
         else {
             Log.e("FIJKPLAYER", "setup surface, null SurfaceTextureEntry");
-            return 0;
+            return -1;
         }
     }
 

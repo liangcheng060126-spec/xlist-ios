@@ -157,7 +157,7 @@ const Map<String, String> zh_Hans = {
   'setting_favorite_empty': '没有收藏数据',
   'setting_favorite_description': '左滑可以删除收藏',
   'setting_server_new': '新建',
-  'setting_server_title': '左滑可以切换和删除服务器',
+  'setting_server_title': '左滑可以导出、切换和删除服务器',
   'setting_upgrade': '了解更多',
   'setting_upgraded': '已升级',
   'setting_premium_buy': '立即购买',
@@ -186,4 +186,6 @@ const Map<String, String> zh_Hans = {
 
   // 暂无数据
   'no_data': '暂无数据',
+  'video_retry_software': '改用软件解码重试',
+  'video_retry_hardware': '改用硬件解码重试',
 };

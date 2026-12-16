@@ -177,6 +177,7 @@ class FijkView extends StatefulWidget {
 
 class _FijkViewState extends State<FijkView> {
   int _textureId = -1;
+  bool _settingUpTexture = false;
   double _vWidth = -1;
   double _vHeight = -1;
   bool _fullScreen = false;
@@ -198,22 +199,23 @@ class _FijkViewState extends State<FijkView> {
 
   Future<void> _nativeSetup() async {
     if (widget.player.value.prepared) {
-      _setupTexture();
+      await _setupTexture();
     }
-    paramNotifier.value = paramNotifier.value + 1;
+    if (mounted) paramNotifier.value = paramNotifier.value + 1;
   }
 
-  void _setupTexture() async {
-    final int? vid = await widget.player.setupSurface();
-    if (vid == null) {
-      FijkLog.e("failed to set surface");
-      return;
-    }
-    FijkLog.i("view setup, vid:" + vid.toString());
-    if (mounted) {
-      setState(() {
-        _textureId = vid;
-      });
+  Future<void> _setupTexture() async {
+    if (_settingUpTexture || !mounted) return;
+    _settingUpTexture = true;
+    try {
+      final int? vid = await widget.player.setupSurface();
+      if (vid == null || vid < 0) {
+        FijkLog.e("failed to set surface");
+        return;
+      }
+      if (mounted) setState(() { _textureId = vid; });
+    } finally {
+      _settingUpTexture = false;
     }
   }
 
@@ -525,8 +527,8 @@ class __InnerFijkViewState extends State<_InnerFijkView> {
   }
 
   Widget buildTexture() {
-    Widget tex = _textureId > 0 ? Texture(textureId: _textureId) : Container();
-    if (_degree != 0 && _textureId > 0) {
+    Widget tex = _textureId >= 0 ? Texture(textureId: _textureId) : Container();
+    if (_degree != 0 && _textureId >= 0) {
       return RotatedBox(
         quarterTurns: _degree ~/ 90,
         child: tex,
@@ -539,7 +541,7 @@ class __InnerFijkViewState extends State<_InnerFijkView> {
   void dispose() {
     super.dispose();
     fView.player.removeListener(_fijkValueListener);
-    widget.fijkViewState.paramNotifier.removeListener(_fijkValueListener);
+    widget.fijkViewState.paramNotifier.removeListener(_voidValueListener);
   }
 
   @override

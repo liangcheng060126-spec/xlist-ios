@@ -3,6 +3,7 @@ import 'dart:async';
 
 import 'package:get/get.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:fijkplayer/fijkplayer.dart';
@@ -10,6 +11,8 @@ import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:subtitle_wrapper_package/subtitle_wrapper_package.dart';
 
 import 'package:xlist/common/index.dart';
+import 'package:xlist/helper/playback_gestures.dart';
+import 'package:xlist/storages/preferences_storage.dart';
 import 'package:xlist/services/index.dart';
 import 'package:xlist/helper/fijk_helper.dart';
 import 'package:xlist/pages/video_player/index.dart';
@@ -31,6 +34,8 @@ class FijkDefaultPanel extends StatefulWidget {
   final List<Map<String, String>> timedTextTracks;
   final bool showPlaylist;
   final bool showTimedText;
+  final Future<bool> Function(int)? onSwitchVideo;
+  final Future<void> Function(Rect?)? onEnterPip;
 
   const FijkDefaultPanel({
     required this.player,
@@ -42,6 +47,8 @@ class FijkDefaultPanel extends StatefulWidget {
     required this.subtitleNameList,
     required this.audioTracks,
     required this.timedTextTracks,
+    this.onSwitchVideo,
+    this.onEnterPip,
     this.showPlaylist = false,
     this.showTimedText = true,
   });
@@ -71,6 +78,7 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
 
   AnimationController? _animationController;
   Animation<Offset>? _animation;
+  Timer? _drawerOpenTimer;
 
   @override
   void initState() {
@@ -99,6 +107,7 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
     _fijkValueListener();
     player.addListener(_fijkValueListener);
     _currentPosSubs = player.onCurrentPosUpdate.listen((v) {
+      if (!mounted) return;
       setState(() {
         _currentPos = v;
       });
@@ -108,13 +117,16 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
   @override
   void dispose() {
     _currentPosSubs?.cancel();
+    _drawerOpenTimer?.cancel();
     _animationController!.dispose();
+    _animationController = null;
     player.removeListener(_fijkValueListener);
     super.dispose();
   }
 
   // 获得播放器状态
-  void _fijkValueListener() async {
+  void _fijkValueListener() {
+    if (!mounted) return;
     FijkValue value = player.value;
 
     if (value.duration.inMilliseconds > 0 && !_isPlaying) {
@@ -130,38 +142,53 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
 
   // 切换字幕列表显示状态
   void changeSubtitleDrawerState(bool state) {
+    if (!mounted) return;
     if (state) {
       setState(() {
         _subtitleDrawerState = state;
       });
     }
-    Future.delayed(Duration(milliseconds: 100), () {
-      _animationController?.forward();
-    });
+    _scheduleDrawerOpen();
   }
 
   // 切换音轨列表显示状态
   void changeAudioDrawerState(bool state) {
+    if (!mounted) return;
     if (state) {
       setState(() {
         _audioDrawerState = state;
       });
     }
-    Future.delayed(Duration(milliseconds: 100), () {
-      _animationController?.forward();
-    });
+    _scheduleDrawerOpen();
   }
 
   // 切换播放列表显示状态
   void changePlaylistDrawerState(bool state) {
+    if (!mounted) return;
     if (state) {
       setState(() {
         _playlistDrawerState = state;
       });
     }
-    Future.delayed(Duration(milliseconds: 100), () {
-      _animationController?.forward();
+    _scheduleDrawerOpen();
+  }
+
+  void _scheduleDrawerOpen() {
+    _drawerOpenTimer?.cancel();
+    _drawerOpenTimer = Timer(const Duration(milliseconds: 100), () {
+      if (mounted) _animationController?.forward();
     });
+  }
+
+  Future<bool> _reverseDrawer() async {
+    _drawerOpenTimer?.cancel();
+    if (!mounted) return false;
+    try {
+      await _animationController!.reverse().orCancel;
+      return mounted;
+    } on TickerCanceled {
+      return false;
+    }
   }
 
   // 抽屉列表
@@ -173,7 +200,7 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
           Expanded(
             child: GestureDetector(
               onTap: () async {
-                await _animationController!.reverse();
+                if (!await _reverseDrawer()) return;
                 setState(() {
                   _subtitleDrawerState = false;
                   _audioDrawerState = false;
@@ -198,7 +225,7 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
                       IconButton(
                         icon: Icon(Icons.close),
                         onPressed: () async {
-                          await _animationController!.reverse();
+                          if (!await _reverseDrawer()) return;
                           setState(() {
                             _subtitleDrawerState = false;
                             _audioDrawerState = false;
@@ -263,11 +290,9 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
             final value = _subtitleList[index]['key'];
             final videoPlayerController = Get.find<VideoPlayerController>();
             videoPlayerController.changeSubtitle(value: value);
-            await _animationController!.reverse();
-            Future.delayed(Duration(milliseconds: 500), () async {
-              setState(() {
-                _subtitleDrawerState = false;
-              });
+            if (!await _reverseDrawer()) return;
+            setState(() {
+              _subtitleDrawerState = false;
             });
           },
         );
@@ -311,11 +336,9 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
             final value = _audioList[index]['key'];
             final videoPlayerController = Get.find<VideoPlayerController>();
             videoPlayerController.changeAudioTrack(value: value);
-            await _animationController!.reverse();
-            Future.delayed(Duration(milliseconds: 500), () async {
-              setState(() {
-                _audioDrawerState = false;
-              });
+            if (!await _reverseDrawer()) return;
+            setState(() {
+              _audioDrawerState = false;
             });
           },
         );
@@ -404,6 +427,8 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
           playerTitle: widget.playerTitle,
           viewSize: widget.viewSize,
           showNextEpisodeBtn: widget.showPlaylist,
+          onSwitchVideo: widget.onSwitchVideo,
+          onEnterPip: widget.onEnterPip,
           showSubtitleDrawerBtn: widget.subtitleNameList.isNotEmpty ||
               widget.timedTextTracks.isNotEmpty,
           showAudioDrawerBtn: widget.audioTracks.length > 1,
@@ -433,6 +458,8 @@ class _buildGestureDetector extends StatefulWidget {
   final Rect texturePos;
   final String playerTitle;
   final bool showNextEpisodeBtn;
+  final Future<bool> Function(int)? onSwitchVideo;
+  final Future<void> Function(Rect?)? onEnterPip;
   final bool showSubtitleDrawerBtn;
   final bool showAudioDrawerBtn;
   final bool showPlaylistDrawerBtn;
@@ -443,6 +470,8 @@ class _buildGestureDetector extends StatefulWidget {
   _buildGestureDetector({
     Key? key,
     this.playerTitle = "",
+    this.onSwitchVideo,
+    this.onEnterPip,
     required this.player,
     required this.viewSize,
     required this.texturePos,
@@ -461,6 +490,56 @@ class _buildGestureDetector extends StatefulWidget {
 
 class _buildGestureDetectorState extends State<_buildGestureDetector> {
   FijkPlayer get player => widget.player;
+
+  PlaybackGestures get _gestureConfig => Get.isRegistered<PreferencesStorage>()
+      ? PlaybackGestures.decode(
+          Get.find<PreferencesStorage>().playbackGestures.val)
+      : const PlaybackGestures();
+  PlaybackGestures _activeConfig = const PlaybackGestures();
+  PlaybackGestureAction _verticalAction = PlaybackGestureAction.none;
+  Offset? _verticalDown;
+  double _verticalDistance = 0, _verticalInitial = 0;
+  bool _pointerCancelled = false;
+  bool _verticalActive = false, _switchingVideo = false, _writingLevel = false;
+  int _verticalGeneration = 0;
+  double? _pendingLevel;
+  PlaybackGestureAction _pendingAction = PlaybackGestureAction.none;
+  String _gestureHint = '';
+  Timer? _gestureHintTimer;
+  Function? _stopGestureListener;
+
+  void _hint(String message) {
+    if (!mounted) return;
+    _gestureHintTimer?.cancel();
+    setState(() => _gestureHint = message);
+    _gestureHintTimer = Timer(const Duration(milliseconds: 1200), () {
+      if (mounted) setState(() => _gestureHint = '');
+    });
+  }
+
+  Future<void> _writeLevel(double value) async {
+    _pendingLevel = value;
+    _pendingAction = _verticalAction;
+    if (_writingLevel) return;
+    _writingLevel = true;
+    try {
+      while (mounted && _pendingLevel != null) {
+        final level = _pendingLevel!;
+        final action = _pendingAction;
+        _pendingLevel = null;
+        if (action == PlaybackGestureAction.volume) {
+          await FijkVolume.setVol(level);
+        } else {
+          await FijkPlugin.setScreenBrightness(level);
+        }
+      }
+    } catch (_) {
+      _pendingLevel = null;
+      _hint('暂时无法调整，请重试');
+    } finally {
+      _writingLevel = false;
+    }
+  }
 
   Duration _duration = Duration();
   Duration _currentPos = Duration();
@@ -494,6 +573,7 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
   StreamSubscription? _bufferingSubs;
 
   Timer? _hideTimer;
+  Timer? _playbackStateTimer;
   bool _hideStuff = true;
 
   bool _hideSpeedStu = true;
@@ -533,13 +613,19 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
 
   @override
   void dispose() {
-    super.dispose();
     _hideTimer?.cancel();
+    _playbackStateTimer?.cancel();
 
     player.removeListener(_playerValueChanged);
     _currentPosSubs?.cancel();
     _bufferPosSubs?.cancel();
     _bufferingSubs?.cancel();
+    _verticalGeneration++;
+    _verticalActive = false;
+    _pendingLevel = null;
+    _gestureHintTimer?.cancel();
+    _stopGestureListener?.call();
+    super.dispose();
   }
 
   @override
@@ -547,6 +633,15 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
     super.initState();
 
     initEvent();
+    if (Get.isRegistered<PreferencesStorage>()) {
+      _stopGestureListener =
+          Get.find<PreferencesStorage>().listenPlaybackGestures((_) {
+        if (mounted) {
+          _cancelVerticalDrag();
+          setState(() {});
+        }
+      });
+    }
 
     player.addListener(_playerValueChanged);
 
@@ -568,9 +663,11 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
 
     final audioHandler = PlayerNotificationService.to.audioHandler;
     _bufferingSubs = player.onBufferStateUpdate.listen((v) {
+      if (!mounted) return;
       if (_prepared) {
-        Future.delayed(Duration(milliseconds: 1000), () {
-          audioHandler.updatePlaybackState(player);
+        _playbackStateTimer?.cancel();
+        _playbackStateTimer = Timer(const Duration(seconds: 1), () {
+          if (mounted) audioHandler.updatePlaybackState(player);
         });
       }
 
@@ -688,72 +785,93 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
     });
   }
 
-  _onVerticalDragStart(detills) async {
-    double clientW = widget.viewSize.width;
-    double curTouchPosX = detills.globalPosition.dx;
-
-    setState(() {
-      // 更新位置
-      updatePrevDy = detills.globalPosition.dy;
-      // 是否左边
-      isDargVerLeft = (curTouchPosX > (clientW / 2)) ? false : true;
-    });
-    // 大于 右边 音量 ， 小于 左边 亮度
-    if (!isDargVerLeft!) {
-      // 音量
-      await FijkVolume.getVol().then((double v) {
-        varTouchInitSuc = true;
-        setState(() {
-          updateDargVarVal = v;
-        });
-      });
-    } else {
-      // 亮度
-      await FijkPlugin.screenBrightness().then((double v) {
-        varTouchInitSuc = true;
-        setState(() {
-          updateDargVarVal = v;
-        });
-      });
+  void _onVerticalDragStart(DragStartDetails details) async {
+    _activeConfig = _gestureConfig;
+    final start = _verticalDown ?? details.localPosition;
+    _verticalAction = _activeConfig.actionAt(
+        start.dx, context.size?.width ?? widget.viewSize.width);
+    _verticalDistance = details.localPosition.dy - start.dy;
+    updatePrevDy = start.dy;
+    _verticalActive = _verticalAction != PlaybackGestureAction.none;
+    varTouchInitSuc = false;
+    final generation = ++_verticalGeneration;
+    if (!_verticalActive) return;
+    _hideTimer?.cancel();
+    if (_verticalAction == PlaybackGestureAction.playlist) {
+      _hint('上下滑动，松手切换视频');
+      return;
     }
-  }
-
-  _onVerticalDragUpdate(detills) {
-    if (!varTouchInitSuc) return null;
-    double curDragDy = detills.globalPosition.dy;
-    // 确定当前是前进或者后退
-    int cdy = curDragDy.toInt();
-    int pdy = updatePrevDy!.toInt();
-    bool isBefore = cdy < pdy;
-    // + -, 不满足, 上下滑动合法滑动值，> 3
-    if (isBefore && pdy - cdy < 3 || !isBefore && cdy - pdy < 3) return null;
-    // 区间
-    double dragRange =
-        isBefore ? updateDargVarVal! + 0.03 : updateDargVarVal! - 0.03;
-    // 是否溢出
-    if (dragRange > 1) {
-      dragRange = 1.0;
-    }
-    if (dragRange < 0) {
-      dragRange = 0.0;
-    }
-    setState(() {
-      updatePrevDy = curDragDy;
+    try {
+      final initial = _verticalAction == PlaybackGestureAction.volume
+          ? await FijkVolume.getVol()
+          : await FijkPlugin.screenBrightness();
+      if (!mounted || !_verticalActive || generation != _verticalGeneration)
+        return;
+      _verticalInitial = initial.clamp(0, 1);
+      isDargVerLeft = _verticalAction == PlaybackGestureAction.brightness;
       varTouchInitSuc = true;
-      updateDargVarVal = dragRange;
-      // 音量
-      if (!isDargVerLeft!) {
-        FijkVolume.setVol(dragRange);
-      } else {
-        FijkPlugin.setScreenBrightness(dragRange);
+      _updateVerticalLevel();
+    } catch (_) {
+      if (generation == _verticalGeneration) {
+        _cancelVerticalDrag();
+        _hint('暂时无法调整，请重试');
       }
-    });
+    }
   }
 
-  _onVerticalDragEnd(detills) {
-    setState(() {
-      varTouchInitSuc = false;
-    });
+  void _updateVerticalLevel() {
+    final level = _activeConfig.level(_verticalInitial, _verticalDistance,
+        context.size?.height ?? widget.viewSize.height);
+    setState(() => updateDargVarVal = level);
+    unawaited(_writeLevel(level));
+  }
+
+  void _onVerticalDragUpdate(DragUpdateDetails details) {
+    if (!_verticalActive) return;
+    _verticalDistance = details.localPosition.dy - updatePrevDy!;
+    if (_verticalAction == PlaybackGestureAction.playlist) {
+      final direction = _activeConfig.switchDirection(
+          _verticalDistance, context.size?.height ?? widget.viewSize.height);
+      _hint(direction == 0
+          ? '继续滑动以切换视频'
+          : direction > 0
+              ? '松手播放下一集'
+              : '松手播放上一集');
+    } else if (varTouchInitSuc) {
+      _updateVerticalLevel();
+    }
+  }
+
+  void _onVerticalDragEnd(DragEndDetails details) async {
+    final direction = !_pointerCancelled &&
+            _verticalActive &&
+            _verticalAction == PlaybackGestureAction.playlist
+        ? _activeConfig.switchDirection(
+            _verticalDistance, context.size?.height ?? widget.viewSize.height)
+        : 0;
+    _cancelVerticalDrag();
+    if (direction == 0 || _switchingVideo) return;
+    if (widget.onSwitchVideo == null) {
+      _hint('当前没有可切换的视频');
+      return;
+    }
+    _switchingVideo = true;
+    try {
+      final switched = await widget.onSwitchVideo!(direction);
+      if (!switched) _hint('已到列表首尾，或正在切换');
+    } catch (_) {
+      _hint('视频切换失败，请重试');
+    } finally {
+      _switchingVideo = false;
+    }
+  }
+
+  void _cancelVerticalDrag() {
+    _verticalGeneration++;
+    _verticalActive = false;
+    _verticalDown = null;
+    if (mounted) setState(() => varTouchInitSuc = false);
+    _startHideTimer();
   }
 
   void _playOrPause() {
@@ -1125,7 +1243,19 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
                     style: TextStyle(color: Colors.white),
                   ),
                 ),
-              )
+              ),
+              if (widget.onEnterPip != null)
+                IconButton(
+                  tooltip: '小窗播放',
+                  color: Colors.white,
+                  icon: const Icon(Icons.picture_in_picture_alt_rounded),
+                  onPressed: () {
+                    final render = context.findRenderObject();
+                    widget.onEnterPip!(render is RenderBox && render.hasSize
+                        ? render.localToGlobal(Offset.zero) & render.size
+                        : null);
+                  },
+                ),
             ],
           ),
         ),
@@ -1303,76 +1433,125 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
 
   // 播放器控制器 ui
   Widget _buildGestureDetector() {
-    return GestureDetector(
-      onTap: _cancelAndRestartTimer,
-      onDoubleTap: _playOrPause,
-      onLongPressStart: _onLongPressStart,
-      onLongPressEnd: _onLongPressEnd,
-      behavior: HitTestBehavior.opaque,
-      onHorizontalDragStart: _onHorizontalDragStart,
-      onHorizontalDragUpdate: _onHorizontalDragUpdate,
-      onHorizontalDragEnd: _onHorizontalDragEnd,
-      onVerticalDragStart: _onVerticalDragStart,
-      onVerticalDragUpdate: _onVerticalDragUpdate,
-      onVerticalDragEnd: _onVerticalDragEnd,
-      child: AbsorbPointer(
-        absorbing: _hideStuff,
-        child: Column(
-          children: <Widget>[
-            // 播放器顶部控制器
-            widget.player.value.fullScreen ? _buildTopBar() : SizedBox(),
-            // 中间按钮
-            Expanded(
-              child: Stack(
-                children: <Widget>[
-                  // 顶部显示
-                  Positioned(
-                    top: widget.player.value.fullScreen ? 20 : 0,
-                    left: 0,
-                    right: 0,
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        // 显示左右滑动快进时间的块
-                        _buildDargProgressTime(),
-                        // 显示上下滑动音量亮度
-                        _buildDargVolumeAndBrightness()
-                      ],
-                    ),
+    return Listener(
+        onPointerDown: (_) => _pointerCancelled = false,
+        onPointerCancel: (_) {
+          _pointerCancelled = true;
+          _cancelVerticalDrag();
+        },
+        child: GestureDetector(
+          onTap: _cancelAndRestartTimer,
+          onDoubleTap: () {
+            if (!player.value.fullScreen) {
+              player.enterFullScreen();
+            } else {
+              _playOrPause();
+            }
+          },
+          onLongPressStart: _onLongPressStart,
+          onLongPressEnd: _onLongPressEnd,
+          behavior: HitTestBehavior.opaque,
+          onHorizontalDragStart:
+              _gestureConfig.enabled && _gestureConfig.horizontalSeek
+                  ? _onHorizontalDragStart
+                  : null,
+          onHorizontalDragUpdate:
+              _gestureConfig.enabled && _gestureConfig.horizontalSeek
+                  ? _onHorizontalDragUpdate
+                  : null,
+          onHorizontalDragEnd:
+              _gestureConfig.enabled && _gestureConfig.horizontalSeek
+                  ? _onHorizontalDragEnd
+                  : null,
+          onHorizontalDragCancel:
+              !_gestureConfig.enabled || !_gestureConfig.horizontalSeek
+                  ? null
+                  : () {
+                      if (mounted)
+                        setState(() {
+                          _isHorizontalMove = false;
+                          _isTouch = false;
+                        });
+                    },
+          onVerticalDragDown: _gestureConfig.enabled
+              ? (d) => _verticalDown = d.localPosition
+              : null,
+          onVerticalDragStart:
+              _gestureConfig.enabled ? _onVerticalDragStart : null,
+          onVerticalDragUpdate:
+              _gestureConfig.enabled ? _onVerticalDragUpdate : null,
+          onVerticalDragEnd: _gestureConfig.enabled ? _onVerticalDragEnd : null,
+          onVerticalDragCancel:
+              _gestureConfig.enabled ? _cancelVerticalDrag : null,
+          child: AbsorbPointer(
+            absorbing: _hideStuff,
+            child: Column(
+              children: <Widget>[
+                // 播放器顶部控制器
+                widget.player.value.fullScreen ? _buildTopBar() : SizedBox(),
+                // 中间按钮
+                Expanded(
+                  child: Stack(
+                    children: <Widget>[
+                      // 顶部显示
+                      Positioned(
+                        top: widget.player.value.fullScreen ? 20 : 0,
+                        left: 0,
+                        right: 0,
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            // 显示左右滑动快进时间的块
+                            _buildDargProgressTime(),
+                            // 显示上下滑动音量亮度
+                            _buildDargVolumeAndBrightness(),
+                            if (_gestureHint.isNotEmpty)
+                              Flexible(
+                                  child: Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                    color: Colors.black54,
+                                    borderRadius: BorderRadius.circular(14)),
+                                child: Text(_gestureHint,
+                                    style: const TextStyle(
+                                        color: Colors.white, fontSize: 13)),
+                              ))
+                          ],
+                        ),
+                      ),
+                      // 中间按钮
+                      Align(
+                        alignment: Alignment.center,
+                        child: _buildCenterPlayBtn(),
+                      ),
+                      // 倍数选择
+                      Positioned(
+                        right: 35,
+                        bottom: 0,
+                        child: !_hideSpeedStu
+                            ? Container(
+                                child: Padding(
+                                  padding: EdgeInsets.all(10),
+                                  child: Column(
+                                    children: _buildSpeedListWidget(),
+                                  ),
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.black45,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                              )
+                            : Container(),
+                      ),
+                    ],
                   ),
-                  // 中间按钮
-                  Align(
-                    alignment: Alignment.center,
-                    child: _buildCenterPlayBtn(),
-                  ),
-                  // 倍数选择
-                  Positioned(
-                    right: 35,
-                    bottom: 0,
-                    child: !_hideSpeedStu
-                        ? Container(
-                            child: Padding(
-                              padding: EdgeInsets.all(10),
-                              child: Column(
-                                children: _buildSpeedListWidget(),
-                              ),
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.black45,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                          )
-                        : Container(),
-                  ),
-                ],
-              ),
+                ),
+                // 播放器底部控制器
+                _buildBottomBar(context),
+              ],
             ),
-            // 播放器底部控制器
-            _buildBottomBar(context),
-          ],
-        ),
-      ),
-    );
+          ),
+        ));
   }
 
   @override

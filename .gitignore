@@ -30,6 +30,7 @@ migrate_working_dir/
 .pub-cache/
 .pub/
 /build/
+/build-compat-release/
 
 # Symbolication related
 app.*.symbols
@@ -40,4 +41,26 @@ app.*.map.json
 # Android Studio will place build artifacts here
 /android/app/debug
 /android/app/profile
+/android/local.properties
+/android/.gradle/
+*.jks
+*.keystore
+key.properties
 /android/app/release
+/diagnostics/
+
+# Private workstation notes, device selection and generated releases
+/LOCAL-DEVELOPMENT.md
+/VALIDATION.txt
+/README-refactor.zh-CN.md
+/.vscode/
+/scripts/guarded-devices.local.txt
+.env
+.env.*
+*.apk
+*.aab
+*.apks
+*.p12
+*.pem
+*.key
+*.jsonl

@@ -5,7 +5,6 @@ import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:xlist/common/index.dart';
 import 'package:xlist/helper/index.dart';
 import 'package:xlist/models/index.dart';
-import 'package:xlist/services/index.dart';
 import 'package:xlist/storages/index.dart';
 import 'package:xlist/repositorys/index.dart';
 
@@ -32,7 +31,6 @@ class FileController extends GetxController {
     await CommonUtils.addRecent(object.value, path, name);
 
     // 绑定进度监听
-    DownloadService.to.bindBackgroundIsolate((id, status, progress) {});
   }
 
   /// 复制链接
@@ -57,6 +55,5 @@ class FileController extends GetxController {
     super.onClose();
 
     // 取消进度监听
-    DownloadService.to.unbindBackgroundIsolate();
   }
 }

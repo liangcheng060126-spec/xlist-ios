@@ -5,9 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:pull_down_button/pull_down_button.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:xlist/components/object_thumbnail.dart';
 
-import 'package:xlist/gen/index.dart';
 import 'package:xlist/helper/index.dart';
 import 'package:xlist/common/index.dart';
 import 'package:xlist/constants/index.dart';
@@ -22,10 +21,11 @@ class AudioPlayerPage extends GetView<AudioPlayerController> {
     List<PullDownMenuEntry> items = [];
 
     // 收藏
-    items.add(PullDownMenuItem(
-      title: 'favorite'.tr,
-      onTap: () => controller.favorite(),
-    ));
+    if (!controller.isDeviceFile)
+      items.add(PullDownMenuItem(
+        title: 'favorite'.tr,
+        onTap: () => controller.favorite(),
+      ));
 
     items.addAll([
       PullDownMenuItem(
@@ -36,10 +36,11 @@ class AudioPlayerPage extends GetView<AudioPlayerController> {
         title: 'pull_down_copy_link'.tr,
         onTap: () => controller.copyLink(),
       ),
-      PullDownMenuItem(
-        title: 'pull_down_download_file'.tr,
-        onTap: () => controller.download(),
-      ),
+      if (!controller.isLocalPlayback)
+        PullDownMenuItem(
+          title: 'pull_down_download_file'.tr,
+          onTap: () => controller.download(),
+        ),
     ]);
 
     return PullDownButton(
@@ -79,13 +80,9 @@ class AudioPlayerPage extends GetView<AudioPlayerController> {
       tag: 'cover',
       child: ClipRRect(
         borderRadius: BorderRadius.circular(50.r),
-        child: CachedNetworkImage(
-          imageUrl: controller.object.value.thumb ?? '',
-          fit: BoxFit.cover,
-          placeholder: (context, url) =>
-              CupertinoActivityIndicator(radius: 13.0),
-          errorWidget: (context, url, error) => Assets.common.logo.image(),
-        ),
+        child: ObjectThumbnail(
+            object: controller.object.value,
+            size: CommonUtils.isPad ? 300 : 700.r),
       ),
     );
   }
@@ -338,101 +335,105 @@ class AudioPlayerPage extends GetView<AudioPlayerController> {
   Widget build(BuildContext context) {
     return CupertinoPageScaffold(
       navigationBar: _buildNavigationBar(),
-      child: DefaultTabController(
-        length: 2,
-        child: Column(
-          children: [
-            Container(
-              height: 1150.h,
-              child: Obx(
-                () => TabBarView(
-                  controller: controller.tabController,
-                  children: [_buildSingleFile(), _buildPlaylist()],
+      child: Material(
+          type: MaterialType.transparency,
+          child: DefaultTabController(
+            length: 2,
+            child: Column(
+              children: [
+                Container(
+                  height: 1150.h,
+                  child: Obx(
+                    () => TabBarView(
+                      controller: controller.tabController,
+                      children: [_buildSingleFile(), _buildPlaylist()],
+                    ),
+                  ),
                 ),
-              ),
-            ),
-            SizedBox(height: 50.h),
-            Container(
-              height: 30.h,
-              padding: EdgeInsets.symmetric(horizontal: 50.w),
-              child: Obx(() => _buildFijkSlider()),
-            ),
-            _buildDuration(),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  _buildControlButton(),
-                  SizedBox(height: 50.h),
-                  Container(
-                    padding: EdgeInsets.symmetric(horizontal: 100.w),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceAround,
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Obx(
-                          () => CupertinoButton(
-                            alignment: Alignment.centerLeft,
-                            child: Icon(
-                              PlayMode.getIcon(controller.playMode.value),
-                              size: CommonUtils.isPad ? 30 : 70.sp,
-                              color: Get.isDarkMode
-                                  ? Colors.white
-                                  : Colors.black87,
-                            ),
-                            onPressed: () {
-                              controller.playMode.value =
-                                  controller.playMode.value == PlayMode.SHUFFLE
-                                      ? PlayMode.LIST_LOOP
-                                      : controller.playMode.value + 1;
-                            },
-                          ),
-                        ),
-                        Obx(
-                          () => CupertinoButton(
-                            alignment: Alignment.center,
-                            child: Icon(
-                              CupertinoIcons.list_bullet,
-                              size: CommonUtils.isPad ? 30 : 70.sp,
-                              color: controller.isPlaylist.value
-                                  ? Get.theme.primaryColor
-                                  : Get.isDarkMode
+                SizedBox(height: 50.h),
+                Container(
+                  height: 30.h,
+                  padding: EdgeInsets.symmetric(horizontal: 50.w),
+                  child: Obx(() => _buildFijkSlider()),
+                ),
+                _buildDuration(),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      _buildControlButton(),
+                      SizedBox(height: 50.h),
+                      Container(
+                        padding: EdgeInsets.symmetric(horizontal: 100.w),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceAround,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Obx(
+                              () => CupertinoButton(
+                                alignment: Alignment.centerLeft,
+                                child: Icon(
+                                  PlayMode.getIcon(controller.playMode.value),
+                                  size: CommonUtils.isPad ? 30 : 70.sp,
+                                  color: Get.isDarkMode
                                       ? Colors.white
                                       : Colors.black87,
+                                ),
+                                onPressed: () {
+                                  controller.playMode.value =
+                                      controller.playMode.value ==
+                                              PlayMode.SHUFFLE
+                                          ? PlayMode.LIST_LOOP
+                                          : controller.playMode.value + 1;
+                                },
+                              ),
                             ),
-                            onPressed: () {
-                              controller.isPlaylist.value =
-                                  !controller.isPlaylist.value;
-                              controller.tabController.index =
-                                  controller.isPlaylist.value ? 1 : 0;
-                            },
-                          ),
-                        ),
-                        Obx(
-                          () => CupertinoButton(
-                            alignment: Alignment.centerRight,
-                            child: Icon(
-                              CupertinoIcons.clock,
-                              size: CommonUtils.isPad ? 30 : 70.sp,
-                              color:
-                                  controller.timerDuration.value.inSeconds > 0
+                            Obx(
+                              () => CupertinoButton(
+                                alignment: Alignment.center,
+                                child: Icon(
+                                  CupertinoIcons.list_bullet,
+                                  size: CommonUtils.isPad ? 30 : 70.sp,
+                                  color: controller.isPlaylist.value
                                       ? Get.theme.primaryColor
                                       : Get.isDarkMode
                                           ? Colors.white
                                           : Colors.black87,
+                                ),
+                                onPressed: () {
+                                  controller.isPlaylist.value =
+                                      !controller.isPlaylist.value;
+                                  controller.tabController.index =
+                                      controller.isPlaylist.value ? 1 : 0;
+                                },
+                              ),
                             ),
-                            onPressed: () => controller.timedShutdown(),
-                          ),
+                            Obx(
+                              () => CupertinoButton(
+                                alignment: Alignment.centerRight,
+                                child: Icon(
+                                  CupertinoIcons.clock,
+                                  size: CommonUtils.isPad ? 30 : 70.sp,
+                                  color:
+                                      controller.timerDuration.value.inSeconds >
+                                              0
+                                          ? Get.theme.primaryColor
+                                          : Get.isDarkMode
+                                              ? Colors.white
+                                              : Colors.black87,
+                                ),
+                                onPressed: () => controller.timedShutdown(),
+                              ),
+                            ),
+                          ],
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
-          ],
-        ),
-      ),
+          )),
     );
   }
 }

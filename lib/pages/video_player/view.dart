@@ -2,6 +2,7 @@ import 'package:get/get.dart';
 import 'package:jiffy/jiffy.dart';
 import 'package:path/path.dart' as p;
 import 'package:flutter/material.dart';
+import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:fijkplayer/fijkplayer.dart';
@@ -9,25 +10,72 @@ import 'package:audio_wave/audio_wave.dart';
 import 'package:toggle_switch/toggle_switch.dart';
 import 'package:pull_down_button/pull_down_button.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 
 import 'package:xlist/gen/index.dart';
 import 'package:xlist/helper/index.dart';
 import 'package:xlist/common/index.dart';
 import 'package:xlist/pages/video_player/index.dart';
 import 'package:xlist/components/fijkplayer/default_panel.dart';
+import 'package:xlist/services/lan_share_service.dart';
+import 'package:xlist/pages/setting/lan_share_page.dart';
+import 'package:xlist/helper/folder_sharing.dart';
+import 'package:xlist/pages/setting/gesture_page.dart';
 
 class VideoPlayerPage extends GetView<VideoPlayerController> {
   const VideoPlayerPage({Key? key}) : super(key: key);
 
+  Future<void> _share() async {
+    final title = controller.currentName.value;
+    final url = controller.object.value.rawUrl ?? '';
+    final headers = Map<String, String>.from(controller.httpHeaders);
+    Map<String, dynamic> directory = {};
+    try {
+      if (!controller.isLocalPlayback) {
+        directory = await FolderSharing.remoteDirectory(controller.path);
+      } else {
+        final uri = controller.localDirectoryUri;
+        if (uri is String && uri.isNotEmpty)
+          directory = {'title': '同目录文件', 'url': uri};
+      }
+    } catch (_) {
+      // Keep the selected stream shareable if directory metadata is unavailable.
+    }
+    if (controller.isClosed) return;
+    Get.to(() => LanSharePage(
+        source: LanShareSource(
+            title: title,
+            url: url,
+            headers: headers,
+            directory: directory,
+            allowPartialIso: controller.allowPartialIso)));
+  }
+
   /// 构建下拉按钮
   Widget _buildPullDownButton() {
     List<PullDownMenuEntry> items = [];
+    if (controller.pictureInPicture.supported.value) {
+      items.add(PullDownMenuItem(
+          title: '小窗播放', onTap: () => controller.enterPictureInPicture()));
+    }
+    items.add(PullDownMenuItem(
+        title: '手势设置', onTap: () => Get.to(() => const GestureSettingsPage())));
+    items.add(PullDownMenuItem(
+      title: '局域网分享本集',
+      onTap: _share,
+    ));
 
     // 收藏
+    if (!controller.isDeviceFile)
+      items.add(PullDownMenuItem(
+        title: 'favorite'.tr,
+        onTap: () => controller.favorite(),
+      ));
+
     items.add(PullDownMenuItem(
-      title: 'favorite'.tr,
-      onTap: () => controller.favorite(),
+      title: controller.useHardwareDecode.value
+          ? 'video_retry_software'.tr
+          : 'video_retry_hardware'.tr,
+      onTap: () => controller.toggleDecoder(),
     ));
 
     // 切换字幕
@@ -53,10 +101,11 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
         title: 'pull_down_copy_link'.tr,
         onTap: () => controller.copyLink(),
       ),
-      PullDownMenuItem(
-        title: 'pull_down_download_file'.tr,
-        onTap: () => controller.download(),
-      ),
+      if (!controller.isLocalPlayback)
+        PullDownMenuItem(
+          title: 'pull_down_download_file'.tr,
+          onTap: () => controller.download(),
+        ),
     ]);
 
     return PullDownButton(
@@ -98,28 +147,94 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
       imageProvider = Assets.common.logo.image().image;
     }
 
+    controller.openRequestedFullscreen();
     return FijkView(
       player: controller.player,
       key: controller.fijkViewKey,
       cover: imageProvider,
-      fit: FijkFit.cover,
+      fit: controller.pictureInPicture.presenting.value
+          ? FijkFit.contain
+          : FijkFit.cover,
+      fsFit: FijkFit.contain,
       color: Colors.black,
       panelBuilder: (FijkPlayer player, FijkData data, BuildContext context,
           Size viewSize, Rect texturePos) {
         return Obx(
-          () => FijkDefaultPanel(
-            player: player,
-            buildContext: context,
-            viewSize: viewSize,
-            texturePos: texturePos,
-            subtitles: controller.subtitles.value,
-            subtitleNameList: controller.subtitleNameList.value,
-            audioTracks: controller.audioTracks.value,
-            timedTextTracks: controller.timedTextTracks.value,
-            showPlaylist: controller.showPlaylist.value,
-            showTimedText: controller.showTimedText.value,
-            playerTitle: controller.currentName.value,
-          ),
+          () => controller.sourceError.isNotEmpty
+              ? Center(
+                  child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        Text(controller.sourceError.value,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: Colors.white)),
+                        if (controller.partialDiscAvailable.value) ...[
+                          const SizedBox(height: 12),
+                          FilledButton.icon(
+                              onPressed: controller.isLoading.value
+                                  ? null
+                                  : controller.playReadableDisc,
+                              icon: const Icon(Icons.play_arrow),
+                              label: const Text('播放可读取部分')),
+                        ],
+                      ])))
+              : controller.videoSuspended.value &&
+                      !controller.pictureInPicture.presenting.value
+                  ? Center(
+                      child: FilledButton.icon(
+                          onPressed: () async {
+                            try {
+                              await controller.player.start();
+                            } catch (_) {
+                              SmartDialog.showToast('无法恢复播放，请重试');
+                            }
+                          },
+                          icon: const Icon(Icons.play_arrow),
+                          label: const Text('后台已停止加载，点击继续播放')))
+                  : controller.pictureInPicture.presenting.value
+                      ? const SizedBox.shrink()
+                      : Stack(fit: StackFit.expand, children: [
+                          FijkDefaultPanel(
+                            player: player,
+                            buildContext: context,
+                            viewSize: viewSize,
+                            texturePos: texturePos,
+                            subtitles: controller.subtitles.toList(),
+                            subtitleNameList:
+                                controller.subtitleNameList.toList(),
+                            audioTracks: controller.audioTracks.toList(),
+                            timedTextTracks:
+                                controller.timedTextTracks.toList(),
+                            showPlaylist: controller.showPlaylist.value,
+                            onSwitchVideo: controller.switchByGesture,
+                            onEnterPip:
+                                controller.pictureInPicture.supported.value
+                                    ? controller.enterPictureInPicture
+                                    : null,
+                            showTimedText: controller.showTimedText.value,
+                            playerTitle: controller.currentName.value,
+                          ),
+                          if (controller.sourceWarning.isNotEmpty)
+                            Positioned(
+                                top: 10,
+                                left: 12,
+                                right: 12,
+                                child: IgnorePointer(
+                                    child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                            color:
+                                                Colors.black.withOpacity(0.65),
+                                            borderRadius:
+                                                BorderRadius.circular(10)),
+                                        child: Padding(
+                                            padding: const EdgeInsets.all(8),
+                                            child: Text(
+                                                controller.sourceWarning.value,
+                                                style: const TextStyle(
+                                                    color: Colors.amber,
+                                                    fontSize: 12),
+                                                maxLines: 3))))),
+                        ]),
         );
       },
     );
@@ -127,15 +242,8 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
 
   // 视频播放器
   Widget _buildVideoPlayer() {
-    if (controller.thumbnail.isEmpty) return _buildFijkView();
-    return CachedNetworkImage(
-      imageUrl: controller.thumbnail.value,
-      cacheKey: '${controller.path}${controller.name}',
-      httpHeaders: controller.httpHeaders,
-      imageBuilder: (context, imageProvider) =>
-          _buildFijkView(imageProvider: imageProvider),
-      errorWidget: (context, url, error) => _buildFijkView(),
-    );
+    // Keep one FijkView mounted when a poster finishes loading or fails.
+    return _buildFijkView();
   }
 
   /// ListTile
@@ -391,6 +499,10 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
     }
 
     final videoPlayer = _buildVideoPlayer();
+    if (controller.pictureInPicture.presenting.value) {
+      return SizedBox.expand(
+          key: const ValueKey('pip-video-only'), child: videoPlayer);
+    }
     return OrientationBuilder(
       builder: (context, orientation) {
         return Obx(
@@ -407,10 +519,14 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
 
   @override
   Widget build(BuildContext context) {
-    return CupertinoPageScaffold(
-      navigationBar: _buildNavigationBar(),
-      backgroundColor: CommonUtils.backgroundColor,
-      child: Obx(() => _buildPageInfo()),
-    );
+    return Obx(() => CupertinoPageScaffold(
+          navigationBar: controller.pictureInPicture.presenting.value
+              ? null
+              : _buildNavigationBar(),
+          backgroundColor: CommonUtils.backgroundColor,
+          child: Material(
+              type: MaterialType.transparency,
+              child: Obx(() => _buildPageInfo())),
+        ));
   }
 }

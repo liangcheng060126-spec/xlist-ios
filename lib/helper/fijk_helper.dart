@@ -10,48 +10,45 @@ class FijkHelper {
   /// [player]
   static Future<void> setFijkOption(
     FijkPlayer player, {
-    isAudioOnly = false,
+    bool isAudioOnly = false,
+    bool? hardwareDecode,
     Map<String, String>? headers,
   }) async {
-    // Set player
-    player.setOption(FijkOption.playerCategory, 'framedrop', 5);
-    player.setOption(FijkOption.playerCategory, 'mediacodec', 1);
-    player.setOption(FijkOption.playerCategory, 'mediacodec-hevc', 1);
-    player.setOption(FijkOption.playerCategory, 'videotoolbox', 1);
-    player.setOption(FijkOption.playerCategory, 'enable-accurate-seek', 1);
-    player.setOption(FijkOption.playerCategory, 'soundtouch', 1);
-    player.setOption(FijkOption.playerCategory, 'subtitle', 1);
-
-    // vn
-    if (isAudioOnly) player.setOption(FijkOption.playerCategory, 'vn', 1);
-
-    // Set format
-    player.setOption(FijkOption.formatCategory, 'reconnect', 1);
-    player.setOption(FijkOption.formatCategory, 'timeout', 30 * 1000 * 1000);
-    player.setOption(FijkOption.formatCategory, 'fflags', 'fastseek');
-    player.setOption(FijkOption.formatCategory, 'rtsp_transport', 'tcp');
-    player.setOption(FijkOption.formatCategory, 'packet-buffering', 1);
-
-    // AudioFocus
+    final hardware =
+        hardwareDecode ?? Get.find<PreferencesStorage>().isHardwareDecode.val;
+    // Finish every native option before prepareAsync / setDataSource can start.
+    final options = <String, dynamic>{
+      'framedrop': 5,
+      'mediacodec': hardware ? 1 : 0,
+      'mediacodec-hevc': hardware ? 1 : 0,
+      'videotoolbox': hardware ? 1 : 0,
+      'enable-accurate-seek': 1,
+      'soundtouch': 1,
+      'subtitle': 1,
+      'vn': isAudioOnly ? 1 : 0,
+    };
+    for (final entry in options.entries) {
+      await player.setOption(FijkOption.playerCategory, entry.key, entry.value);
+    }
+    await player.setOption(FijkOption.formatCategory, 'reconnect', 1);
+    await player.setOption(
+        FijkOption.formatCategory, 'timeout', 30 * 1000 * 1000);
+    await player.setOption(FijkOption.formatCategory, 'fflags', 'fastseek');
+    await player.setOption(FijkOption.formatCategory, 'rtsp_transport', 'tcp');
+    await player.setOption(FijkOption.playerCategory, 'packet-buffering', 1);
     await player.setOption(FijkOption.hostCategory, 'request-audio-focus', 1);
     await player.setOption(FijkOption.hostCategory, 'release-audio-focus', 1);
-
-    // Set codec
-    if (!Get.find<PreferencesStorage>().isHardwareDecode.val) {
-      player.setOption(FijkOption.playerCategory, 'mediacodec', 0);
-      player.setOption(FijkOption.playerCategory, 'mediacodec-hevc', 0);
-      player.setOption(FijkOption.playerCategory, 'videotoolbox', 0);
+    var requestHeaders = '';
+    for (final entry in (headers ?? <String, String>{}).entries) {
+      if (entry.key.toLowerCase() == 'user-agent') {
+        await player.setOption(
+            FijkOption.formatCategory, 'user_agent', entry.value);
+      } else {
+        requestHeaders += '${entry.key}: ${entry.value}\r\n';
+      }
     }
-
-    // Set request headers
-    String requestHeaders = '';
-    headers?.forEach((key, value) {
-      key.toLowerCase() == 'user-agent'
-          ? player.setOption(FijkOption.formatCategory, 'user_agent', value)
-          : requestHeaders += '${key}:${value}\r\n';
-    });
-
-    player.setOption(FijkOption.formatCategory, 'headers', requestHeaders);
+    await player.setOption(
+        FijkOption.formatCategory, 'headers', requestHeaders);
   }
 
   /// 播放器时间转字符串

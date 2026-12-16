@@ -14,14 +14,20 @@ import 'package:xlist/database/entity/index.dart';
 import 'package:xlist/pages/setting/favorite/index.dart';
 
 class FavoritePage extends GetView<FavoriteController> {
-  const FavoritePage({Key? key}) : super(key: key);
+  const FavoritePage({Key? key, this.embedded = false, this.tag})
+      : super(key: key);
+  final bool embedded;
+  @override
+  final String? tag;
 
   // NavigationBar
   CupertinoNavigationBar _buildNavigationBar() {
     return CupertinoNavigationBar(
       backgroundColor: CommonUtils.backgroundColor,
       border: Border.all(width: 0, color: Colors.transparent),
-      leading: CommonUtils.backButton,
+      transitionBetweenRoutes: !embedded,
+      automaticallyImplyLeading: !embedded,
+      leading: embedded ? null : CommonUtils.backButton,
       middle: Text('favorite'.tr),
       trailing: CupertinoButton(
         padding: EdgeInsets.zero,
@@ -186,7 +192,9 @@ class FavoritePage extends GetView<FavoriteController> {
     return CupertinoPageScaffold(
       navigationBar: _buildNavigationBar(),
       backgroundColor: CommonUtils.backgroundColor,
-      child: _buildCustomScrollView(),
+      child: embedded
+          ? SafeArea(bottom: false, child: _buildCustomScrollView())
+          : _buildCustomScrollView(),
     );
   }
 }

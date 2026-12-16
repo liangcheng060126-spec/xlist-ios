@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 import 'dart:isolate';
 
@@ -8,42 +9,45 @@ import 'package:flutter_downloader/flutter_downloader.dart';
 // Download Isolate
 const port = 'downloader_port';
 
-typedef DownloadIsolateCallback = void Function(
-  String id,
-  int status,
-  int progress,
-);
+class DownloadUpdate {
+  const DownloadUpdate(this.id, this.status, this.progress);
+  final String id;
+  final int status, progress;
+}
 
 // Download used https://pub.dev/packages/flutter_downloader
 class DownloadService extends GetxService {
   static DownloadService get to => Get.find();
+  ReceivePort? _receivePort;
+  final _updates = StreamController<DownloadUpdate>.broadcast();
+  Stream<DownloadUpdate> get updates => _updates.stream;
 
   // Init
   Future<DownloadService> init() async {
     await FlutterDownloader.initialize(debug: kDebugMode, ignoreSsl: true);
+    final receivePort = ReceivePort();
+    _receivePort = receivePort;
+    IsolateNameServer.removePortNameMapping(port);
+    if (!IsolateNameServer.registerPortWithName(receivePort.sendPort, port)) {
+      receivePort.close();
+      throw StateError('Unable to register download receiver');
+    }
+    receivePort.listen((dynamic data) {
+      if (data is List && data.length == 3 && !_updates.isClosed) {
+        _updates.add(
+            DownloadUpdate(data[0] as String, data[1] as int, data[2] as int));
+      }
+    });
+    await FlutterDownloader.registerCallback(downloadCallback, step: 1);
     return this;
   }
 
-  // 绑定下载回调监听
-  bindBackgroundIsolate(DownloadIsolateCallback callback) {
-    ReceivePort _port = ReceivePort();
-    bool isSuccess =
-        IsolateNameServer.registerPortWithName(_port.sendPort, port);
-
-    if (!isSuccess) {
-      unbindBackgroundIsolate();
-      bindBackgroundIsolate(callback);
-      return;
-    }
-    _port.listen((dynamic data) {
-      callback(data[0], data[1], data[2]);
-    });
-    FlutterDownloader.registerCallback(downloadCallback);
-  }
-
-  // 解绑下载回调监听
-  unbindBackgroundIsolate() {
+  @override
+  void onClose() {
+    _receivePort?.close();
     IsolateNameServer.removePortNameMapping(port);
+    unawaited(_updates.close());
+    super.onClose();
   }
 }
 

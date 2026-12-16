@@ -1,5 +1,17 @@
+import 'package:xlist/components/favorite_shortcut.dart';
+import 'package:xlist/components/local_files_shortcut.dart';
+import 'package:xlist/components/folder_drag_mode_surface.dart';
+import 'package:xlist/pages/homepage/favorites_tab.dart';
+import 'package:xlist/pages/setting/navigation_page.dart';
+import 'package:xlist/routes/app_pages.dart';
 import 'package:get/get.dart';
-import 'package:keframe/keframe.dart';
+import 'package:xlist/components/file_browser_scroll_physics.dart';
+import 'package:xlist/components/main_tab_scaffold.dart';
+import 'package:xlist/pages/setting/view.dart';
+import 'package:xlist/pages/setting/controller.dart';
+import 'package:xlist/pages/setting/server/view.dart';
+import 'package:xlist/pages/setting/server/controller.dart';
+import 'package:xlist/pages/homepage/playlist_page.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
@@ -11,7 +23,6 @@ import 'package:xlist/helper/index.dart';
 import 'package:xlist/storages/index.dart';
 import 'package:xlist/constants/index.dart';
 import 'package:xlist/components/index.dart';
-import 'package:xlist/routes/app_pages.dart';
 import 'package:xlist/pages/homepage/index.dart';
 import 'package:xlist/database/entity/index.dart';
 import 'package:xlist/services/browser_service.dart';
@@ -19,13 +30,41 @@ import 'package:xlist/services/browser_service.dart';
 class Homepage extends GetView<HomepageController> {
   const Homepage({Key? key}) : super(key: key);
 
+  @override
+  Widget build(BuildContext context) => Obx(() {
+        final currentTab = controller.tabIndex.value;
+        final currentServer = controller.serverId.value;
+        return MainTabScaffold(
+            currentIndex: currentTab,
+            tabIds: controller.navigationTabs.toList(),
+            onCustomize: () => Get.to(() => const NavigationSettingsPage()),
+            onChanged: (index) {
+              if (index != 0) controller.stopFolderDragMode();
+              controller.tabIndex.value = index;
+              if (index == 1) Get.find<ServerController>().getServerList();
+            },
+            builders: [
+              () => const HomeFilesPage(),
+              () => const ServerPage(embedded: true),
+              () => PlaylistPage(active: currentTab == 2),
+              () => const SettingPage(embedded: true),
+              () => FavoritesTab(
+                  key: ValueKey(currentServer), active: currentTab == 4),
+            ]);
+      });
+}
+
+class HomeFilesPage extends GetView<HomepageController> {
+  const HomeFilesPage({Key? key}) : super(key: key);
+
   /// NavigationBar
   Widget _buildSliverNavigationBar() {
     return CupertinoSliverNavigationBar(
       backgroundColor:
           Get.isDarkMode ? Color.fromARGB(255, 18, 18, 18) : Colors.white,
       border: Border.all(width: 0, color: Colors.transparent),
-      leading: CupertinoButton(
+      leading: DragInteractionBlocker(
+          child: CupertinoButton(
         padding: EdgeInsets.zero,
         alignment: Alignment.centerLeft,
         child: Container(
@@ -38,21 +77,29 @@ class Homepage extends GetView<HomepageController> {
             ],
           ),
         ),
-        onPressed: () => Get.toNamed(Routes.SETTING)
-            ?.then((value) => controller.getObjectList()),
-      ),
-      largeTitle: Text(
+        onPressed: () {
+          controller.stopFolderDragMode();
+          if (controller.navigationTabs.contains(3)) {
+            controller.tabIndex.value = 3;
+          } else {
+            Get.toNamed(Routes.SETTING);
+          }
+        },
+      )),
+      largeTitle: DragInteractionBlocker(
+          child: Text(
         'homepage_title'.tr,
         style: TextStyle(color: Get.theme.textTheme.bodyLarge?.color),
-      ),
-      trailing: Obx(
+      )),
+      trailing: DragInteractionBlocker(
+          child: Obx(
         () => ButtonHelper.createPullDownButton(
           controller: controller,
           path: '/',
           source: PageSource.HOMEPAGE,
           pageTag: tag ?? '',
         ),
-      ),
+      )),
     );
   }
 
@@ -60,7 +107,8 @@ class Homepage extends GetView<HomepageController> {
   Widget _buildEmptyServer() {
     return Column(
       children: [
-        SizedBox(height: 500.h),
+        const LocalFilesShortcut(list: true),
+        SizedBox(height: 160.h),
         Text(
           'homepage_empty_server_title'.tr,
           style: Get.textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.bold),
@@ -97,8 +145,13 @@ class Homepage extends GetView<HomepageController> {
 
               // 重置首页信息
               controller.serverId.value = result.id!;
+              Get.find<ServerController>().serverId.value = result.id!;
+              Get.find<ServerController>().getServerList();
               await controller.resetUserToken(result);
               controller.getObjectList();
+              final setting = Get.find<SettingController>();
+              setting.serverId.value = result.id!;
+              setting.serverInfo.value = result;
             },
           ),
         ),
@@ -117,25 +170,33 @@ class Homepage extends GetView<HomepageController> {
       );
     }
 
-    return SizeCacheWidget(
-      child: controller.layoutType.value == LayoutType.GRID
-          ? ObjectGridComponent(
-              tag: '',
-              source: PageSource.HOMEPAGE,
-              userInfo: controller.userInfo.value,
-              path: '/',
-              objects: controller.objects.value,
-              isShowPreview: controller.isShowPreview.value,
-            )
-          : ObjectListComponent(
-              tag: '',
-              source: PageSource.HOMEPAGE,
-              userInfo: controller.userInfo.value,
-              path: '/',
-              objects: controller.objects.value,
-              isShowPreview: controller.isShowPreview.value,
-            ),
-    );
+    return controller.layoutType.value == LayoutType.GRID
+        ? ObjectGridComponent(
+            leading: const FavoriteShortcut(),
+            shortcuts: const [LocalFilesShortcut()],
+            tag: '',
+            source: PageSource.HOMEPAGE,
+            userInfo: controller.userInfo.value,
+            path: '/',
+            objects: controller.visibleObjects,
+            isShowPreview: controller.isShowPreview.value,
+            folderOrderScope: controller.folderOrderScope,
+            onFolderMove: controller.reorderFolders,
+            dragMode: controller.isFolderDragMode.value,
+          )
+        : ObjectListComponent(
+            leading: const FavoriteShortcut(list: true),
+            shortcuts: const [LocalFilesShortcut(list: true)],
+            tag: '',
+            source: PageSource.HOMEPAGE,
+            userInfo: controller.userInfo.value,
+            path: '/',
+            objects: controller.visibleObjects,
+            isShowPreview: controller.isShowPreview.value,
+            folderOrderScope: controller.folderOrderScope,
+            onFolderMove: controller.reorderFolders,
+            dragMode: controller.isFolderDragMode.value,
+          );
   }
 
   // ScrollView
@@ -143,6 +204,8 @@ class Homepage extends GetView<HomepageController> {
   Widget _buildCustomScrollView() {
     return CustomScrollView(
       shrinkWrap: false,
+      physics: const FileBrowserScrollPhysics(),
+      cacheExtent: FileBrowserScrollPhysics.cacheExtent,
       controller: controller.scrollController,
       slivers: <Widget>[
         _buildSliverNavigationBar(),
@@ -151,7 +214,8 @@ class Homepage extends GetView<HomepageController> {
           padding:
               EdgeInsets.symmetric(horizontal: CommonUtils.isPad ? 20 : 50.r)
                   .copyWith(bottom: 30.h),
-          sliver: SliverToBoxAdapter(child: SearchComponent(path: '/')),
+          sliver: SliverToBoxAdapter(
+              child: DragInteractionBlocker(child: SearchComponent(path: '/'))),
         ),
         Obx(
           () => SliverPadding(
@@ -172,19 +236,23 @@ class Homepage extends GetView<HomepageController> {
   Widget build(BuildContext context) {
     return CupertinoPageScaffold(
       child: SafeArea(
-        child: EasyRefresh(
-          controller: controller.easyRefreshController,
-          header: CupertinoHeader(
-              position: IndicatorPosition.locator, safeArea: false),
-          footer: CupertinoFooter(position: IndicatorPosition.locator),
-          onRefresh: () async {
-            await HapticFeedback.selectionClick();
-            await controller.getObjectList();
-            controller.easyRefreshController.finishRefresh();
-            controller.easyRefreshController.resetFooter();
-          },
-          child: _buildCustomScrollView(),
-        ),
+        child: Obx(() => FolderDragModeSurface(
+            active: controller.isFolderDragMode.value,
+            onActivate: controller.startFolderDragMode,
+            onDone: controller.stopFolderDragMode,
+            child: EasyRefresh(
+              controller: controller.easyRefreshController,
+              header: CupertinoHeader(
+                  position: IndicatorPosition.locator, safeArea: false),
+              footer: CupertinoFooter(position: IndicatorPosition.locator),
+              onRefresh: () async {
+                await HapticFeedback.selectionClick();
+                await controller.getObjectList();
+                controller.easyRefreshController.finishRefresh();
+                controller.easyRefreshController.resetFooter();
+              },
+              child: _buildCustomScrollView(),
+            ))),
       ),
     );
   }

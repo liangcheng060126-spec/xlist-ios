@@ -78,7 +78,6 @@ class DocumentController extends GetxController {
     isLoading.value = false;
 
     // 绑定进度监听
-    DownloadService.to.bindBackgroundIsolate((id, status, progress) {});
   }
 
   /// 收藏
@@ -113,6 +112,5 @@ class DocumentController extends GetxController {
     super.onClose();
 
     // 取消进度监听
-    DownloadService.to.unbindBackgroundIsolate();
   }
 }

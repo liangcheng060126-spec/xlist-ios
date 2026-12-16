@@ -1,5 +1,7 @@
+import 'package:xlist/helper/folder_order.dart';
+import 'package:xlist/components/folder_drag_tile.dart';
+import 'package:xlist/components/folder_drag_mode_surface.dart';
 import 'package:get/get.dart';
-import 'package:keframe/keframe.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
@@ -20,6 +22,11 @@ class ObjectListComponent extends StatefulWidget {
   final UserModel userInfo;
   final List<ObjectModel> objects;
   final bool isShowPreview;
+  final String? folderOrderScope;
+  final void Function(String from, String to)? onFolderMove;
+  final Widget? leading;
+  final bool dragMode;
+  final List<Widget> shortcuts;
 
   const ObjectListComponent({
     Key? key,
@@ -29,6 +36,11 @@ class ObjectListComponent extends StatefulWidget {
     required this.objects,
     required this.source,
     required this.isShowPreview,
+    this.folderOrderScope,
+    this.onFolderMove,
+    this.leading,
+    this.dragMode = false,
+    this.shortcuts = const [],
   }) : super(key: key);
 
   @override
@@ -80,7 +92,7 @@ class _ObjectListComponentState extends State<ObjectListComponent> {
 
   @override
   Widget build(BuildContext context) {
-    if (objects.isEmpty) {
+    if (objects.isEmpty && widget.leading == null && widget.shortcuts.isEmpty) {
       return SliverToBoxAdapter(
         child: Column(
           children: [
@@ -93,18 +105,53 @@ class _ObjectListComponentState extends State<ObjectListComponent> {
       );
     }
 
+    final entries = [
+      if (widget.leading != null) widget.leading!,
+      ...widget.shortcuts
+    ];
+    final offset = entries.length;
     return SliverList(
       delegate: SliverChildBuilderDelegate(
-        (BuildContext context, int index) => FrameSeparateWidget(
-          index: index,
-          child: GestureDetector(
-            onTap: () => ObjectHelper.click(
-              path: path,
-              type: objects[index].type!,
-              name: objects[index].name!,
-              objects: objects,
-            ),
+        (BuildContext context, int slot) {
+          if (slot < offset)
+            return DragInteractionBlocker(
+                child: IgnorePointer(
+                    ignoring: widget.dragMode, child: entries[slot]));
+          final index = slot - offset;
+          final object = objects[index];
+          Widget child = GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onLongPress: widget.dragMode
+                ? null
+                : () {
+                    HapticFeedback.selectionClick();
+                    BottomSheetHelper.showBarBottomSheet(MoreBottomSheet(
+                        path: path,
+                        tag: widget.tag,
+                        userInfo: widget.userInfo,
+                        object: object,
+                        source: widget.source));
+                  },
+            onTap: widget.dragMode
+                ? null
+                : () => ObjectHelper.click(
+                      path: path,
+                      type: object.type!,
+                      name: object.name!,
+                      objects: objects,
+                    ),
+            onDoubleTap: !widget.dragMode &&
+                    PreviewHelper.isVideo(object.name ?? '') &&
+                    !FolderOrder.isFolder(object)
+                ? () => ObjectHelper.click(
+                    path: path,
+                    type: object.type!,
+                    name: object.name!,
+                    objects: objects,
+                    fullScreen: true)
+                : null,
             child: Slidable(
+              enabled: !widget.dragMode,
               startActionPane: PermissionHelper.canDelete(widget.userInfo)
                   ? ActionPane(
                       motion: ScrollMotion(),
@@ -114,7 +161,7 @@ class _ObjectListComponentState extends State<ObjectListComponent> {
                           onPressed: (context) async {
                             await ObjectHelper.remove(
                               path: widget.path,
-                              name: objects[index].name!,
+                              name: object.name!,
                               source: widget.source,
                               pageTag: widget.tag,
                             );
@@ -129,13 +176,16 @@ class _ObjectListComponentState extends State<ObjectListComponent> {
                   : null,
               endActionPane: ActionPane(
                 motion: ScrollMotion(),
-                children: _buildSlidableAction(objects[index]),
+                children: _buildSlidableAction(object),
               ),
               child: Column(
                 children: [
                   ObjectListItem(
-                    object: objects[index],
+                    parentPath: path,
+                    object: object,
                     isShowPreview: widget.isShowPreview,
+                    previewFallback: CommonUtils.imageThumbnailFallback(
+                        path, object, widget.userInfo),
                   ),
                   Container(
                     padding: EdgeInsets.only(top: CommonUtils.isPad ? 0 : 20.r),
@@ -146,9 +196,22 @@ class _ObjectListComponentState extends State<ObjectListComponent> {
                 ],
               ),
             ),
-          ),
-        ),
-        childCount: objects.length,
+          );
+          if (FolderOrder.isFolder(object) &&
+              widget.dragMode &&
+              widget.onFolderMove != null &&
+              widget.folderOrderScope != null) {
+            child = FolderDragTile(
+                scope: widget.folderOrderScope!,
+                name: object.name!,
+                onMove: widget.onFolderMove!,
+                child: child);
+          }
+          return KeyedSubtree(
+              key: ValueKey('${path}${object.name}:${widget.dragMode}'),
+              child: DragInteractionBlocker(child: child));
+        },
+        childCount: objects.length + offset,
       ),
     );
   }

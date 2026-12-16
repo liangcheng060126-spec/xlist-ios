@@ -22,7 +22,27 @@ if (flutterVersionName == null) {
     flutterVersionName = '1.0'
 }
 
+// Follow Flutter's requested platforms for *all* native dependencies, not
+// just libflutter/libapp. Otherwise AARs still add the other CPU variants.
+def platformAbis = [
+    'android-arm': 'armeabi-v7a',
+    'android-arm64': 'arm64-v8a',
+    'android-x64': 'x86_64',
+]
+def requestedPlatforms = project.findProperty('target-platform')?.split(',')?.toList() ?: platformAbis.keySet().toList()
+if (requestedPlatforms.any { !platformAbis.containsKey(it) }) {
+    throw new GradleException("Unsupported Android target platform: ${requestedPlatforms}")
+}
+def bundledAbis = requestedPlatforms.collect { platformAbis[it] }
+
 android {
+    packagingOptions {
+        jniLibs {
+            // Direct FFmpegKit dependency precedes the old player's transitive
+            // runtime. Verify the packaged hash when updating either library.
+            pickFirsts += ['lib/arm64-v8a/libc++_shared.so', 'lib/x86_64/libc++_shared.so']
+        }
+    }
     namespace "io.xlist"
     compileSdkVersion 34
     ndkVersion flutter.ndkVersion
@@ -35,17 +55,31 @@ android {
     kotlinOptions {
         jvmTarget = '1.8'
     }
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
 
     sourceSets {
         main.java.srcDirs += 'src/main/kotlin'
     }
 
     defaultConfig {
-        applicationId "io.xlist"
-        minSdkVersion 21
+        applicationId "io.xlist.rebuild"
+        // Opt-in device smoke build with independent preferences and storage.
+        if (project.findProperty('xlistValidation') == 'true') {
+            applicationIdSuffix '.validation'
+        }
+        minSdkVersion 24
         targetSdkVersion flutter.targetSdkVersion
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
+        // The bundled player also contains x86 libraries, but Flutter release
+        // has no 32-bit x86 engine. Do not advertise an incomplete x86 build.
+        ndk {
+            abiFilters(*bundledAbis)
+        }
     }
 
     buildTypes {
@@ -59,4 +93,9 @@ flutter {
     source '../..'
 }
 
-dependencies {}
+dependencies {
+    implementation files('libs/libv2ray-v26.10.17.aar')
+    implementation files('libs/ffmpeg-kit-min-gpl-7.1.7.aar')
+    implementation files('libs/smart-exception-java-0.2.1.jar')
+    implementation files('libs/smart-exception-common-0.2.1.jar')
+}

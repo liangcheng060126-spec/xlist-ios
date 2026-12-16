@@ -1,3 +1,7 @@
+import 'package:xlist/helper/folder_order.dart';
+import 'package:xlist/services/diagnostic_log.dart';
+import 'package:xlist/helper/navigation_config.dart';
+import 'package:xlist/helper/hidden_folders.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart' hide Response;
@@ -13,7 +17,44 @@ import 'package:xlist/storages/index.dart';
 import 'package:xlist/repositorys/index.dart';
 import 'package:xlist/database/entity/index.dart';
 
-class HomepageController extends GetxController {
+class HomepageController extends GetxController with FolderOrdering {
+  final tabIndex = 0.obs;
+  final HiddenFolderStore _hiddenFolders = HiddenFolderStore();
+  List<String> get hiddenFolderNames => _hiddenFolders.read(folderOrderScope);
+  List<ObjectModel> get visibleObjects =>
+      HiddenFolderStore.visible(objects.toList(), hiddenFolderNames);
+
+  Future<void> hideFolder(String name) async {
+    final scope = folderOrderScope;
+    await _hiddenFolders.hide(scope, name);
+    if (folderOrderScope == scope) objects.refresh();
+  }
+
+  Future<void> restoreHiddenFolder([String? name]) async {
+    final scope = folderOrderScope;
+    if (name == null) {
+      await _hiddenFolders.restoreAll(scope);
+    } else {
+      await _hiddenFolders.restore(scope, name);
+    }
+    if (folderOrderScope == scope) objects.refresh();
+  }
+
+  final navigationTabs =
+      NavigationConfig.decode(Get.find<PreferencesStorage>().navigationTabs.val)
+          .obs;
+
+  void setNavigationTabs(List<int> ids) {
+    final encoded = NavigationConfig.encode(ids);
+    Get.find<PreferencesStorage>().navigationTabs.val = encoded;
+    navigationTabs.assignAll(ids);
+    if (!ids.contains(tabIndex.value)) tabIndex.value = ids.first;
+  }
+
+  @override
+  String get folderOrderScope => FolderOrder.scope(
+      serverId.value, Get.find<UserStorage>().serverUrl.val, '/');
+
   final userInfo = UserModel().obs; // 用户信息
   final objects = <ObjectModel>[].obs; // Object 数据
   final isFirstLoading = true.obs; // 是否是第一次加载
@@ -37,6 +78,9 @@ class HomepageController extends GetxController {
   @override
   void onInit() async {
     super.onInit();
+    if (!navigationTabs.contains(tabIndex.value)) {
+      tabIndex.value = navigationTabs.first;
+    }
 
     // 获取服务器信息
     final server = await DatabaseService.to.database.serverDao
@@ -60,11 +104,14 @@ class HomepageController extends GetxController {
     isFirstLoading.value = false;
 
     // 绑定进度监听
-    DownloadService.to.bindBackgroundIsolate((id, status, progress) {});
   }
 
   /// 获取对象列表
-  Future<void> getObjectList({bool refresh = false}) async {
+  Future<void> getObjectList(
+      {bool refresh = false, bool retryAuth = true}) async {
+    final elapsed = Stopwatch()..start();
+    DiagnosticLog.instance
+        .record('directory.load_start', {'source': 'home', 'refresh': refresh});
     try {
       final response = await ObjectRepository.getList(
         path: '/',
@@ -73,6 +120,15 @@ class HomepageController extends GetxController {
       );
 
       // 权限校验
+      if (response['code'] == 401 && retryAuth) {
+        final server = await DatabaseService.to.database.serverDao
+            .findServerById(serverId.value);
+        if (server != null) {
+          await resetUserToken(server, force: true);
+          await getObjectList(refresh: refresh, retryAuth: false);
+          return;
+        }
+      }
       if (response['code'] == 403) {
         final text = await showTextInputDialog(
           context: Get.context!,
@@ -98,6 +154,9 @@ class HomepageController extends GetxController {
       }
 
       // 格式化数据
+      if (response['code'] != 200) {
+        throw Exception(response['message'] ?? 'Failed to list files');
+      }
       final data = FsListModel.fromJson(response['data']);
 
       // 排序
@@ -105,9 +164,17 @@ class HomepageController extends GetxController {
           CommonUtils.sortObjectList(data.content ?? [], sortType.value);
 
       objects.clear(); // 清空数据
-      objects.addAll(_list);
+      objects.addAll(applyFolderOrder(_list));
       objects.refresh(); // 刷新数据
-    } catch (e) {}
+      DiagnosticLog.instance.record('directory.loaded', {
+        'source': 'home',
+        'count': objects.length,
+        'elapsed_ms': elapsed.elapsedMilliseconds
+      });
+    } catch (e) {
+      DiagnosticLog.instance.error('directory.error', e, StackTrace.current);
+      SmartDialog.showToast(e.toString());
+    }
   }
 
   /// 重置用户 token
@@ -118,9 +185,11 @@ class HomepageController extends GetxController {
     ServerEntity server, {
     bool force = false,
   }) async {
-    try {
-      userInfo.value = await UserRepository.me();
-    } catch (e) {}
+    if (!force) {
+      try {
+        userInfo.value = await UserRepository.me();
+      } catch (e) {}
+    }
 
     // 如果可以获取到用户信息, 不需要重新获取 token
     final userId = Get.find<UserStorage>().id.val;
@@ -177,7 +246,7 @@ class HomepageController extends GetxController {
     // 获取用户信息
     try {
       _userInfo = await UserRepository.me();
-      Get.find<UserStorage>().id.val = userInfo.value.id.toString();
+      Get.find<UserStorage>().id.val = _userInfo.id?.toString() ?? '';
     } catch (e) {
       SmartDialog.showToast(e.toString());
     }
@@ -189,9 +258,10 @@ class HomepageController extends GetxController {
 
   @override
   void onClose() {
-    super.onClose();
+    scrollController.dispose();
+    easyRefreshController.dispose();
 
     // 解绑进度监听
-    DownloadService.to.unbindBackgroundIsolate();
+    super.onClose();
   }
 }

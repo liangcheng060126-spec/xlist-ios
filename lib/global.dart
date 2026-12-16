@@ -10,6 +10,10 @@ import 'package:get_storage/get_storage.dart';
 import 'package:xlist/services/index.dart';
 import 'package:xlist/storages/index.dart';
 import 'package:xlist/constants/index.dart';
+import 'package:xlist/services/grid_density.dart';
+import 'package:xlist/services/proxy_service.dart';
+import 'package:xlist/services/lan_share_service.dart';
+import 'package:xlist/services/lan_library_service.dart';
 
 // 全局配置
 class Global {
@@ -32,6 +36,7 @@ class Global {
     await Get.put(CommonStorage());
     await Get.putAsync(() => UserStorage().init());
     await Get.putAsync(() => PreferencesStorage().init());
+    Get.put(GridDensity());
 
     // Init Getx Service
     await Get.put(BrowserService());
@@ -40,6 +45,9 @@ class Global {
     await Get.putAsync(() => DownloadService().init());
     await Get.putAsync(() => DeviceInfoService().init());
     await Get.putAsync(() => PlayerNotificationService().init());
+    await Get.putAsync(() => ProxyService().init());
+    Get.put(LanShareService());
+    Get.put(LanLibraryService());
 
     // 读取设备第一次打开
     final isFirstOpen = Get.find<PreferencesStorage>().isFirstOpen;

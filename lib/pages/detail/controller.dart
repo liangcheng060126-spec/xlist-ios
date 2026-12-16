@@ -1,7 +1,10 @@
+import 'package:xlist/helper/folder_order.dart';
+import 'package:xlist/services/diagnostic_log.dart';
 import 'package:get/get.dart';
 import 'package:flutter/material.dart';
 import 'package:easy_refresh/easy_refresh.dart';
 import 'package:adaptive_dialog/adaptive_dialog.dart';
+import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 
 import 'package:xlist/common/index.dart';
 import 'package:xlist/models/index.dart';
@@ -11,7 +14,11 @@ import 'package:xlist/repositorys/index.dart';
 import 'package:xlist/pages/homepage/index.dart';
 import 'package:xlist/database/entity/index.dart';
 
-class DetailController extends GetxController {
+class DetailController extends GetxController with FolderOrdering {
+  @override
+  String get folderOrderScope => FolderOrder.scope(
+      serverId, Get.find<UserStorage>().serverUrl.val, '${path}${name}/');
+
   final userInfo = UserModel().obs; // 用户信息
   final objects = <ObjectModel>[].obs; // Object 数据
   final isFirstLoading = true.obs; // 是否是第一次加载
@@ -39,44 +46,64 @@ class DetailController extends GetxController {
   @override
   void onInit() async {
     super.onInit();
-
-    // 获取目录密码
-    final passwordManager = await DatabaseService.to.database.passwordManagerDao
-        .findPasswordManagerByPath(serverId, '${path}${name}');
-    if (passwordManager != null && passwordManager.isNotEmpty) {
-      password = passwordManager.last.password;
-    }
-
-    // 获取用户信息
     try {
-      userInfo.value = await UserRepository.me();
-    } catch (e) {}
+      // 获取目录密码
+      final passwordManager = await DatabaseService
+          .to.database.passwordManagerDao
+          .findPasswordManagerByPath(serverId, '${path}${name}');
+      if (isClosed) return;
+      if (passwordManager != null && passwordManager.isNotEmpty) {
+        password = passwordManager.last.password;
+      }
 
-    // 加载完成
-    await getObjectList();
-    isFirstLoading.value = false;
+      // 获取用户信息
+      try {
+        final user = await UserRepository.me();
+        if (isClosed) return;
+        userInfo.value = user;
+      } catch (e) {}
+      if (isClosed) return;
 
-    // 绑定进度监听
-    DownloadService.to.bindBackgroundIsolate((id, status, progress) {});
+      // 加载完成
+      await getObjectList();
+      if (isClosed) return;
+      isFirstLoading.value = false;
+
+      // 绑定进度监听
+    } catch (e, stack) {
+      if (isClosed) return;
+      isFirstLoading.value = false;
+      DiagnosticLog.instance.error('directory.init_error', e, stack);
+      SmartDialog.showToast('目录加载失败，请返回后重试');
+    }
   }
 
   /// 获取对象列表
-  Future<void> getObjectList({bool refresh = false}) async {
+  Future<void> getObjectList(
+      {bool refresh = false, bool retryAuth = true}) async {
+    if (isClosed) return;
+    final elapsed = Stopwatch()..start();
+    DiagnosticLog.instance.record(
+        'directory.load_start', {'source': 'detail', 'refresh': refresh});
     try {
       final response = await ObjectRepository.getList(
         path: '${path}${name}',
         password: password,
         refresh: refresh,
       );
+      if (isClosed) return;
 
       // 未登录, 强制刷新 token
-      if (response['code'] == 401) {
+      if (response['code'] == 401 && retryAuth) {
         final server = await DatabaseService.to.database.serverDao
             .findServerById(serverId);
+        if (isClosed) return;
         if (server != null) {
-          userInfo.value = await Get.find<HomepageController>()
+          final user = await Get.find<HomepageController>()
               .resetUserToken(server, force: true);
-          await getObjectList(refresh: refresh);
+          if (isClosed) return;
+          userInfo.value = user;
+          await getObjectList(refresh: refresh, retryAuth: false);
           return;
         }
       }
@@ -93,6 +120,7 @@ class DetailController extends GetxController {
             DialogTextField(hintText: 'detail_dialog_password_hint'.tr),
           ],
         );
+        if (isClosed) return;
         if (text == null) {
           Get.back();
           return;
@@ -105,12 +133,16 @@ class DetailController extends GetxController {
               serverId: serverId, path: '${path}${name}', password: text.first),
         );
 
+        if (isClosed) return;
         password = text.first;
         await getObjectList(refresh: refresh);
         return;
       }
 
       // 格式化数据
+      if (response['code'] != 200) {
+        throw Exception(response['message'] ?? 'Failed to list files');
+      }
       final data = FsListModel.fromJson(response['data']);
 
       // 排序
@@ -118,16 +150,26 @@ class DetailController extends GetxController {
           CommonUtils.sortObjectList(data.content ?? [], sortType.value);
 
       objects.clear(); // 清空数据
-      objects.addAll(_list);
+      objects.addAll(applyFolderOrder(_list));
       objects.refresh(); // 刷新数据
-    } catch (e) {}
+      DiagnosticLog.instance.record('directory.loaded', {
+        'source': 'detail',
+        'count': objects.length,
+        'elapsed_ms': elapsed.elapsedMilliseconds
+      });
+    } catch (e) {
+      if (isClosed) return;
+      DiagnosticLog.instance.error('directory.error', e, StackTrace.current);
+      SmartDialog.showToast(e.toString());
+    }
   }
 
   @override
   void onClose() {
-    super.onClose();
+    scrollController.dispose();
+    easyRefreshController.dispose();
 
     // 解绑进度监听
-    DownloadService.to.unbindBackgroundIsolate();
+    super.onClose();
   }
 }

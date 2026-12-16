@@ -12,6 +12,8 @@ class TextFieldHelper {
     bool isRequired = false,
     EdgeInsetsGeometry? padding,
     TextInputType keyboardType = TextInputType.text,
+    bool obscureText = false,
+    Widget? suffixIcon,
   }) {
     Widget _title = Row(
       children: [
@@ -44,8 +46,14 @@ class TextFieldHelper {
           TextField(
             controller: controller,
             keyboardType: keyboardType,
+            obscureText: obscureText,
+            autocorrect:
+                !obscureText && keyboardType != TextInputType.visiblePassword,
+            enableSuggestions:
+                !obscureText && keyboardType != TextInputType.visiblePassword,
             decoration: InputDecoration(
               isDense: true,
+              suffixIcon: suffixIcon,
               hintText: placeholder,
               hintStyle:
                   Get.textTheme.bodyLarge?.copyWith(color: Colors.grey[600]!),

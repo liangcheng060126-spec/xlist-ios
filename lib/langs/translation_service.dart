@@ -5,7 +5,9 @@ import 'en_US.dart';
 import 'zh_Hans.dart';
 
 class TranslationService extends Translations {
-  static Locale? get locale => Get.deviceLocale;
+  static Locale? get locale => Get.deviceLocale?.languageCode == 'zh'
+      ? const Locale('zh', 'Hans')
+      : Get.deviceLocale;
   static final fallbackLocale = Locale('en', 'US');
 
   @override

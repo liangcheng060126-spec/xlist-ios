@@ -1,5 +1,5 @@
 import 'package:get/get.dart';
-import 'package:keframe/keframe.dart';
+import 'package:xlist/components/file_browser_scroll_physics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
@@ -11,15 +11,38 @@ import 'package:xlist/helper/index.dart';
 import 'package:xlist/constants/index.dart';
 import 'package:xlist/components/index.dart';
 import 'package:xlist/pages/detail/index.dart';
+import 'package:xlist/components/folder_drag_mode_surface.dart';
 
-class DetailPage extends StatelessWidget {
+class DetailPage extends StatefulWidget {
   final String? tag;
   final String? previousPageTitle;
-  DetailController get controller => Get.find<DetailController>(tag: tag);
 
   /// 构造函数
-  DetailPage({Key? key, this.tag, this.previousPageTitle}) : super(key: key) {
-    Get.put<DetailController>(DetailController(), tag: tag);
+  const DetailPage({Key? key, this.tag, this.previousPageTitle})
+      : super(key: key);
+
+  @override
+  State<DetailPage> createState() => _DetailPageState();
+}
+
+class _DetailPageState extends State<DetailPage> {
+  static int _nextRouteId = 0;
+  late final String tag;
+  late final DetailController controller;
+
+  @override
+  void initState() {
+    super.initState();
+    // A path can be opened again while its previous route is animating out.
+    // Keep each route's controller alive until its widgets have unmounted.
+    tag = '${widget.tag ?? 'detail'}#${_nextRouteId++}';
+    controller = Get.put(DetailController(), tag: tag, permanent: true);
+  }
+
+  @override
+  void dispose() {
+    Get.delete<DetailController>(tag: tag, force: true);
+    super.dispose();
   }
 
   // NavigationBar
@@ -27,7 +50,12 @@ class DetailPage extends StatelessWidget {
     return CupertinoNavigationBar(
       backgroundColor: Get.theme.scaffoldBackgroundColor,
       border: Border.all(width: 0, color: Colors.transparent),
-      leading: CommonUtils.backButton,
+      leading: Obx(() => controller.isFolderDragMode.value
+          ? CupertinoButton(
+              padding: EdgeInsets.zero,
+              onPressed: controller.stopFolderDragMode,
+              child: const Text('完成'))
+          : CommonUtils.backButton),
       middle: Text(
         controller.name,
         maxLines: 1,
@@ -38,7 +66,7 @@ class DetailPage extends StatelessWidget {
           controller: controller,
           path: '${controller.path}${controller.name}',
           source: PageSource.DETAIL,
-          pageTag: tag ?? '',
+          pageTag: tag,
         ),
       ),
     );
@@ -55,25 +83,29 @@ class DetailPage extends StatelessWidget {
       );
     }
 
-    return SizeCacheWidget(
-      child: controller.layoutType.value == LayoutType.GRID
-          ? ObjectGridComponent(
-              tag: tag ?? '',
-              source: PageSource.DETAIL,
-              userInfo: controller.userInfo.value,
-              path: '${controller.path}${controller.name}/',
-              objects: controller.objects.value,
-              isShowPreview: controller.isShowPreview.value,
-            )
-          : ObjectListComponent(
-              tag: tag ?? '',
-              source: PageSource.DETAIL,
-              userInfo: controller.userInfo.value,
-              path: '${controller.path}${controller.name}/',
-              objects: controller.objects.value,
-              isShowPreview: controller.isShowPreview.value,
-            ),
-    );
+    return controller.layoutType.value == LayoutType.GRID
+        ? ObjectGridComponent(
+            tag: tag,
+            source: PageSource.DETAIL,
+            userInfo: controller.userInfo.value,
+            path: '${controller.path}${controller.name}/',
+            objects: controller.objects.toList(),
+            isShowPreview: controller.isShowPreview.value,
+            folderOrderScope: controller.folderOrderScope,
+            onFolderMove: controller.reorderFolders,
+            dragMode: controller.isFolderDragMode.value,
+          )
+        : ObjectListComponent(
+            tag: tag,
+            source: PageSource.DETAIL,
+            userInfo: controller.userInfo.value,
+            path: '${controller.path}${controller.name}/',
+            objects: controller.objects.toList(),
+            isShowPreview: controller.isShowPreview.value,
+            folderOrderScope: controller.folderOrderScope,
+            onFolderMove: controller.reorderFolders,
+            dragMode: controller.isFolderDragMode.value,
+          );
   }
 
   // ScrollView
@@ -81,6 +113,8 @@ class DetailPage extends StatelessWidget {
   Widget _buildCustomScrollView() {
     return CustomScrollView(
       shrinkWrap: false,
+      physics: const FileBrowserScrollPhysics(),
+      cacheExtent: FileBrowserScrollPhysics.cacheExtent,
       controller: controller.scrollController,
       slivers: <Widget>[
         HeaderLocator.sliver(),
@@ -88,9 +122,10 @@ class DetailPage extends StatelessWidget {
           padding: EdgeInsets.symmetric(
               horizontal: CommonUtils.isPad ? 20 : 50.r, vertical: 30.r),
           sliver: SliverToBoxAdapter(
-            child: SearchComponent(
+            child: DragInteractionBlocker(
+                child: SearchComponent(
               path: '${controller.path}${controller.name}',
-            ),
+            )),
           ),
         ),
         SliverPadding(
@@ -108,19 +143,25 @@ class DetailPage extends StatelessWidget {
     return CupertinoPageScaffold(
       navigationBar: _buildNavigationBar(),
       child: SafeArea(
-        child: EasyRefresh(
-          controller: controller.easyRefreshController,
-          header: CupertinoHeader(
-              position: IndicatorPosition.locator, safeArea: false),
-          footer: CupertinoFooter(position: IndicatorPosition.locator),
-          onRefresh: () async {
-            await HapticFeedback.selectionClick();
-            await controller.getObjectList();
-            controller.easyRefreshController.finishRefresh();
-            controller.easyRefreshController.resetFooter();
-          },
-          child: _buildCustomScrollView(),
-        ),
+        child: Obx(() => FolderDragModeSurface(
+            active: controller.isFolderDragMode.value,
+            onActivate: controller.startFolderDragMode,
+            onDone: controller.stopFolderDragMode,
+            child: EasyRefresh(
+              controller: controller.easyRefreshController,
+              header: CupertinoHeader(
+                  position: IndicatorPosition.locator, safeArea: false),
+              footer: CupertinoFooter(position: IndicatorPosition.locator),
+              onRefresh: () async {
+                await HapticFeedback.selectionClick();
+                if (!mounted) return;
+                await controller.getObjectList();
+                if (!mounted) return;
+                controller.easyRefreshController.finishRefresh();
+                controller.easyRefreshController.resetFooter();
+              },
+              child: _buildCustomScrollView(),
+            ))),
       ),
     );
   }

@@ -8,6 +8,9 @@ import 'package:xlist/common/index.dart';
 import 'package:xlist/helper/index.dart';
 import 'package:xlist/storages/index.dart';
 import 'package:xlist/constants/index.dart';
+import 'package:xlist/components/grid_density_menu.dart';
+import 'package:xlist/services/grid_density.dart';
+import 'package:xlist/helper/folder_order.dart';
 
 class ButtonHelper {
   /// 创建一个默认的按钮
@@ -148,7 +151,31 @@ class ButtonHelper {
           Get.find<PreferencesStorage>().layoutType.val = LayoutType.GRID;
         },
       ),
+      if (Get.isRegistered<GridDensity>()) const GridDensityMenu(),
     ]);
+
+    final supportsFolderOrder =
+        source == PageSource.HOMEPAGE || source == PageSource.DETAIL;
+    if (supportsFolderOrder) {
+      items.addAll([
+        PullDownMenuDivider.large(),
+        PullDownMenuItem(
+          title: controller.isFolderDragMode.value ? '完成拖动排序' : '进入拖动模式',
+          tapHandler: PullDownMenuItem.delayedTapHandler,
+          icon: controller.isFolderDragMode.value
+              ? CupertinoIcons.checkmark
+              : CupertinoIcons.hand_draw,
+          onTap: () => controller.isFolderDragMode.value
+              ? controller.stopFolderDragMode()
+              : controller.startFolderDragMode(),
+        ),
+        PullDownMenuItem(
+          title: '重置本目录文件夹顺序',
+          icon: CupertinoIcons.arrow_counterclockwise,
+          onTap: () => controller.resetFolderOrder(),
+        ),
+      ]);
+    }
 
     // 目前选择的排序方式
     final sortType = controller.sortType.value;
@@ -156,6 +183,22 @@ class ButtonHelper {
     // 排序
     items.addAll([
       PullDownMenuDivider.large(),
+      if (supportsFolderOrder)
+        PullDownMenuItem(
+          title: '点击频率（从高到低）',
+          icon:
+              sortType == SortType.CLICK_DESC ? CupertinoIcons.checkmark : null,
+          onTap: () async {
+            // assignAll is a Dart extension: dynamic dispatch cannot find it.
+            final folderController = controller as FolderOrdering;
+            folderController.sortType.value = SortType.CLICK_DESC;
+            Get.find<PreferencesStorage>().sortType.val = SortType.CLICK_DESC;
+            await folderController.clearFolderOrder();
+            if (folderController.isClosed) return;
+            folderController.objects.assignAll(folderController
+                .applyFolderOrder(folderController.objects.toList()));
+          },
+        ),
       PullDownMenuItem(
         title: 'pull_down_time'.tr,
         icon: [0, 1].contains(sortType)
@@ -169,6 +212,7 @@ class ButtonHelper {
               : controller.sortType.value = 0;
           Get.find<PreferencesStorage>().sortType.val =
               controller.sortType.value;
+          if (supportsFolderOrder) await controller.clearFolderOrder();
           await controller.getObjectList();
         },
       ),
@@ -185,22 +229,45 @@ class ButtonHelper {
               : controller.sortType.value = 3;
           Get.find<PreferencesStorage>().sortType.val =
               controller.sortType.value;
+          if (supportsFolderOrder) await controller.clearFolderOrder();
           await controller.getObjectList();
         },
       ),
     ]);
 
-    return PullDownButton(
-      itemBuilder: (context) => items,
-      buttonBuilder: (context, showMenu) => CupertinoButton(
-        onPressed: showMenu,
-        padding: EdgeInsets.zero,
-        alignment: Alignment.centerRight,
-        child: Icon(
-          CupertinoIcons.ellipsis_circle,
-          size: CommonUtils.navIconSize,
-        ),
-      ),
-    );
+    return _ObjectMenuButton(items: items);
   }
+}
+
+/// The menu package creates different fallback controllers for its scrollbar
+/// and scroll view. Supply one owned controller for the entire menu lifetime.
+class _ObjectMenuButton extends StatefulWidget {
+  const _ObjectMenuButton({required this.items});
+  final List<PullDownMenuEntry> items;
+  @override
+  State<_ObjectMenuButton> createState() => _ObjectMenuButtonState();
+}
+
+class _ObjectMenuButtonState extends State<_ObjectMenuButton> {
+  final _scrollController = ScrollController();
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => PullDownButton(
+        scrollController: _scrollController,
+        itemBuilder: (context) => widget.items,
+        buttonBuilder: (context, showMenu) => CupertinoButton(
+          onPressed: showMenu,
+          padding: EdgeInsets.zero,
+          alignment: Alignment.centerRight,
+          child: Icon(
+            CupertinoIcons.ellipsis_circle,
+            size: CommonUtils.navIconSize,
+          ),
+        ),
+      );
 }

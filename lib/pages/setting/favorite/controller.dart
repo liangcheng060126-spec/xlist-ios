@@ -38,6 +38,7 @@ class FavoriteController extends GetxController {
       final _favoriteList = await DatabaseService.to.database.favoriteDao
           .findFavoriteByServerId(serverId, pageSize, currentIndex);
 
+      if (isClosed) return;
       // 判断是否为空
       if (currentIndex == 0) isEmpty.value = _favoriteList.isEmpty;
       final isLastPage = _favoriteList.length < pageSize;
@@ -46,8 +47,16 @@ class FavoriteController extends GetxController {
           : pagingController.appendPage(
               _favoriteList, currentIndex + _favoriteList.length);
     } catch (e) {
+      if (!isClosed) pagingController.error = '读取收藏失败，请重试';
       SmartDialog.showToast(e.toString());
     }
+  }
+
+  @override
+  void onClose() {
+    scrollController.dispose();
+    pagingController.dispose();
+    super.onClose();
   }
 
   /// 删除收藏文件
@@ -119,7 +128,14 @@ class FavoriteController extends GetxController {
     try {
       SmartDialog.showLoading();
       final _sortType = Get.find<PreferencesStorage>().sortType.val;
-      final response = await ObjectRepository.getList(path: entity.path);
+      final directory =
+          entity.path == '/' ? '/' : entity.path.replaceAll(RegExp(r'/+$'), '');
+      final passwords = await DatabaseService.to.database.passwordManagerDao
+          .findPasswordManagerByPath(serverId, directory);
+      final response = await ObjectRepository.getList(
+          path: entity.path,
+          password:
+              passwords?.isNotEmpty == true ? passwords!.last.password : '');
       if (response['code'] == 200) {
         final data = FsListModel.fromJson(response['data']);
         _objects = CommonUtils.sortObjectList(data.content ?? [], _sortType);

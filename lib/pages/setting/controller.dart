@@ -28,6 +28,8 @@ class SettingController extends GetxController {
   // 显示预览图
   final isShowPreview = Get.find<PreferencesStorage>().isShowPreview.val.obs;
 
+  final lanThumbnailStore = Get.find<PreferencesStorage>().lanThumbnailStore.val.obs;
+
   // 主题
   final themeModeText = ''.obs;
   final InAppReview inAppReview = InAppReview.instance;

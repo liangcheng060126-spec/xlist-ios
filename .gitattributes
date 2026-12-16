@@ -1,0 +1,8 @@
+# APK verification compares bundled web files byte for byte across platforms.
+/android/app/src/main/assets/lan_share/** -text whitespace=cr-at-eol
+*.aar binary
+*.jar binary
+*.wasm binary
+*.png binary
+*.jpg binary
+*.sh text eol=lf

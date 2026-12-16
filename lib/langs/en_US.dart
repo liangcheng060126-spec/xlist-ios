@@ -198,4 +198,6 @@ const Map<String, String> en_US = {
 
   // Error
   'no_data': 'No data',
+  'video_retry_software': 'Retry with software decoding',
+  'video_retry_hardware': 'Retry with hardware decoding',
 };

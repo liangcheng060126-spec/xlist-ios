@@ -34,7 +34,10 @@ class PlayerNotificationService extends GetxService {
 
 class PlayerNotificationHandler extends BaseAudioHandler
     with QueueHandler, SeekHandler {
-  late StreamController<PlaybackState> streamController;
+  StreamController<PlaybackState>? _streamController;
+  StreamController<PlaybackState> get streamController => _streamController!;
+  FijkPlayer? _activePlayer;
+  void Function()? _removePlayerListener;
 
   // Convert fijkplayer state into audio_service state.
   static final FIJK_TO_PROCESSING_STATE = {
@@ -135,27 +138,54 @@ class PlayerNotificationHandler extends BaseAudioHandler
   /// [player] is the fijkplayer instance.
   void initializeStreamController(
       FijkPlayer player, bool isPlaylist, bool isVideo) {
+    final previous = _activePlayer;
+    if (previous != null) closeStreamController(previous);
+    _activePlayer = player;
     _isVideo = isVideo;
     _isPlaylist = isPlaylist;
     void _fijkValueListener() => updatePlaybackState(player);
-    void startStream() => player.addListener(_fijkValueListener);
-    void stopStream() {
-      player.removeListener(_fijkValueListener);
-      streamController.close();
+    void startStream() {
+      if (identical(_activePlayer, player))
+        player.addListener(_fijkValueListener);
     }
 
+    void detach() => player.removeListener(_fijkValueListener);
+    _removePlayerListener = detach;
+    late final StreamController<PlaybackState> controller;
+
     // Start the stream
-    streamController = StreamController<PlaybackState>(
+    controller = StreamController<PlaybackState>(
       onListen: startStream,
-      onPause: stopStream,
+      onPause: detach,
       onResume: startStream,
-      onCancel: stopStream,
+      onCancel: () {
+        detach();
+        if (!controller.isClosed) unawaited(controller.close());
+      },
     );
+    _streamController = controller;
+  }
+
+  void closeStreamController(FijkPlayer player) {
+    if (!identical(_activePlayer, player)) return;
+    _activePlayer = null;
+    _removePlayerListener?.call();
+    _removePlayerListener = null;
+    final controller = _streamController;
+    if (controller != null && !controller.isClosed) {
+      controller.add(PlaybackState());
+      unawaited(controller.close());
+    }
   }
 
   /// Broadcast media item changes.
   /// [player] is the fijkplayer instance.
   void updatePlaybackState(FijkPlayer player) {
+    final controller = _streamController;
+    // Ignore callbacks belonging to a closed/replaced playback session.
+    if (!identical(_activePlayer, player) ||
+        controller == null ||
+        controller.isClosed) return;
     bool _isPlaying() => player.value.state == FijkState.started;
 
     // AudioProcessingState
@@ -165,7 +195,7 @@ class PlayerNotificationHandler extends BaseAudioHandler
           AudioProcessingState.idle;
     }
 
-    streamController.add(PlaybackState(
+    controller.add(PlaybackState(
       controls: [
         _isPlaylist ?? false
             ? MediaControl.skipToPrevious

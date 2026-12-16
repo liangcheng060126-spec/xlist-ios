@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:async';
 
 import 'package:get/get.dart';
 import 'package:path/path.dart' as p;
@@ -18,8 +19,22 @@ import 'package:xlist/pages/detail/index.dart';
 import 'package:xlist/pages/homepage/index.dart';
 import 'package:xlist/pages/directory/index.dart';
 import 'package:xlist/helper/preview_helper.dart';
+import 'package:xlist/helper/click_frequency.dart';
+import 'package:xlist/helper/folder_order.dart';
 
 class ObjectHelper {
+  static void recordClick(
+      {required String path, required int type, required String name}) {
+    if (!Get.isRegistered<UserStorage>()) return;
+    final user = Get.find<UserStorage>();
+    if (user.serverId.val == 0 || user.serverUrl.val.isEmpty) return;
+    final scope =
+        FolderOrder.scope(user.serverId.val, user.serverUrl.val, path);
+    unawaited(ClickFrequencyStore.instance
+        .record(scope, name, folder: type == FileType.FOLDER)
+        .catchError((_) {}));
+  }
+
   /// 文件点击事件
   /// [path] 文件路径
   /// [type] 文件类型
@@ -29,7 +44,9 @@ class ObjectHelper {
     required int type,
     required String name,
     List<ObjectModel>? objects,
+    bool fullScreen = false,
   }) {
+    recordClick(path: path, type: type, name: name);
     // 文件夹
     if (type == FileType.FOLDER) {
       final tag = '${path}${name}';
@@ -50,8 +67,12 @@ class ObjectHelper {
 
     // 预览视频
     if (PreviewHelper.isVideo(name)) {
-      Get.toNamed(Routes.VIDEO_PLAYER,
-          arguments: {'path': path, 'name': name, 'objects': objects});
+      Get.toNamed(Routes.VIDEO_PLAYER, arguments: {
+        'path': path,
+        'name': name,
+        'objects': objects,
+        'fullScreen': fullScreen
+      });
       return;
     }
 

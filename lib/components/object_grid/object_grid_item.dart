@@ -3,9 +3,8 @@ import 'package:jiffy/jiffy.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:xlist/components/object_thumbnail.dart';
 
-import 'package:xlist/gen/index.dart';
 import 'package:xlist/helper/index.dart';
 import 'package:xlist/models/index.dart';
 import 'package:xlist/common/index.dart';
@@ -14,11 +13,19 @@ import 'package:xlist/constants/index.dart';
 class ObjectGridItem extends StatefulWidget {
   final ObjectModel object;
   final bool isShowPreview;
+  final String? previewFallback;
+  final String? parentPath;
+  final double iconSize;
+  final double fontScale;
 
   const ObjectGridItem({
     Key? key,
     required this.object,
     required this.isShowPreview,
+    this.previewFallback,
+    this.parentPath,
+    this.iconSize = 65,
+    this.fontScale = 1,
   }) : super(key: key);
 
   @override
@@ -32,23 +39,23 @@ class _ObjectGridItemState extends State<ObjectGridItem>
   /// 构建图标
   Widget _buildIcon() {
     if (widget.isShowPreview &&
-        object.thumb != null &&
-        object.thumb!.isNotEmpty) {
+        ((object.thumb?.isNotEmpty ?? false) ||
+            widget.previewFallback != null ||
+            (widget.parentPath != null &&
+                PreviewHelper.isVideo(object.name ?? '')))) {
       return Stack(
         alignment: Alignment.center,
         children: [
           Container(
-            width: 65,
-            height: 65,
+            width: widget.iconSize,
+            height: widget.iconSize,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(10),
-              child: CachedNetworkImage(
-                imageUrl: object.thumb!,
-                fit: BoxFit.cover,
-                placeholder: (context, url) => CupertinoActivityIndicator(),
-                errorWidget: (context, url, error) =>
-                    Assets.common.logo.image(),
-              ),
+              child: ObjectThumbnail(
+                  object: object,
+                  size: widget.iconSize,
+                  parentPath: widget.parentPath,
+                  fallbackUrl: widget.previewFallback),
             ),
           ),
           PreviewHelper.isVideo(object.name ?? '')
@@ -59,7 +66,7 @@ class _ObjectGridItemState extends State<ObjectGridItem>
                     padding: EdgeInsets.all(2.r),
                     child: Icon(
                       CupertinoIcons.video_camera_solid,
-                      size: 20,
+                      size: (widget.iconSize * 0.3).clamp(12, 22).toDouble(),
                       color: Colors.white.withOpacity(0.8),
                     ),
                   ),
@@ -71,13 +78,21 @@ class _ObjectGridItemState extends State<ObjectGridItem>
 
     return Icon(
       FileType.getIcon(object.type ?? 0, object.name ?? ''),
-      size: 65,
+      size: widget.iconSize,
       color: Get.theme.primaryColor,
     );
   }
 
   /// 构建列表项
   Widget _buildTitleAndTime() {
+    final titleStyle = Get.textTheme.bodyLarge?.copyWith(
+        fontSize: (Get.textTheme.bodyLarge?.fontSize ?? 16) * widget.fontScale,
+        height: 1.3);
+    final detailStyle = Get.textTheme.bodySmall?.copyWith(
+        fontSize: ((Get.textTheme.bodySmall?.fontSize ?? 12) * widget.fontScale)
+            .clamp(10, 16)
+            .toDouble(),
+        height: 1.3);
     // 格式化时间
     final modified = object.modified == null
         ? ''
@@ -91,20 +106,20 @@ class _ObjectGridItemState extends State<ObjectGridItem>
             object.name ?? '',
             maxLines: 2,
             textAlign: TextAlign.center,
-            style: Get.textTheme.bodyLarge,
+            style: titleStyle,
             overflow: TextOverflow.ellipsis,
           ),
         ),
-        SizedBox(height: 7.h),
+        const SizedBox(height: 4),
         Text(
           modified,
-          style: Get.textTheme.bodySmall,
+          style: detailStyle,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
         Text(
           '${object.isDir! ? '∞' : CommonUtils.formatFileSize(object.size!)}',
-          style: Get.textTheme.bodySmall,
+          style: detailStyle,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
@@ -119,7 +134,7 @@ class _ObjectGridItemState extends State<ObjectGridItem>
     return Column(
       children: [
         _buildIcon(),
-        SizedBox(height: 20.h),
+        SizedBox(height: 10 * widget.fontScale),
         _buildTitleAndTime(),
       ],
     );

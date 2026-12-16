@@ -20,7 +20,27 @@ allprojects {
     }
 }
 
-rootProject.buildDir = '../build'
+// Optional isolated output for diagnosing stale incremental resource indexes.
+rootProject.buildDir = project.findProperty('xlistBuildDir') ?: '../build'
+// Legacy plugins declare many different AGP/Kotlin versions in their own
+// buildscript blocks. Resolve one tested toolchain for the Android build.
+subprojects { child ->
+    child.buildscript.configurations.configureEach { configuration ->
+        if (configuration.name == 'classpath') {
+            configuration.resolutionStrategy.force(
+                'com.android.tools.build:gradle:7.3.0',
+                'org.jetbrains.kotlin:kotlin-gradle-plugin:1.7.10'
+            )
+        }
+    }
+    child.afterEvaluate {
+        def androidExtension = child.extensions.findByName('android')
+        if (androidExtension != null) {
+            androidExtension.compileSdkVersion 34
+            androidExtension.buildToolsVersion '34.0.0'
+        }
+    }
+}
 subprojects {
     project.buildDir = "${rootProject.buildDir}/${project.name}"
 }

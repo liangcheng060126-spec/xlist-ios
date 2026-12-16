@@ -20,7 +20,7 @@ class PreviewHelper {
     final videoSupportTypes =
         Get.find<PreferencesStorage>().videoSupportTypes.val;
     final ext = p.extension(name).replaceAll('.', '').toLowerCase();
-    return videoSupportTypes.contains(ext);
+    return ext == 'iso' || videoSupportTypes.contains(ext);
   }
 
   /// 音频类型是否支持预览

@@ -7,8 +7,21 @@ import 'package:xlist/common/index.dart';
 import 'package:xlist/constants/index.dart';
 import 'package:xlist/pages/setting/preview/image/index.dart';
 
-class SettingImagePage extends GetView<SettingImageController> {
-  const SettingImagePage({Key? key}) : super(key: key);
+class SettingImagePage extends StatefulWidget {
+  const SettingImagePage({super.key});
+  @override
+  State<SettingImagePage> createState() => _SettingImagePageState();
+}
+
+class _SettingImagePageState extends State<SettingImagePage> {
+  // Each route owns its state, including while a previous route is animating out.
+  final controller = SettingImageController();
+
+  @override
+  void dispose() {
+    controller.onClose();
+    super.dispose();
+  }
 
   // NavigationBar
   CupertinoNavigationBar _buildNavigationBar() {
@@ -61,6 +74,13 @@ class SettingImagePage extends GetView<SettingImageController> {
               ),
             ),
             children: [
+              CupertinoListTile(
+                title: const Text('漫画连续阅读'),
+                subtitle: const Text('按 1、2、10 排序，纵向无缝连读'),
+                trailing: Obx(() => CupertinoSwitch(
+                    value: controller.comicReaderEnabled.value,
+                    onChanged: controller.setComicReaderEnabled)),
+              ),
               for (var type in kSupportPreviewImageTypes)
                 _buildListTile(
                   title: type,

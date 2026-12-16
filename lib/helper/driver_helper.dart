@@ -13,20 +13,24 @@ class DriverHelper {
   /// [url] 下载地址
   static Map<String, String> getHeaders(String? provider, String? url) {
     Map<String, String> headers = {};
-    if (provider == null) return DEFAULT_HEADERS;
 
     // 获取域名
     String host = '';
-    if (url != null) host = Uri.parse(url).host;
+    if (url != null) host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
 
     // 阿里云盘
-    if (provider.startsWith(Provider.ALIYUN_DRIVE) ||
-        host.contains('aliyundrive.net')) {
+    if ((provider?.startsWith(Provider.ALIYUN_DRIVE) ?? false) ||
+        host == 'aliyundrive.net' ||
+        host.endsWith('.aliyundrive.net') ||
+        host == 'alipan.com' ||
+        host.endsWith('.alipan.com')) {
       headers = {'Referer': 'https://www.aliyundrive.com/'};
     }
 
     // 百度网盘
-    if (provider.startsWith(Provider.BAIDU) || host.contains('baidupcs.com')) {
+    if ((provider?.startsWith(Provider.BAIDU) ?? false) ||
+        host == 'baidupcs.com' ||
+        host.endsWith('.baidupcs.com')) {
       headers = {'User-Agent': 'pan.baidu.com'};
     }
 

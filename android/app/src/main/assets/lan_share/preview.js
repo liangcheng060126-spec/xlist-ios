@@ -1,0 +1,17 @@
+(() => {
+'use strict';
+const root=document.getElementById('preview'),canvas=document.getElementById('canvas'),message=document.getElementById('message');
+const controller=new AbortController();let timer=setTimeout(()=>controller.abort(),25000),disposed=false;
+const style=document.createElement('style');style.textContent='body{margin:0;background:#10111a;color:#eeeef8;font-family:system-ui}main{max-width:1400px;margin:auto;padding:24px 16px}h1{font-size:20px;overflow-wrap:anywhere}.controls{display:flex;gap:12px;margin:20px 0}button{font:inherit;background:#29273c;color:inherit;border:1px solid #4b4663;border-radius:12px;padding:10px 18px}#canvas{overflow:auto;max-height:85dvh;border-radius:16px;background:#14151f}img{display:block;width:100%;height:auto;margin:auto;touch-action:pan-x pan-y pinch-zoom}pre{padding:20px;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}.back-link{color:#b5a9ff}';document.head.append(style);
+if(root.dataset.kind==='image'){
+ const image=document.createElement('img');image.alt=document.querySelector('h1').textContent;image.src=root.dataset.media;
+ image.onload=()=>{clearTimeout(timer);message.textContent='可双指缩放，点击图片切换原始尺寸与适宽';};image.onerror=()=>{clearTimeout(timer);message.textContent='图片无法显示，可返回列表下载。';};
+ let natural=false;function fit(){natural=!natural;image.style.width=natural?'auto':'100%';image.style.maxWidth=natural?'none':'100%';document.getElementById('fit').textContent=natural?'适宽':'原始尺寸';}
+ image.onclick=fit;document.getElementById('fit').onclick=fit;canvas.append(image);document.getElementById('fit').textContent='原始尺寸';
+ (async()=>{try{let page=1,images=[],current=-1,more=true;while(more&&page<=20){const r=await fetch('browse/'+root.dataset.directory+'/'+page,{signal:controller.signal});if(!r.ok)throw Error();const data=await r.json();images.push(...data.items.filter(i=>i.kind==='image'));more=data.more===true;page++;}images.sort((a,b)=>new Intl.Collator('zh-CN',{numeric:true}).compare(a.name,b.name));current=images.findIndex(i=>i.id===root.dataset.current);for(const [id,offset] of [['prev',-1],['next',1]]){const b=document.getElementById(id);b.disabled=current<0||!images[current+offset];b.onclick=()=>{if(images[current+offset])location.href='watch/'+images[current+offset].id;};}}catch(_){document.getElementById('prev').disabled=document.getElementById('next').disabled=true;}})();
+}else{
+ document.querySelector('.controls').hidden=true;
+ (async()=>{try{const r=await fetch(root.dataset.media,{signal:controller.signal});if(!r.ok||Number(r.headers.get('content-length'))>2097152)throw Error();const reader=r.body.getReader(),chunks=[];let length=0;while(true){const {done,value}=await reader.read();if(done)break;length+=value.length;if(length>2097152){await reader.cancel();throw Error();}chunks.push(value);}if(disposed)return;const bytes=new Uint8Array(length);let p=0;for(const chunk of chunks){bytes.set(chunk,p);p+=chunk.length;}const pre=document.createElement('pre');pre.textContent=new TextDecoder('utf-8').decode(bytes);canvas.append(pre);message.textContent='';}catch(_){if(!disposed)message.textContent='文本无法预览或超过 2 MB，请返回列表下载。';}finally{clearTimeout(timer);}})();
+}
+window.addEventListener('pagehide',()=>{disposed=true;clearTimeout(timer);controller.abort();});
+})();

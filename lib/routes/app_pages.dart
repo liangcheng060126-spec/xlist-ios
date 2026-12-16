@@ -39,7 +39,6 @@ class AppPages {
     GetPage(
       name: _Paths.DETAIL,
       page: () => DetailPage(),
-      binding: DetailBinding(),
       middlewares: [AuthMiddleware()],
     ),
     GetPage(
@@ -122,7 +121,6 @@ class AppPages {
         GetPage(
           name: _Paths.PREVIEW_IMAGE,
           page: () => SettingImagePage(),
-          binding: SettingImageBinding(),
         ),
         GetPage(
           name: _Paths.PREVIEW_AUDIO,

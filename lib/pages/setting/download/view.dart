@@ -1,5 +1,4 @@
 import 'package:get/get.dart';
-import 'package:keframe/keframe.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:share_plus/share_plus.dart';
@@ -11,6 +10,10 @@ import 'package:xlist/gen/index.dart';
 import 'package:xlist/common/index.dart';
 import 'package:xlist/constants/index.dart';
 import 'package:xlist/pages/setting/download/index.dart';
+import 'package:xlist/helper/download_transfer.dart';
+import 'package:xlist/components/local_video_thumbnail.dart';
+import 'package:xlist/helper/preview_helper.dart';
+import 'package:xlist/storages/preferences_storage.dart';
 
 class DownloadPage extends GetView<DownloadController> {
   const DownloadPage({Key? key}) : super(key: key);
@@ -26,28 +29,40 @@ class DownloadPage extends GetView<DownloadController> {
   }
 
   /// 构建图标
-  Widget _buildIcon(int type, String name) {
-    return Icon(
+  Widget _buildIcon(int type, String name,
+      {String? uri, int fileSize = 0, int modified = 0}) {
+    final size = CommonUtils.isPad ? 60.0 : 130.sp;
+    final fallback = Icon(
       FileType.getIcon(type, name),
-      size: CommonUtils.isPad ? 60 : 130.sp,
+      size: size,
       color: Get.theme.primaryColor,
     );
+    if (uri == null ||
+        !Get.find<PreferencesStorage>().isShowPreview.val ||
+        !PreviewHelper.isVideo(name) ||
+        name.toLowerCase().endsWith('.iso')) return fallback;
+    return LocalVideoThumbnail(
+        uri: uri,
+        name: name,
+        fileSize: fileSize,
+        modified: modified,
+        size: size,
+        fallback: fallback);
   }
 
   /// 列表项
   Widget _buildItem(int index) {
     final task = controller.tasks[index];
-    final entity = controller.entities.firstWhere(
+    final entity = controller.entities.firstWhereOrNull(
       (e) => e.taskId == task.taskId,
     );
+    if (entity == null) return const SizedBox.shrink();
+    final transfer = controller.transferFor(task, entity);
 
     String path = entity.path;
     if (entity.path.endsWith('/')) {
       path = entity.path.substring(0, entity.path.length - 1);
     }
-
-    String additionalInfo = task.progress == 100 ? '' : '${task.progress}%';
-    if (task.status == DownloadTaskStatus.failed) additionalInfo = 'failed'.tr;
 
     return CupertinoListSection.insetGrouped(
       backgroundColor: CommonUtils.backgroundColor,
@@ -56,7 +71,6 @@ class DownloadPage extends GetView<DownloadController> {
           : EdgeInsets.symmetric(horizontal: 50.w).copyWith(bottom: 30.h),
       children: [
         Container(
-          height: CommonUtils.isPad ? 80 : 170.h,
           width: double.infinity,
           child: Slidable(
             startActionPane: task.status == DownloadTaskStatus.complete
@@ -65,7 +79,7 @@ class DownloadPage extends GetView<DownloadController> {
                     children: [
                       SlidableAction(
                         onPressed: (context) => Share.shareXFiles(
-                            [XFile('${task.savedDir}/${entity.name}')]),
+                            [XFile(controller.filePath(task, entity))]),
                         backgroundColor: CupertinoColors.systemBlue,
                         foregroundColor: Colors.white,
                         icon: CupertinoIcons.share,
@@ -109,42 +123,44 @@ class DownloadPage extends GetView<DownloadController> {
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: () => controller.open(task, entity),
-              child: Row(
-                children: [
-                  SizedBox(width: 30.w),
-                  _buildIcon(entity.type, entity.name),
-                  SizedBox(width: 20.w),
-                  Container(
-                    width: task.progress == 100 ? 750.w : 650.w,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        SizedBox(height: CommonUtils.isPad ? 15 : 30.h),
-                        Text(
-                          entity.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Get.textTheme.bodyLarge,
+              child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                  child: Row(
+                    children: [
+                      _buildIcon(entity.type, entity.name,
+                          uri: task.status == DownloadTaskStatus.complete
+                              ? Uri.file(
+                                      '${task.savedDir}/${task.filename ?? entity.name}')
+                                  .toString()
+                              : null,
+                          fileSize: entity.size,
+                          modified: task.timeCreated),
+                      SizedBox(width: 20.w),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              entity.name,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: Get.textTheme.bodyLarge,
+                            ),
+                            SizedBox(height: 7.h),
+                            Text(
+                              path.isNotEmpty ? path : '下载文件',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Get.textTheme.bodySmall,
+                            ),
+                            const SizedBox(height: 8),
+                            DownloadTransferDetails(transfer: transfer),
+                          ],
                         ),
-                        SizedBox(height: 7.h),
-                        Text(
-                          '${CommonUtils.formatFileSize(entity.size)}${path.isNotEmpty ? ' - $path' : ''}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Get.textTheme.bodySmall,
-                        ),
-                      ],
-                    ),
-                  ),
-                  SizedBox(width: 10.w),
-                  Text(
-                    additionalInfo,
-                    style: Get.textTheme.bodyLarge?.copyWith(
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ],
-              ),
+                      ),
+                    ],
+                  )),
             ),
           ),
         ),
@@ -178,10 +194,10 @@ class DownloadPage extends GetView<DownloadController> {
 
     return SliverList(
       delegate: SliverChildBuilderDelegate(
-        (BuildContext context, int index) => FrameSeparateWidget(
-          index: index,
-          child: Obx(() => _buildItem(index)),
-        ),
+        (BuildContext context, int index) => Obx(() =>
+            index < controller.tasks.length
+                ? _buildItem(index)
+                : const SizedBox.shrink()),
         childCount: controller.tasks.length,
       ),
     );
@@ -209,7 +225,7 @@ class DownloadPage extends GetView<DownloadController> {
                 )
               : SizedBox(),
         ),
-        Obx(() => SizeCacheWidget(child: _buildSliverList())),
+        Obx(() => _buildSliverList()),
       ],
     );
   }
@@ -226,4 +242,39 @@ class DownloadPage extends GetView<DownloadController> {
       ),
     );
   }
+}
+
+class DownloadTransferDetails extends StatelessWidget {
+  const DownloadTransferDetails({super.key, required this.transfer});
+  final DownloadTransfer transfer;
+  @override
+  Widget build(BuildContext context) =>
+      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(
+              child: Text(transfer.stateLabel,
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: transfer.status == DownloadTaskStatus.failed
+                          ? Colors.red
+                          : Theme.of(context).primaryColor))),
+          if (transfer.speedLabel.isNotEmpty)
+            Text(transfer.speedLabel, style: const TextStyle(fontSize: 12)),
+        ]),
+        const SizedBox(height: 5),
+        ClipRRect(
+            borderRadius: BorderRadius.circular(5),
+            child: LinearProgressIndicator(
+                value: transfer.fraction,
+                minHeight: 5,
+                backgroundColor:
+                    Theme.of(context).primaryColor.withOpacity(.12))),
+        const SizedBox(height: 5),
+        Text(transfer.sizeLabel,
+            style: TextStyle(
+                fontSize: 12,
+                color:
+                    Theme.of(context).colorScheme.onSurface.withOpacity(.6))),
+      ]);
 }

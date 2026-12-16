@@ -18,6 +18,11 @@ import 'package:xlist/repositorys/index.dart';
 import 'package:xlist/database/entity/index.dart';
 
 class DownloadHelper {
+  static String passwordDirectoryKey(String path) {
+    final key = path.replaceAll(RegExp(r'/+$'), '');
+    return key.isEmpty ? '/' : key;
+  }
+
   /// 保存文件
   /// [path] 文件路径
   /// [name] 文件名
@@ -77,16 +82,18 @@ class DownloadHelper {
         url: object.rawUrl ?? '',
         headers: DriverHelper.getHeaders(object.provider, object.rawUrl),
         savedDir: await getDownloadPath(path),
+        fileName: name,
         showNotification: false,
       );
 
       // 添加到数据库
+      if (taskId == null) throw StateError('Unable to enqueue download');
       await DatabaseService.to.database.downloadDao.insertDownload(
         DownloadEntity(
           serverId: serverId,
           path: path,
           name: name,
-          taskId: taskId!,
+          taskId: taskId,
           type: type,
           size: size,
         ),
@@ -108,15 +115,21 @@ class DownloadHelper {
     final serverId = Get.find<UserStorage>().serverId.val;
 
     // 获取目录密码
-    final passwordManager = await DatabaseService.to.database.passwordManagerDao
-        .findPasswordManagerByPath(serverId, path);
+    final directoryKey = passwordDirectoryKey(path);
+    var passwordManager = await DatabaseService.to.database.passwordManagerDao
+        .findPasswordManagerByPath(serverId, directoryKey);
+    if ((passwordManager == null || passwordManager.isEmpty) &&
+        directoryKey != path) {
+      passwordManager = await DatabaseService.to.database.passwordManagerDao
+          .findPasswordManagerByPath(serverId, path);
+    }
     if (passwordManager != null && passwordManager.isNotEmpty) {
       password = passwordManager.last.password;
     }
 
     // 请求服务器获取下载地址
     final object = await ObjectRepository.get(
-      path: '${path}${name}',
+      path: '${path.endsWith('/') ? path : '$path/'}$name',
       password: password,
     );
 

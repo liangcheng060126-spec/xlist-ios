@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:ui';
 import 'package:get/get.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_phoenix/flutter_phoenix.dart';
@@ -10,8 +12,29 @@ import 'package:xlist/components/index.dart';
 import 'package:xlist/routes/app_pages.dart';
 import 'package:xlist/pages/splash/index.dart';
 import 'package:xlist/langs/translation_service.dart';
+import 'package:xlist/services/diagnostic_log.dart';
 
-void main() => Global.init().then((e) => runApp(Phoenix(child: XlistApp())));
+void main() {
+  runZonedGuarded(() async {
+    WidgetsFlutterBinding.ensureInitialized();
+    final log = DiagnosticLog.instance;
+    await log.init();
+    FlutterError.onError = (details) {
+      log.error('flutter.error', details.exception, details.stack);
+      FlutterError.presentError(details);
+    };
+    PlatformDispatcher.instance.onError = (error, stack) {
+      log.error('platform.error', error, stack);
+      return true;
+    };
+    log.observeFrames();
+    await Global.init();
+    log.record('app.ready');
+    runApp(Phoenix(child: XlistApp()));
+  },
+      (error, stack) =>
+          DiagnosticLog.instance.error('uncaught.error', error, stack));
+}
 
 class XlistApp extends StatelessWidget {
   @override

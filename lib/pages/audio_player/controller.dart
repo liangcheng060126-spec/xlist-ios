@@ -16,6 +16,7 @@ import 'package:xlist/services/index.dart';
 import 'package:xlist/constants/index.dart';
 import 'package:xlist/repositorys/index.dart';
 import 'package:xlist/helper/fijk_helper.dart';
+import 'package:xlist/helper/playback_source.dart';
 import 'package:xlist/database/entity/index.dart';
 
 class AudioPlayerController extends GetxController
@@ -36,6 +37,16 @@ class AudioPlayerController extends GetxController
   // 下载页面点击
   final String file = Get.arguments['file'] ?? '';
   final int downloadId = Get.arguments['downloadId'] ?? 0;
+  final bool isDeviceFile = Get.arguments['localPlayback'] == true;
+  final String? _selectedUri = Get.arguments['selectedUri'];
+  bool get isLocalPlayback => isDeviceFile || file.isNotEmpty;
+  String get progressPath => isDeviceFile ? object.value.rawUrl ?? path : path;
+  Future<ObjectModel> _resolve(ObjectModel candidate) => PlaybackSource.resolve(
+      candidate: candidate,
+      local: isLocalPlayback,
+      file: file,
+      remoteLoader: () =>
+          ObjectRepository.get(path: '$path${candidate.name ?? name}'));
 
   // 当前播放音频
   final currentName = ''.obs;
@@ -52,6 +63,7 @@ class AudioPlayerController extends GetxController
 
   Timer? _timer;
   Timer? _timerProgress;
+  Timer? _notificationTimer;
   int _progressId = 0; // 进度表 ID
   final timerDuration = Duration.zero.obs;
   StreamSubscription? _currentPosSubs;
@@ -70,12 +82,22 @@ class AudioPlayerController extends GetxController
     });
 
     // 过滤非音频
-    objects = objects.where((o) => PreviewHelper.isAudio(o.name!)).toList();
-    userInfo.value = await UserRepository.me(); // 获取用户信息
+    objects = objects
+        .where((o) => isDeviceFile
+            ? o.type == FileType.AUDIO
+            : PreviewHelper.isAudio(o.name ?? ''))
+        .toList();
+    if (!isLocalPlayback) userInfo.value = await UserRepository.me();
+    if (Get.arguments['serverId'] != null)
+      serverId.value = Get.arguments['serverId'];
+    if (isDeviceFile) serverId.value = 0;
 
     // 当前播放文件名
     currentName.value = name;
     currentIndex.value = objects.indexWhere((o) => o.name == name); // 当前播放文件下标
+    if (isDeviceFile)
+      currentIndex.value = objects.indexWhere((o) => o.rawUrl == _selectedUri);
+    if (currentIndex.value < 0 && objects.isNotEmpty) currentIndex.value = 0;
 
     // PlayerNotificationService
     audioHandler.initializeStreamController(player, objects.length > 1, false);
@@ -84,24 +106,20 @@ class AudioPlayerController extends GetxController
         player.start, player.pause, player.seekTo, player.stop);
 
     // 获取文件信息
-    if (file.isEmpty) {
+    {
       try {
-        object.value = await ObjectRepository.get(path: '${path}${name}');
-        httpHeaders.value = await DriverHelper.getHeaders(
-            object.value.provider, object.value.rawUrl);
+        object.value = await _resolve(objects.isNotEmpty
+            ? objects[currentIndex.value]
+            : ObjectModel.fromJson(
+                {'name': name, 'type': FileType.AUDIO, 'size': 0}));
+        httpHeaders.value = isLocalPlayback
+            ? {}
+            : DriverHelper.getHeaders(
+                object.value.provider, object.value.rawUrl);
       } catch (e) {
         SmartDialog.showToast(e.toString());
         return;
       }
-    } else {
-      final download = await DatabaseService.to.database.downloadDao
-          .findDownloadById(downloadId);
-      object.value = ObjectModel.fromJson({
-        'name': download?.name,
-        'type': download?.type,
-        'size': download?.size,
-        'raw_url': 'file://${file}',
-      });
     }
 
     // 更新播放进度
@@ -127,16 +145,16 @@ class AudioPlayerController extends GetxController
     });
 
     _bufferingSubs = player.onBufferStateUpdate.listen((v) {
-      Future.delayed(Duration(milliseconds: 1000), () {
-        audioHandler.updatePlaybackState(player);
+      _notificationTimer?.cancel();
+      _notificationTimer = Timer(const Duration(seconds: 1), () {
+        if (!isClosed) audioHandler.updatePlaybackState(player);
       });
     });
 
     // 加入最近浏览
-    await CommonUtils.addRecent(object.value, path, name);
+    if (!isLocalPlayback) await CommonUtils.addRecent(object.value, path, name);
 
     // 绑定进度监听
-    DownloadService.to.bindBackgroundIsolate((id, status, progress) {});
     isLoading.value = false;
   }
 
@@ -168,7 +186,7 @@ class AudioPlayerController extends GetxController
         ProgressEntity(
           id: _progressId,
           serverId: serverId.value,
-          path: path,
+          path: progressPath,
           name: currentName.value,
           currentPos: currentPos.value.inMilliseconds,
         ),
@@ -210,9 +228,11 @@ class AudioPlayerController extends GetxController
       id: '${path}${currentName.value}',
       title: CommonUtils.formatFileNme(currentName.value),
       duration: player.value.duration,
-      artUri: object.value.thumb != null && object.value.thumb!.isNotEmpty
-          ? Uri.parse(object.value.thumb!)
-          : Uri.parse('https://s2.loli.net/2023/07/05/viCwFoLceMtAB3m.jpg'),
+      artUri: isLocalPlayback
+          ? null
+          : object.value.thumb != null && object.value.thumb!.isNotEmpty
+              ? Uri.parse(object.value.thumb!)
+              : Uri.parse('https://s2.loli.net/2023/07/05/viCwFoLceMtAB3m.jpg'),
       artHeaders: httpHeaders,
     );
 
@@ -232,7 +252,10 @@ class AudioPlayerController extends GetxController
     // 获取文件信息
     SmartDialog.showLoading();
     try {
-      object.value = await ObjectRepository.get(path: '${path}${_object.name}');
+      object.value = await _resolve(_object);
+      httpHeaders.value = isLocalPlayback
+          ? {}
+          : DriverHelper.getHeaders(object.value.provider, object.value.rawUrl);
     } catch (e) {
       SmartDialog.dismiss();
       SmartDialog.showToast(e.toString());
@@ -256,7 +279,8 @@ class AudioPlayerController extends GetxController
       await player.setDataSource(object.value.rawUrl ?? '', autoPlay: true);
 
       // 加入最近浏览
-      await CommonUtils.addRecent(object.value, path, _object.name!);
+      if (!isLocalPlayback)
+        await CommonUtils.addRecent(object.value, path, _object.name!);
     });
   }
 
@@ -328,7 +352,8 @@ class AudioPlayerController extends GetxController
   /// 更新本地播放进度
   Future<void> updateProgress() async {
     final progress = await DatabaseService.to.database.progressDao
-        .findProgressByServerIdAndPath(serverId.value, path, currentName.value);
+        .findProgressByServerIdAndPath(
+            serverId.value, progressPath, currentName.value);
 
     if (progress != null) {
       _progressId = progress.id!;
@@ -338,7 +363,7 @@ class AudioPlayerController extends GetxController
           await DatabaseService.to.database.progressDao.insertProgress(
         ProgressEntity(
           serverId: serverId.value,
-          path: path,
+          path: progressPath,
           name: currentName.value,
           currentPos: 0,
         ),
@@ -352,7 +377,7 @@ class AudioPlayerController extends GetxController
         ProgressEntity(
           id: _progressId,
           serverId: serverId.value,
-          path: path,
+          path: progressPath,
           name: currentName.value,
           currentPos: currentPos.value.inMilliseconds,
         ),
@@ -368,11 +393,13 @@ class AudioPlayerController extends GetxController
   /// 复制链接
   void copyLink() {
     Clipboard.setData(ClipboardData(
-      text: CommonUtils.getDownloadLink(
-        path,
-        object: object.value,
-        userInfo: userInfo.value,
-      ),
+      text: isLocalPlayback
+          ? object.value.rawUrl ?? ''
+          : CommonUtils.getDownloadLink(
+              path,
+              object: object.value,
+              userInfo: userInfo.value,
+            ),
     ));
     SmartDialog.showToast('toast_copy_success'.tr);
   }
@@ -390,13 +417,11 @@ class AudioPlayerController extends GetxController
     _timer?.cancel();
     _timerProgress?.cancel();
     _currentPosSubs?.cancel();
+    _notificationTimer?.cancel();
     _bufferPosSubs?.cancel();
     _bufferingSubs?.cancel();
-    audioHandler.streamController.add(PlaybackState());
-    audioHandler.streamController.close();
+    audioHandler.closeStreamController(player);
     player.removeListener(_fijkValueListener);
     player.release();
-
-    DownloadService.to.unbindBackgroundIsolate();
   }
 }

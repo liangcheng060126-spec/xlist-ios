@@ -11,6 +11,7 @@ import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:subtitle_wrapper_package/data/models/subtitle.dart';
 
 import 'package:xlist/models/index.dart';
+import 'package:xlist/helper/preview_helper.dart';
 import 'package:xlist/services/index.dart';
 import 'package:xlist/storages/index.dart';
 import 'package:xlist/constants/index.dart';
@@ -90,20 +91,31 @@ class CommonUtils {
     required UserModel userInfo,
   }) {
     String encodePath = '';
-    final basePath = userInfo.basePath;
+    final basePath = userInfo.basePath ?? '';
     final serverUrl = Get.find<UserStorage>().serverUrl.val;
 
     // encode path
-    '${basePath}${path}${object.name}'.split('/').forEach((v) {
+    '$basePath/$path/${object.name ?? ''}'.split('/').forEach((v) {
       if (v.isNotEmpty) encodePath += '/${Uri.encodeComponent(v)}';
     });
 
     // 获取签名
     final sign = (object.sign != null && object.sign!.isNotEmpty)
-        ? '?sign=${object.sign}'
+        ? '?${Uri(queryParameters: {'sign': object.sign!}).query}'
         : '';
 
     return '${serverUrl}/d${encodePath}${sign}';
+  }
+
+  /// Small-image fallback when the server cannot supply a thumbnail.
+  static String? imageThumbnailFallback(
+      String path, ObjectModel object, UserModel userInfo) {
+    // Do not fetch large originals while scrolling, or fetch videos as images.
+    if (object.isDir == true ||
+        !PreviewHelper.isImage(object.name ?? '') ||
+        object.size == null ||
+        object.size! > 10 * 1024 * 1024) return null;
+    return getDownloadLink(path, object: object, userInfo: userInfo);
   }
 
   /// 排序对象列表

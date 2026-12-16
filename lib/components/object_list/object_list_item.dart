@@ -3,9 +3,8 @@ import 'package:jiffy/jiffy.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:xlist/components/object_thumbnail.dart';
 
-import 'package:xlist/gen/index.dart';
 import 'package:xlist/helper/index.dart';
 import 'package:xlist/models/index.dart';
 import 'package:xlist/common/index.dart';
@@ -14,11 +13,15 @@ import 'package:xlist/constants/index.dart';
 class ObjectListItem extends StatefulWidget {
   final ObjectModel object;
   final bool isShowPreview;
+  final String? previewFallback;
+  final String? parentPath;
 
   const ObjectListItem({
     Key? key,
     required this.object,
     required this.isShowPreview,
+    this.previewFallback,
+    this.parentPath,
   }) : super(key: key);
 
   @override
@@ -32,8 +35,10 @@ class _ObjectListItemState extends State<ObjectListItem>
   /// 构建图标
   Widget _buildIcon() {
     if (widget.isShowPreview &&
-        object.thumb != null &&
-        object.thumb!.isNotEmpty) {
+        ((object.thumb?.isNotEmpty ?? false) ||
+            widget.previewFallback != null ||
+            (widget.parentPath != null &&
+                PreviewHelper.isVideo(object.name ?? '')))) {
       return Stack(
         alignment: Alignment.center,
         children: [
@@ -42,14 +47,11 @@ class _ObjectListItemState extends State<ObjectListItem>
             height: CommonUtils.isPad ? 60 : 130.sp,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(15.r),
-              child: CachedNetworkImage(
-                imageUrl: object.thumb!,
-                fit: BoxFit.cover,
-                placeholder: (context, url) =>
-                    CupertinoActivityIndicator(radius: 8.0),
-                errorWidget: (context, url, error) =>
-                    Assets.common.logo.image(),
-              ),
+              child: ObjectThumbnail(
+                  object: object,
+                  size: CommonUtils.isPad ? 60 : 130.sp,
+                  parentPath: widget.parentPath,
+                  fallbackUrl: widget.previewFallback),
             ),
           ),
           PreviewHelper.isVideo(object.name ?? '')

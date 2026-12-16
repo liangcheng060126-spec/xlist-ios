@@ -8,6 +8,11 @@ import 'package:xlist/helper/index.dart';
 import 'package:xlist/models/index.dart';
 import 'package:xlist/constants/index.dart';
 import 'package:xlist/routes/app_pages.dart';
+import 'package:xlist/pages/homepage/controller.dart';
+import 'package:xlist/helper/folder_order.dart';
+import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
+import 'package:xlist/helper/folder_sharing.dart';
+import 'package:xlist/pages/setting/lan_share_page.dart';
 
 class MoreBottomSheet extends StatefulWidget {
   final String path;
@@ -111,6 +116,38 @@ class _MoreBottomSheetState extends State<MoreBottomSheet> {
           children: [
             _buildTitle(),
             SizedBox(height: 30.h),
+            if (FolderOrder.isFolder(object))
+              _buildListItem(
+                title: '局域网分享文件夹',
+                icon: CupertinoIcons.wifi,
+                onTap: () async {
+                  Get.back();
+                  try {
+                    final share =
+                        await FolderSharing.remote(widget.path, object.name!);
+                    Get.to(() => LanSharePage(source: share));
+                  } catch (_) {
+                    SmartDialog.showToast('无法准备分享，请检查服务器登录状态');
+                  }
+                },
+              ),
+            if (source == PageSource.HOMEPAGE &&
+                widget.path == '/' &&
+                FolderOrder.isFolder(object))
+              _buildListItem(
+                title: '在主页面隐藏',
+                icon: CupertinoIcons.eye_slash,
+                onTap: () async {
+                  Get.back();
+                  try {
+                    await Get.find<HomepageController>()
+                        .hideFolder(object.name!);
+                    SmartDialog.showToast('已隐藏，可在设置 → 隐藏的文件夹中恢复');
+                  } catch (_) {
+                    SmartDialog.showToast('隐藏失败，请重试');
+                  }
+                },
+              ),
             PermissionHelper.canRename(widget.userInfo)
                 ? _buildListItem(
                     title: 'rename'.tr,

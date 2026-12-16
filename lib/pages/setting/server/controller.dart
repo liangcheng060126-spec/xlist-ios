@@ -1,3 +1,11 @@
+import 'package:sqflite/sqflite.dart' as sql;
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/services.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:xlist/helper/server_backup.dart';
 import 'package:get/get.dart';
 import 'package:adaptive_dialog/adaptive_dialog.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
@@ -9,6 +17,8 @@ import 'package:xlist/pages/setting/index.dart';
 import 'package:xlist/pages/homepage/index.dart';
 import 'package:xlist/database/entity/index.dart';
 import 'package:xlist/services/database_service.dart';
+import 'package:xlist/components/bottom_sheet/add_server_bottom_sheet.dart';
+import 'package:xlist/helper/bottom_sheet_helper.dart';
 
 class ServerController extends GetxController {
   final serverList = <ServerEntity>[].obs;
@@ -30,9 +40,193 @@ class ServerController extends GetxController {
   }
 
   /// 获取服务器列表
-  void getServerList() async {
+  Future<void> getServerList() async {
     serverList.value =
         await DatabaseService.to.database.serverDao.findAllServer();
+  }
+
+  bool _transferring = false;
+  bool _editing = false;
+
+  Future<void> editServer(ServerEntity server) async {
+    if (_editing) return;
+    _editing = true;
+    try {
+      final result = await BottomSheetHelper.showBottomSheet(
+          AddServerBottomSheet(server: server));
+      if (result is! ServerEditResult) return;
+      await getServerList();
+      final user = Get.find<UserStorage>();
+      if (user.serverId.val != result.server.id) return;
+
+      // Reuse the session validated by the editor, including a completed OTP.
+      user.serverUrl.val = result.server.url;
+      user.token.val = result.token;
+      user.id.val = result.user.id.toString();
+      _homepageController.userInfo.value = result.user;
+      _homepageController.objects.clear();
+      _settingController.serverInfo.value = result.server;
+      await _homepageController.getObjectList();
+    } catch (_) {
+      SmartDialog.showToast('无法刷新服务器信息，请重新连接');
+    } finally {
+      _editing = false;
+    }
+  }
+
+  Future<void> exportServers(
+      {ServerEntity? server, bool saveJson = false}) async {
+    if (_transferring) return;
+    _transferring = true;
+    try {
+      final servers = server == null
+          ? await DatabaseService.to.database.serverDao.findAllServer()
+          : [server];
+      if (servers.isEmpty) {
+        SmartDialog.showToast('没有可导出的服务器');
+        return;
+      }
+      if (!saveJson) {
+        await Clipboard.setData(ClipboardData(
+            text:
+                ServerBackup.encodeClipboard(servers, includePasswords: true)));
+        SmartDialog.showToast('已复制 ${servers.length} 个服务器的完整配置（含密码）');
+      } else {
+        final text = ServerBackup.encode(servers, includePasswords: true);
+        ServerBackup.decode(text);
+        final fileName =
+            'xlist-servers-${DateTime.now().millisecondsSinceEpoch}.json';
+        if (Platform.isAndroid) {
+          final saved = await const MethodChannel('io.xlist/server_backup')
+              .invokeMethod<bool>(
+                  'saveJson', {'content': text, 'fileName': fileName});
+          if (saved == true) SmartDialog.showToast('JSON 配置已保存（含密码）');
+          return;
+        }
+        final directory = await getTemporaryDirectory();
+        final file = File('${directory.path}/$fileName');
+        await file.writeAsString(text, flush: true);
+        await Share.shareXFiles(
+            [XFile(file.path, mimeType: 'application/json')],
+            subject: 'Xlist 服务器配置');
+      }
+    } on FormatException catch (e) {
+      SmartDialog.showToast(e.message);
+    } catch (_) {
+      SmartDialog.showToast('导出失败，请重试');
+    } finally {
+      _transferring = false;
+    }
+  }
+
+  Future<void> importFromClipboard() async {
+    if (_transferring) return;
+    _transferring = true;
+    try {
+      final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text ?? '';
+      if (text.trim().isEmpty) {
+        SmartDialog.showToast('剪贴板为空，请先复制服务器配置');
+        return;
+      }
+      final servers = ServerBackup.decodeClipboard(text);
+      final preview = servers
+          .take(5)
+          .map((s) => '${s.url}\n账号：${s.username.isEmpty ? '匿名' : s.username}')
+          .join('\n\n');
+      final confirmed = await showOkCancelAlertDialog(
+          context: Get.context!,
+          title: '导入服务器配置？',
+          message:
+              '识别到 ${servers.length} 个服务器：\n\n$preview${servers.length > 5 ? '\n\n…' : ''}\n\n确认后保存配置，重复项会跳过；点击服务器可连接。',
+          okLabel: '导入',
+          cancelLabel: '取消');
+      if (confirmed == OkCancelResult.ok) await _importDecoded(servers);
+    } on FormatException catch (e) {
+      SmartDialog.showToast(e.message);
+    } catch (_) {
+      SmartDialog.showToast('无法读取或导入剪贴板，请使用加号菜单手动粘贴');
+    } finally {
+      _transferring = false;
+    }
+  }
+
+  Future<void> importServers() async {
+    if (_transferring) return;
+    _transferring = true;
+    try {
+      final source = await showModalActionSheet<String>(
+          context: Get.context!,
+          title: '导入服务器',
+          cancelLabel: 'cancel'.tr,
+          actions: [
+            const SheetAction(key: 'paste', label: '粘贴编码信息或 JSON'),
+            const SheetAction(key: 'file', label: '选择 JSON 文件'),
+          ]);
+      if (source == null) return;
+      List<ServerEntity> servers;
+      if (source == 'paste') {
+        // Clipboard is read only after an explicit user action. The editable
+        // preview also lets the user paste manually when system access fails.
+        String initial = '';
+        try {
+          initial = (await Clipboard.getData(Clipboard.kTextPlain))?.text ?? '';
+          if (initial.length > 2800000) initial = '';
+        } catch (_) {}
+        final input = await showTextInputDialog(
+            context: Get.context!,
+            title: '粘贴服务器配置',
+            message: '支持 Xlist 编码信息和 JSON；导入后点击服务器即可连接。',
+            okLabel: '导入',
+            cancelLabel: 'cancel'.tr,
+            textFields: [
+              DialogTextField(
+                  initialText: initial,
+                  hintText: 'xlist://servers/v1/… 或 JSON 配置',
+                  maxLines: 5)
+            ]);
+        if (input == null || input.isEmpty) return;
+        servers = ServerBackup.decodeClipboard(input.first);
+      } else {
+        final picked = await FilePicker.platform.pickFiles(
+            type: FileType.custom, allowedExtensions: ['json'], withData: true);
+        if (picked == null) return;
+        final selected = picked.files.single;
+        if (selected.size > ServerBackup.maxBytes)
+          throw const FormatException('配置文件不能超过 2 MB');
+        final bytes =
+            selected.bytes ?? await File(selected.path!).readAsBytes();
+        servers = ServerBackup.decode(utf8.decode(bytes));
+      }
+      await _importDecoded(servers);
+    } on FormatException catch (e) {
+      SmartDialog.showToast(e.message);
+    } catch (_) {
+      SmartDialog.showToast('导入失败，请检查配置内容');
+    } finally {
+      _transferring = false;
+    }
+  }
+
+  Future<void> _importDecoded(List<ServerEntity> servers) async {
+    final existing =
+        await DatabaseService.to.database.serverDao.findAllServer();
+    final known = existing.map(ServerBackup.identity).toSet();
+    final additions =
+        servers.where((s) => known.add(ServerBackup.identity(s))).toList();
+    await (DatabaseService.to.database.database as sql.Database)
+        .transaction((transaction) async {
+      for (final s in additions) {
+        await transaction.insert('server', {
+          'url': s.url,
+          'type': s.type,
+          'username': s.username,
+          'password': s.password
+        });
+      }
+    });
+    await getServerList();
+    SmartDialog.showToast(
+        '导入 ${additions.length} 个，跳过重复 ${servers.length - additions.length} 个。点击服务器即可连接。');
   }
 
   /// 切换服务器
@@ -56,6 +250,7 @@ class ServerController extends GetxController {
 
     try {
       SmartDialog.showLoading();
+      _homepageController.stopFolderDragMode();
       userStorage.token.val = '';
       userStorage.serverId.val = server.id!;
       userStorage.serverUrl.val = server.url;
@@ -68,7 +263,17 @@ class ServerController extends GetxController {
           await _homepageController.resetUserToken(server, force: true);
       if (userInfo.id == null) throw 'toast_get_user_info_fail'.tr;
 
+      final savedPassword = await DatabaseService.to.database.passwordManagerDao
+          .findPasswordManagerByPath(server.id!, '/');
+      _homepageController.password =
+          savedPassword?.isNotEmpty == true ? savedPassword!.last.password : '';
+      _homepageController.objects.clear();
       _homepageController.getObjectList();
+      this.serverId.value = server.id!;
+      _homepageController.tabIndex.value =
+          _homepageController.navigationTabs.contains(0)
+              ? 0
+              : _homepageController.navigationTabs.first;
       Get.until((route) => Get.currentRoute == Routes.HOMEPAGE);
 
       // 重置设置页面信息

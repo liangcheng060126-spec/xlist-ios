@@ -2,6 +2,11 @@ import 'package:xlist/constants/index.dart';
 import 'package:get_storage/get_storage.dart';
 
 class PreferencesStorage {
+  final playbackGestures = '{}'.val('playbackGestures', getBox: _prefBox);
+  Future<void> setPlaybackGestures(String value) =>
+      _prefBox().write('playbackGestures', value);
+  Function listenPlaybackGestures(void Function(dynamic) callback) =>
+      _prefBox().listenKey('playbackGestures', callback);
   // 初始化偏好设置存储
   static final _prefBox = () => GetStorage('PreferencesStorage');
 
@@ -26,6 +31,19 @@ class PreferencesStorage {
   // 是否显示预览图
   final isShowPreview = true.val('isShowPreview', getBox: _prefBox);
 
+  final lanThumbnailStore = false.val('lanThumbnailStore', getBox: _prefBox);
+  final comicReaderEnabled = true.val('comicReaderEnabled', getBox: _prefBox);
+  final comicFolderScales = '{}'.val('comicFolderScales', getBox: _prefBox);
+  final lanBrowserDecode = true.val('lanBrowserDecode', getBox: _prefBox);
+  final lanLibraryAutoStart =
+      false.val('lanLibraryAutoStart', getBox: _prefBox);
+  final lanLibraryHost = '0.0.0.0'.val('lanLibraryHost', getBox: _prefBox);
+  final lanLibraryPort = 5244.val('lanLibraryPort', getBox: _prefBox);
+  final lanAutoCompatibility =
+      true.val('lanAutoCompatibility', getBox: _prefBox);
+
+  final navigationTabs = '[0,1,2,4,3]'.val('navigationTabs', getBox: _prefBox);
+
   // 用户自定义的图片支持类型
   final imageSupportTypes =
       kSupportPreviewImageTypes.val('imageSupportTypes', getBox: _prefBox);
@@ -47,6 +65,9 @@ class PreferencesStorage {
 
   // 布局方式 - 列表, 网格
   final layoutType = 0.val('layoutType', getBox: _prefBox);
+  final gridColumns = 3.val('gridColumns', getBox: _prefBox);
+  Future<void> setGridColumns(int value) =>
+      _prefBox().write('gridColumns', value);
 
   // 播放模式 - 列表循环, 单集循环, 播完暂停
   final playMode = 0.val('playMode', getBox: _prefBox);
