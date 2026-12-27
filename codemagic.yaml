@@ -1,0 +1,106 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Build unsigned iOS IPA (M2)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      flutter: 3.24.5
+      xcode: 16.4
+      cocoapods: default
+      vars:
+        COCOAPODS_DISABLE_STATS: "true"
+    scripts:
+      - name: Report toolchain versions
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          flutter --version
+          xcodebuild -version
+          pod --version
+
+      - name: Get Flutter packages
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          flutter precache --ios
+          flutter pub get --enforce-lockfile
+
+      - name: Install and validate CocoaPods
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR/ios"
+          if [[ -f Podfile.lock ]] && grep -Eq '^  - OrderedSet \(5\.' Podfile.lock; then
+            pod update OrderedSet --repo-update
+          fi
+          pod install
+          if grep -Eq '^  - (DKImagePickerController|DKPhotoGallery|SwiftyGif)(/| \()' Podfile.lock; then
+            echo "ERROR: Legacy media picker dependencies are still enabled."
+            exit 1
+          fi
+          if grep -R -n -E -- '-l"?stdc\+\+"?([[:space:]]|$)' 'Pods/Target Support Files'; then
+            echo "ERROR: CocoaPods still links the removed libstdc++."
+            exit 1
+          fi
+          if grep -n -E 'stdc\+\+' 'Pods/Pods.xcodeproj/project.pbxproj'; then
+            echo "ERROR: CocoaPods project still references the removed libstdc++."
+            exit 1
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          import subprocess
+
+          frameworks = list(Path('Pods/XIJKPlayer').rglob('*.framework'))
+          if not frameworks:
+              raise SystemExit('XIJKPlayer vendored framework not found')
+          device_frameworks = []
+          for framework in frameworks:
+              info = framework / 'Info.plist'
+              metadata = plistlib.loads(info.read_bytes()) if info.exists() else {}
+              executable = framework / metadata.get('CFBundleExecutable', framework.stem)
+              archs = subprocess.check_output(['xcrun', 'lipo', '-archs', str(executable)], text=True).split()
+              print(f'{executable}: {archs}')
+              if 'arm64' in archs and 'simulator' not in str(framework).lower():
+                  device_frameworks.append(framework)
+          if not device_frameworks:
+              raise SystemExit('XIJKPlayer does not contain a device arm64 binary')
+          PY
+
+      - name: Build unsigned device application
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          flutter build ios --release --no-codesign --no-pub
+
+      - name: Validate and package unsigned IPA
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          app="$CM_BUILD_DIR/build/ios/iphoneos/Runner.app"
+          platform=$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist")
+          test "$platform" = iphoneos
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          archs="$(xcrun lipo -archs "$app/$executable")"
+          echo "Device application architectures: $archs"
+          [[ " $archs " == *' arm64 '* ]]
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
+          build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
+          [[ "$version" =~ ^[0-9A-Za-z.-]+$ && "$build" =~ ^[0-9A-Za-z.-]+$ ]]
+          package="$(mktemp -d)"
+          trap 'rm -rf "$package"' EXIT
+          mkdir -p "$package/Payload" "$CM_BUILD_DIR/build/ios-artifacts"
+          ditto "$app" "$package/Payload/Runner.app"
+          cd "$package"
+          ipa="$CM_BUILD_DIR/build/ios-artifacts/Xlist-$version-$build-ios-arm64-unsigned.ipa"
+          /usr/bin/zip -qry "$ipa" Payload
+          cd "$CM_BUILD_DIR/build/ios-artifacts"
+          shasum -a 256 *.ipa > SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+          ls -lh "$CM_BUILD_DIR/build/ios-artifacts"
+
+    artifacts:
+      - build/ios-artifacts/*.ipa
+      - build/ios-artifacts/SHA256SUMS.txt
+      - ios/Podfile.lock
