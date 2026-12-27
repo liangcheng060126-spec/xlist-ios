@@ -14,6 +14,7 @@ import 'package:xlist/services/grid_density.dart';
 import 'package:xlist/services/proxy_service.dart';
 import 'package:xlist/services/lan_share_service.dart';
 import 'package:xlist/services/lan_library_service.dart';
+import 'package:xlist/common/platform_features.dart';
 
 // 全局配置
 class Global {
@@ -45,19 +46,16 @@ class Global {
     await Get.putAsync(() => DownloadService().init());
     await Get.putAsync(() => DeviceInfoService().init());
     await Get.putAsync(() => PlayerNotificationService().init());
-    await Get.putAsync(() => ProxyService().init());
-    Get.put(LanShareService());
-    Get.put(LanLibraryService());
+    if (supportsAndroidNativeFeatures) {
+      await Get.putAsync(() => ProxyService().init());
+      Get.put(LanShareService());
+      Get.put(LanLibraryService());
+    }
 
     // 读取设备第一次打开
     final isFirstOpen = Get.find<PreferencesStorage>().isFirstOpen;
     if (isFirstOpen.val == true) {
       isFirstOpen.val = false;
-
-      // IOS 请求联网弹窗
-      try {
-        if (GetPlatform.isIOS) DioService.to.dio.get('https://xlist.site');
-      } catch (e) {}
     }
 
     // Theme

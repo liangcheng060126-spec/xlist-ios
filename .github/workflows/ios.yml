@@ -1,0 +1,136 @@
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode and report native tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -d "$DEVELOPER_DIR" ]]; then
+            echo '::warning::Xcode 16.4 is unavailable; using the runner default Xcode.'
+            find /Applications -maxdepth 1 -name 'Xcode*.app' -print
+            default_xcode="$(env -u DEVELOPER_DIR xcode-select -p)"
+            test -d "$default_xcode"
+            export DEVELOPER_DIR="$default_xcode"
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          echo "Selected: $DEVELOPER_DIR"
+          xcode_version="$(xcodebuild -version)"
+          echo "$xcode_version"
+          xcode_major="$(awk '$1 == "Xcode" {split($2, version, "."); print version[1]}' <<< "$xcode_version")"
+          if [[ ! "$xcode_major" =~ ^[0-9]+$ ]] || (( xcode_major < 16 )); then
+            echo "::error::Expected Xcode 16 or later; actual major version: $xcode_major"
+            exit 1
+          fi
+          echo "Validated actual Xcode major version: $xcode_major"
+          pod --version
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          cache: true
+
+      - run: flutter precache --ios
+      - run: flutter pub get --enforce-lockfile
+
+      - name: Install and validate CocoaPods
+        id: pods
+        working-directory: ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The old WebView lock pins OrderedSet 5.x; the iOS fix needs 6.x.
+          if [[ -f Podfile.lock ]] && grep -Eq '^  - OrderedSet \(5\.' Podfile.lock; then
+            pod update OrderedSet --repo-update
+          fi
+          pod install
+          echo 'lockfile=true' >> "$GITHUB_OUTPUT"
+          if grep -Eq '^  - (DKImagePickerController|DKPhotoGallery|SwiftyGif)(/| \()' Podfile.lock; then
+            echo '::error::Legacy media picker dependencies are still enabled.'
+            exit 1
+          fi
+          if grep -R -n -E -- '-l"?stdc\+\+"?([[:space:]]|$)' 'Pods/Target Support Files'; then
+            echo '::error::CocoaPods still links the removed libstdc++.'
+            exit 1
+          fi
+          if grep -n -E 'stdc\+\+' 'Pods/Pods.xcodeproj/project.pbxproj'; then
+            echo '::error::CocoaPods project still references the removed libstdc++.'
+            exit 1
+          fi
+          # XIJKPlayer ships a vendored framework. Inspect its actual executable.
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          import subprocess
+
+          frameworks = list(Path('Pods/XIJKPlayer').rglob('*.framework'))
+          if not frameworks:
+              raise SystemExit('XIJKPlayer vendored framework not found')
+          device_frameworks = []
+          for framework in frameworks:
+              info = framework / 'Info.plist'
+              metadata = plistlib.loads(info.read_bytes()) if info.exists() else {}
+              executable = framework / metadata.get('CFBundleExecutable', framework.stem)
+              archs = subprocess.check_output(['xcrun', 'lipo', '-archs', str(executable)], text=True).split()
+              print(f'{executable}: {archs}')
+              if 'arm64' in archs and 'simulator' not in str(framework).lower():
+                  device_frameworks.append(framework)
+          if not device_frameworks:
+              raise SystemExit('XIJKPlayer does not contain a device arm64 binary')
+          PY
+
+      - name: Build device application without signing
+        run: flutter build ios --release --no-codesign --no-pub
+
+      - name: Validate and package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$GITHUB_WORKSPACE/build/ios/iphoneos/Runner.app"
+          platform=$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist")
+          test "$platform" = iphoneos
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          archs="$(xcrun lipo -archs "$app/$executable")"
+          echo "Device application architectures: $archs"
+          [[ " $archs " == *' arm64 '* ]]
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
+          build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
+          [[ "$version" =~ ^[0-9A-Za-z.-]+$ && "$build" =~ ^[0-9A-Za-z.-]+$ ]]
+          package="$RUNNER_TEMP/xlist-ios-package"
+          mkdir -p "$package/Payload" "$GITHUB_WORKSPACE/build/ios-artifacts"
+          ditto "$app" "$package/Payload/Runner.app"
+          cd "$package"
+          ipa="$GITHUB_WORKSPACE/build/ios-artifacts/Xlist-$version-$build-ios-arm64-unsigned.ipa"
+          /usr/bin/zip -qry "$ipa" Payload
+          cd "$GITHUB_WORKSPACE/build/ios-artifacts"
+          shasum -a 256 *.ipa > SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Xlist-ios-arm64-unsigned
+          path: |
+            build/ios-artifacts/*.ipa
+            build/ios-artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload resolved CocoaPods lockfile
+        if: ${{ always() && steps.pods.outputs.lockfile == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xlist-ios-Podfile-lock
+          path: ios/Podfile.lock
+          if-no-files-found: error

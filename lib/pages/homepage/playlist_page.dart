@@ -53,7 +53,13 @@ class _PlaylistPageState extends State<PlaylistPage> {
           ],
           orderBy: 'updated_at DESC',
           limit: 200);
-      if (mounted && generation == _generation) setState(() => _rows = rows);
+      if (mounted && generation == _generation) {
+        setState(() => _rows = rows
+            .where((row) =>
+                supportsAndroidNativeFeatures ||
+                !(row['name'] as String? ?? '').toLowerCase().endsWith('.iso'))
+            .toList());
+      }
     } catch (_) {
       if (mounted && generation == _generation)
         setState(() => _error = '读取失败，点击右上角重试');
@@ -64,6 +70,8 @@ class _PlaylistPageState extends State<PlaylistPage> {
   }
 
   Future<void> _open(Map<String, Object?> row) async {
+    if (!supportsAndroidNativeFeatures &&
+        (row['name'] as String? ?? '').toLowerCase().endsWith('.iso')) return;
     final type = row['type'] as int;
     final path = row['path'] as String;
     ObjectHelper.recordClick(

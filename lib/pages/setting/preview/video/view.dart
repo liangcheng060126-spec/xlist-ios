@@ -61,7 +61,8 @@ class SettingVideoPage extends GetView<SettingVideoController> {
               ),
             ),
             children: [
-              for (var type in kSupportPreviewVideoTypes)
+              for (var type in kSupportPreviewVideoTypes.where(
+                  (type) => type != 'iso' || supportsAndroidNativeFeatures))
                 _buildListTile(
                   title: type,
                   leading: Obx(

@@ -7,8 +7,8 @@ class DeviceInfoService extends GetxService {
   static DeviceInfoService get to => Get.find();
 
   // iosInfo
-  late IosDeviceInfo _iosInfo;
-  IosDeviceInfo get iosInfo => _iosInfo;
+  IosDeviceInfo? _iosInfo;
+  IosDeviceInfo? get iosInfo => _iosInfo;
 
   // androidInfo
   late AndroidDeviceInfo _androidInfo;
@@ -27,5 +27,5 @@ class DeviceInfoService extends GetxService {
   // isIpad
   bool get isIpad =>
       GetPlatform.isIOS &&
-      _iosInfo.utsname.machine!.toLowerCase().contains('ipad');
+      (_iosInfo?.utsname.machine?.toLowerCase().contains('ipad') ?? false);
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -74,7 +75,7 @@ void main() {
     await GetStorage('PreferencesStorage', directory.path).initStorage;
     await GetStorage('UserStorage', directory.path).initStorage;
   });
-  for (final mode in ['video', 'audio', 'iso', 'partial_iso']) {
+  for (final mode in ['video', 'audio', 'iso', 'partial_iso', 'folders']) {
     final video = mode != 'audio',
         iso = mode.contains('iso'),
         partial = mode == 'partial_iso';
@@ -169,7 +170,40 @@ void main() {
                   : 'song.mp3',
           mime: video ? 'video/mp4' : 'audio/mpeg',
           size: 2048);
-      final navigation = LocalMediaPlayback.open(entry, [entry]);
+      const first =
+          LocalEntry(name: '1', uri: 'content://provider/a', isDirectory: true);
+      const second =
+          LocalEntry(name: '2', uri: 'content://provider/b', isDirectory: true);
+      const secondUri = 'content://provider/different-id';
+      final slowRead = Completer<void>();
+      var reads = 0;
+      if (mode == 'folders') {
+        messenger.setMockMethodCallHandler(
+            SystemChannels.platform, (call) async => null);
+        Get.find<PreferencesStorage>().playMode.val = PlayMode.LIST_LOOP;
+        messenger.setMockMethodCallHandler(LocalFilesApi.channel, (call) async {
+          expectSync(call.method, 'list');
+          if (++reads == 1) await slowRead.future;
+          final isFirst = call.arguments['uri'] == first.uri;
+          return [
+            {
+              'uri': isFirst ? uri : secondUri,
+              'name': entry.name,
+              'mime': 'video/mp4'
+            },
+            if (!isFirst)
+              {'uri': 'content://provider/third', 'name': '无扩展名2.mp4'},
+          ];
+        });
+        addTearDown(() =>
+            messenger.setMockMethodCallHandler(LocalFilesApi.channel, null));
+      }
+      final navigation = mode == 'folders'
+          ? LocalMediaPlayback.open(entry, [entry],
+              directoryName: first.name,
+              directoryUri: first.uri,
+              siblings: const [first, second])
+          : LocalMediaPlayback.open(entry, [entry]);
       for (var i = 0; i < 12; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
@@ -210,7 +244,103 @@ void main() {
       expect(progress.rows.single.serverId, 0);
       expect(progress.rows.single.path, uri);
       expect(tester.takeException(), isNull);
-      if (video) {
+      if (mode == 'folders') {
+        final controller = Get.find<VideoPlayerController>();
+        Future<void> event(Map<String, dynamic> value) async {
+          await messenger.handlePlatformMessage(
+              'befovy.com/fijkplayer/event/$id',
+              const StandardMethodCodec().encodeSuccessEnvelope(value),
+              null);
+        }
+
+        Future<void> frames() async {
+          for (var i = 0; i < 8; i++) {
+            await tester.pump(const Duration(milliseconds: 80));
+          }
+        }
+
+        await event({'event': 'size_changed', 'width': 360, 'height': 640});
+        await event({'event': 'prepared', 'duration': 12000});
+        await frames();
+        expect(controller.player.value.fullScreen, isTrue);
+        expect(find.byType(TabBar), findsNothing);
+        expect(ModalRoute.of(controller.fijkViewKey.currentContext!)!.isCurrent,
+            isFalse,
+            reason: 'the fullscreen route must cover the inline player');
+        expect(controller.showPlaylist.value, isTrue);
+        final stale = controller.switchByGesture(1);
+        await frames();
+        expect(reads, 1);
+        expect(controller.loadingFolder.value, isTrue);
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.text('正在切换文件夹，点击取消'));
+        await frames();
+        expect(controller.loadingFolder.value, isFalse);
+        expect(controller.object.value.rawUrl, uri);
+        final completed = {
+          'event': 'state_change',
+          'old': FijkState.started.index,
+          'new': FijkState.completed.index
+        };
+        await event(completed);
+        await frames();
+        slowRead.complete();
+        await frames();
+        expect(await stale, isFalse);
+        expect(controller.localDirectoryUri, second.uri);
+        expect(controller.path, '2/');
+        expect(controller.currentName.value, entry.name);
+        expect(controller.currentIndex.value, 0);
+        expect(controller.object.value.rawUrl, secondUri);
+        expect(progress.rows.last.path, secondUri);
+        expect(controller.player.value.fullScreen, isTrue);
+        expect(calls.where((c) => c.method == 'setDataSource'), hasLength(2));
+        await event({'event': 'size_changed', 'width': 640, 'height': 360});
+        await event({'event': 'prepared', 'duration': 12000});
+        await frames();
+        expect(find.byType(TabBar), findsNothing);
+        final switching = controller.switchByGesture(-1);
+        expect(await controller.switchByGesture(-1), false);
+        await frames();
+        expect(await switching, true);
+        expect(controller.object.value.rawUrl, uri);
+        expect(controller.path, '1/');
+        expect(await controller.switchByGesture(-1), false);
+        await event({'event': 'size_changed', 'width': 360, 'height': 640});
+        await event({'event': 'prepared', 'duration': 12000});
+        await frames();
+        await tester.dragFrom(const Offset(180, 580), const Offset(0, -320));
+        await frames();
+        expect(controller.object.value.rawUrl, secondUri);
+        await controller.audioHandler.skipToPrevious();
+        await frames();
+        expect(controller.object.value.rawUrl, uri);
+        await controller.audioHandler.skipToNext();
+        await frames();
+        expect(controller.object.value.rawUrl, secondUri);
+        controller.playMode.val = PlayMode.PLAY_PAUSE;
+        await event(completed);
+        await frames();
+        expect(controller.currentIndex.value, 0,
+            reason: 'stop mode must not advance even with another clip');
+        controller.playMode.val = PlayMode.LIST_LOOP;
+        await controller.switchByGesture(1);
+        await frames();
+        expect(controller.currentIndex.value, 1);
+        expect(await controller.switchByGesture(1), false);
+        await event(completed);
+        await frames();
+        expect(controller.currentIndex.value, 1,
+            reason: 'the parent boundary must not loop the last folder');
+        await tester.pump(const Duration(seconds: 3));
+        expect(controller.player.value.fullScreen, isTrue);
+        controller.player.exitFullScreen();
+        await frames();
+        expect(find.byType(TabBar), findsOneWidget);
+        await event({'event': 'prepared', 'duration': 12000});
+        await frames();
+        expect(controller.player.value.fullScreen, isFalse);
+      } else if (video) {
         final controller = Get.find<VideoPlayerController>();
         final stateBefore = tester.state(find.byType(FijkView));
         messenger.handlePlatformMessage(

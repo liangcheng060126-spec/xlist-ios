@@ -97,6 +97,11 @@ void main() {
     });
   });
   tearDown(() async {
+    // Get.reset clears registrations without closing GetxService instances.
+    // Cancel delayed onReady auto-starts before the next test installs its mock.
+    if (Get.isRegistered<LanLibraryService>()) {
+      Get.find<LanLibraryService>().onClose();
+    }
     Get.reset();
     messenger.setMockMethodCallHandler(LanShareService.channel, null);
   });

@@ -10,6 +10,7 @@ import 'package:xlist/helper/download_helper.dart';
 import 'package:xlist/helper/media_request.dart';
 import 'package:xlist/models/object.dart';
 import 'package:xlist/storages/user_storage.dart';
+import 'package:xlist/common/platform_features.dart';
 
 /// Coalesce duplicate frames and bound decoder/network work while scrolling.
 class VideoThumbnailCache {
@@ -119,6 +120,7 @@ class VideoThumbnailCache {
   }
 
   Future<String?> forObject(String path, ObjectModel object) async {
+    if (!supportsAndroidNativeFeatures) return null;
     final user = Get.find<UserStorage>();
     final server = user.serverUrl.val;
     final token = user.token.val;
@@ -159,6 +161,7 @@ class VideoThumbnailCache {
       required String name,
       required int size,
       required int modified}) async {
+    if (!supportsAndroidNativeFeatures) return null;
     final value = Uri.tryParse(uri);
     if (value == null || !['file', 'content'].contains(value.scheme))
       return null;

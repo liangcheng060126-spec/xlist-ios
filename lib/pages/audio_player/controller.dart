@@ -17,12 +17,23 @@ import 'package:xlist/constants/index.dart';
 import 'package:xlist/repositorys/index.dart';
 import 'package:xlist/helper/fijk_helper.dart';
 import 'package:xlist/helper/playback_source.dart';
+import 'package:xlist/helper/media_request.dart';
 import 'package:xlist/database/entity/index.dart';
 
 class AudioPlayerController extends GetxController
     with GetSingleTickerProviderStateMixin {
   final isPlaylist = false.obs; // 是否显示为播放列表
   final object = ObjectModel().obs; // 文件信息
+  final sourceError = ''.obs;
+  MediaRequest? _mediaRequest;
+  bool _notificationsInitialized = false;
+  String get _playerUrl => _mediaRequest?.url ?? object.value.rawUrl ?? '';
+  bool get canUseMediaActions =>
+      !isLoading.value &&
+      sourceError.isEmpty &&
+      object.value.type != null &&
+      object.value.size != null &&
+      (object.value.rawUrl?.isNotEmpty ?? false);
   final isLoading = true.obs; // 是否正在加载
   final playMode = 0.obs; // 播放模式
   final httpHeaders = Map<String, String>().obs;
@@ -46,7 +57,7 @@ class AudioPlayerController extends GetxController
       local: isLocalPlayback,
       file: file,
       remoteLoader: () =>
-          ObjectRepository.get(path: '$path${candidate.name ?? name}'));
+          DownloadHelper.getDownloadUrl(path, candidate.name ?? name));
 
   // 当前播放音频
   final currentName = ''.obs;
@@ -81,85 +92,132 @@ class AudioPlayerController extends GetxController
       isPlaylist.value = tabController.index == 1;
     });
 
-    // 过滤非音频
-    objects = objects
-        .where((o) => isDeviceFile
-            ? o.type == FileType.AUDIO
-            : PreviewHelper.isAudio(o.name ?? ''))
-        .toList();
-    if (!isLocalPlayback) userInfo.value = await UserRepository.me();
-    if (Get.arguments['serverId'] != null)
-      serverId.value = Get.arguments['serverId'];
-    if (isDeviceFile) serverId.value = 0;
+    await _initializePlayback();
+  }
 
-    // 当前播放文件名
-    currentName.value = name;
-    currentIndex.value = objects.indexWhere((o) => o.name == name); // 当前播放文件下标
-    if (isDeviceFile)
-      currentIndex.value = objects.indexWhere((o) => o.rawUrl == _selectedUri);
-    if (currentIndex.value < 0 && objects.isNotEmpty) currentIndex.value = 0;
+  void _prepareRequest() {
+    final user = Get.find<UserStorage>();
+    _mediaRequest = isLocalPlayback
+        ? null
+        : MediaRequest.resolve(object.value.rawUrl,
+            serverUrl: user.serverUrl.val,
+            token: user.token.val,
+            account: '${user.serverId.val}:${user.id.val}',
+            provider: object.value.provider);
+    if (!isLocalPlayback && _mediaRequest == null) throw StateError('无效的媒体地址');
+    httpHeaders.value = _mediaRequest?.headers ?? {};
+  }
 
-    // PlayerNotificationService
-    audioHandler.initializeStreamController(player, objects.length > 1, false);
-    audioHandler.playbackState.addStream(audioHandler.streamController.stream);
-    audioHandler.setVideoFunctions(
-        player.start, player.pause, player.seekTo, player.stop);
-
-    // 获取文件信息
-    {
-      try {
-        object.value = await _resolve(objects.isNotEmpty
-            ? objects[currentIndex.value]
-            : ObjectModel.fromJson(
-                {'name': name, 'type': FileType.AUDIO, 'size': 0}));
-        httpHeaders.value = isLocalPlayback
-            ? {}
-            : DriverHelper.getHeaders(
-                object.value.provider, object.value.rawUrl);
-      } catch (e) {
-        SmartDialog.showToast(e.toString());
-        return;
-      }
+  Future<void> retrySource() async {
+    if (isClosed || isLoading.value) return;
+    isLoading.value = true;
+    try {
+      await player.reset();
+      if (currentName.value.isNotEmpty) name = currentName.value;
+      await _initializePlayback();
+    } catch (error) {
+      sourceError.value = 'toast_get_object_fail'.tr;
+    } finally {
+      if (!isClosed) isLoading.value = false;
     }
+  }
 
-    // 更新播放进度
-    await updateProgress();
+  Future<void> _initializePlayback() async {
+    isLoading.value = true;
+    sourceError.value = '';
+    try {
+      // 过滤非音频
+      objects = objects
+          .where((o) => isDeviceFile
+              ? o.type == FileType.AUDIO
+              : PreviewHelper.isAudio(o.name ?? ''))
+          .toList();
+      if (!isLocalPlayback) userInfo.value = await UserRepository.me();
+      if (Get.arguments['serverId'] != null)
+        serverId.value = Get.arguments['serverId'];
+      if (isDeviceFile) serverId.value = 0;
 
-    // 初始化播放器
-    await FijkHelper.setFijkOption(player,
-        isAudioOnly: true, headers: httpHeaders);
-    await player.setOption(FijkOption.playerCategory, 'seek-at-start',
-        currentPos.value.inMilliseconds);
-    await player.setDataSource(object.value.rawUrl ?? '', autoPlay: true);
+      // 当前播放文件名
+      currentName.value = name;
+      currentIndex.value =
+          objects.indexWhere((o) => o.name == name); // 当前播放文件下标
+      if (isDeviceFile)
+        currentIndex.value =
+            objects.indexWhere((o) => o.rawUrl == _selectedUri);
+      if (currentIndex.value < 0 && objects.isNotEmpty) currentIndex.value = 0;
 
-    // Listener
-    player.addListener(_fijkValueListener);
+      if (!_notificationsInitialized) {
+        // PlayerNotificationService
+        audioHandler.initializeStreamController(
+            player, objects.length > 1, false);
+        audioHandler.playbackState
+            .addStream(audioHandler.streamController.stream);
+        audioHandler.setVideoFunctions(
+            player.start, player.pause, player.seekTo, player.stop);
+        _notificationsInitialized = true;
+      }
 
-    // 监听播放进度
-    _currentPosSubs = player.onCurrentPosUpdate.listen((v) {
-      currentPos.value = v;
-    });
+      object.value = await _resolve(objects.isNotEmpty
+          ? objects[currentIndex.value]
+          : ObjectModel.fromJson(
+              {'name': name, 'type': FileType.AUDIO, 'size': 0}));
+      _prepareRequest();
 
-    _bufferPosSubs = player.onBufferPosUpdate.listen((v) {
-      bufferPos.value = v;
-    });
+      // 更新播放进度
+      await updateProgress();
 
-    _bufferingSubs = player.onBufferStateUpdate.listen((v) {
-      _notificationTimer?.cancel();
-      _notificationTimer = Timer(const Duration(seconds: 1), () {
-        if (!isClosed) audioHandler.updatePlaybackState(player);
+      // 初始化播放器
+      await FijkHelper.setFijkOption(player,
+          isAudioOnly: true, headers: httpHeaders);
+      await player.setOption(FijkOption.playerCategory, 'seek-at-start',
+          currentPos.value.inMilliseconds);
+      await player.setDataSource(_playerUrl, autoPlay: true);
+      if (player.value.exception.code != FijkException.ok) {
+        throw player.value.exception;
+      }
+
+      // Listener
+      player.removeListener(_fijkValueListener);
+      player.addListener(_fijkValueListener);
+
+      // 监听播放进度
+      await _currentPosSubs?.cancel();
+      _currentPosSubs = player.onCurrentPosUpdate.listen((v) {
+        currentPos.value = v;
       });
-    });
 
-    // 加入最近浏览
-    if (!isLocalPlayback) await CommonUtils.addRecent(object.value, path, name);
+      await _bufferPosSubs?.cancel();
+      _bufferPosSubs = player.onBufferPosUpdate.listen((v) {
+        bufferPos.value = v;
+      });
 
-    // 绑定进度监听
-    isLoading.value = false;
+      await _bufferingSubs?.cancel();
+      _bufferingSubs = player.onBufferStateUpdate.listen((v) {
+        _notificationTimer?.cancel();
+        _notificationTimer = Timer(const Duration(seconds: 1), () {
+          if (!isClosed) audioHandler.updatePlaybackState(player);
+        });
+      });
+
+      // 加入最近浏览
+      if (!isLocalPlayback)
+        await CommonUtils.addRecent(object.value, path, name);
+
+      // 绑定进度监听
+    } catch (error) {
+      sourceError.value = 'toast_get_object_fail'.tr;
+    } finally {
+      if (!isClosed) isLoading.value = false;
+    }
   }
 
   void _fijkValueListener() async {
     FijkValue value = player.value;
+    if (value.exception.code != FijkException.ok) {
+      sourceError.value = 'toast_get_object_fail'.tr;
+      isLoading.value = false;
+      return;
+    }
     isPlaying.value = value.state == FijkState.started;
 
     // 获取视频的总长度
@@ -224,16 +282,20 @@ class AudioPlayerController extends GetxController
 
   /// 通知栏控制器
   void _playerNotificationHandler() {
+    final user = Get.find<UserStorage>();
+    final art = isLocalPlayback
+        ? null
+        : MediaRequest.resolve(object.value.thumb,
+            serverUrl: user.serverUrl.val,
+            token: user.token.val,
+            account: '${user.serverId.val}:${user.id.val}',
+            provider: object.value.provider);
     _mediaItem = MediaItem(
       id: '${path}${currentName.value}',
       title: CommonUtils.formatFileNme(currentName.value),
       duration: player.value.duration,
-      artUri: isLocalPlayback
-          ? null
-          : object.value.thumb != null && object.value.thumb!.isNotEmpty
-              ? Uri.parse(object.value.thumb!)
-              : Uri.parse('https://s2.loli.net/2023/07/05/viCwFoLceMtAB3m.jpg'),
-      artHeaders: httpHeaders,
+      artUri: art == null ? null : Uri.parse(art.url),
+      artHeaders: art?.headers,
     );
 
     // Add media
@@ -242,46 +304,41 @@ class AudioPlayerController extends GetxController
 
   /// 切换播放列表文件
   /// [index] 下标
-  void changePlaylist(int index) async {
-    final _object = objects[index];
+  Future<void> changePlaylist(int index) async {
+    if (isClosed || isLoading.value || index < 0 || index >= objects.length)
+      return;
     if (index == currentIndex.value) {
       SmartDialog.showToast('toast_current_play_file'.tr);
       return;
     }
-
-    // 获取文件信息
+    isLoading.value = true;
+    sourceError.value = '';
     SmartDialog.showLoading();
     try {
-      object.value = await _resolve(_object);
-      httpHeaders.value = isLocalPlayback
-          ? {}
-          : DriverHelper.getHeaders(object.value.provider, object.value.rawUrl);
-    } catch (e) {
-      SmartDialog.dismiss();
-      SmartDialog.showToast(e.toString());
-      return;
-    }
-
-    currentIndex.value = index;
-    currentName.value = _object.name!;
-
-    // 重置播放器信息
-    SmartDialog.dismiss();
-    player.reset().then((value) async {
+      final candidate = objects[index];
+      object.value = await _resolve(candidate);
+      _prepareRequest();
+      currentIndex.value = index;
+      currentName.value = candidate.name ?? name;
+      await player.reset();
       currentPos.value = Duration.zero;
-      await updateProgress(); // 更新播放进度
-
-      // 初始化播放器
+      await updateProgress();
       await FijkHelper.setFijkOption(player,
           isAudioOnly: true, headers: httpHeaders);
       await player.setOption(FijkOption.playerCategory, 'seek-at-start',
           currentPos.value.inMilliseconds);
-      await player.setDataSource(object.value.rawUrl ?? '', autoPlay: true);
-
-      // 加入最近浏览
+      await player.setDataSource(_playerUrl, autoPlay: true);
+      if (player.value.exception.code != FijkException.ok) {
+        throw player.value.exception;
+      }
       if (!isLocalPlayback)
-        await CommonUtils.addRecent(object.value, path, _object.name!);
-    });
+        await CommonUtils.addRecent(object.value, path, currentName.value);
+    } catch (error) {
+      sourceError.value = 'toast_get_object_fail'.tr;
+    } finally {
+      if (!isClosed) isLoading.value = false;
+      SmartDialog.dismiss();
+    }
   }
 
   /// 定时关闭
@@ -387,6 +444,7 @@ class AudioPlayerController extends GetxController
 
   /// 收藏
   void favorite() async {
+    if (!canUseMediaActions) return;
     await CommonUtils.addFavorite(object.value, path, currentName.value);
   }
 
@@ -406,6 +464,7 @@ class AudioPlayerController extends GetxController
 
   /// 下载文件
   void download() async {
+    if (!canUseMediaActions || isLocalPlayback) return;
     DownloadHelper.file(
         path, currentName.value, object.value.type!, object.value.size!);
   }

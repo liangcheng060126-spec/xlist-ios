@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:xlist/helper/share_origin.dart';
 import 'package:xlist/helper/server_backup.dart';
 import 'package:get/get.dart';
 import 'package:adaptive_dialog/adaptive_dialog.dart';
@@ -108,7 +109,8 @@ class ServerController extends GetxController {
         await file.writeAsString(text, flush: true);
         await Share.shareXFiles(
             [XFile(file.path, mimeType: 'application/json')],
-            subject: 'Xlist 服务器配置');
+            subject: 'Xlist 服务器配置',
+            sharePositionOrigin: sharePositionOrigin(Get.context));
       }
     } on FormatException catch (e) {
       SmartDialog.showToast(e.message);

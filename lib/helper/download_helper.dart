@@ -16,6 +16,7 @@ import 'package:xlist/storages/index.dart';
 import 'package:xlist/constants/common.dart';
 import 'package:xlist/repositorys/index.dart';
 import 'package:xlist/database/entity/index.dart';
+import 'package:flutter/foundation.dart';
 
 class DownloadHelper {
   static String passwordDirectoryKey(String path) {
@@ -108,12 +109,7 @@ class DownloadHelper {
     }
   }
 
-  /// 获取下载地址
-  static Future<ObjectModel> getDownloadUrl(String path, String name) async {
-    // 目录密码
-    String password = '';
-    final serverId = Get.find<UserStorage>().serverId.val;
-
+  static Future<String> directoryPassword(int serverId, String path) async {
     // 获取目录密码
     final directoryKey = passwordDirectoryKey(path);
     var passwordManager = await DatabaseService.to.database.passwordManagerDao
@@ -123,10 +119,18 @@ class DownloadHelper {
       passwordManager = await DatabaseService.to.database.passwordManagerDao
           .findPasswordManagerByPath(serverId, path);
     }
-    if (passwordManager != null && passwordManager.isNotEmpty) {
-      password = passwordManager.last.password;
-    }
+    return passwordManager != null && passwordManager.isNotEmpty
+        ? passwordManager.last.password
+        : '';
+  }
 
+  /// 获取下载地址
+  static Future<ObjectModel> getDownloadUrl(String path, String name) async {
+    final serverId = Get.find<UserStorage>().serverId.val;
+    final password = await directoryPassword(serverId, path);
+    if (Get.find<UserStorage>().serverId.val != serverId) {
+      throw StateError('服务器已切换');
+    }
     // 请求服务器获取下载地址
     final object = await ObjectRepository.get(
       path: '${path.endsWith('/') ? path : '$path/'}$name',
@@ -138,6 +142,9 @@ class DownloadHelper {
 
   /// 检查存储权限
   static Future<bool> checkPermissionStorage() async {
+    // Downloads go to the application's sandbox; Photos has its own permission.
+    if (GetPlatform.isIOS ||
+        (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS)) return true;
     // Android 12 以上不需要申请存储权限
     if (GetPlatform.isAndroid &&
         DeviceInfoService.to.androidInfo.version.sdkInt >= 33) {

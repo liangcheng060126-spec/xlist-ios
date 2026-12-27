@@ -44,7 +44,7 @@ class ObjectHelper {
     required int type,
     required String name,
     List<ObjectModel>? objects,
-    bool fullScreen = false,
+    bool fullScreen = true,
   }) {
     recordClick(path: path, type: type, name: name);
     // 文件夹
@@ -53,7 +53,16 @@ class ObjectHelper {
       Get.to(
         () => DetailPage(tag: tag, previousPageTitle: '返回'),
         routeName: '${Routes.DETAIL}${tag}',
-        arguments: {'path': path, 'name': name},
+        arguments: {
+          'path': path,
+          'name': name,
+          if (objects != null)
+            'siblingNames': objects
+                .where(FolderOrder.isFolder)
+                .map((o) => o.name)
+                .whereType<String>()
+                .toList(),
+        },
       );
       return;
     }
@@ -67,7 +76,10 @@ class ObjectHelper {
 
     // 预览视频
     if (PreviewHelper.isVideo(name)) {
+      final directory = Get.arguments;
       Get.toNamed(Routes.VIDEO_PLAYER, arguments: {
+        if (directory is Map && '${directory['path']}${directory['name']}/' == path)
+          'siblingNames': directory['siblingNames'],
         'path': path,
         'name': name,
         'objects': objects,

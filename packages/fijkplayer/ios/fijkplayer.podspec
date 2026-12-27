@@ -23,12 +23,12 @@ Flutter plugin for ijkplayer
   # s.vendored_frameworks = 'Frameworks/IJKMediaPlayer.framework'
   # s.xcconfig = { 'LD_RUNPATH_SEARCH_PATHS' => '"$(PODS_ROOT)/Frameworks/"' }
 
-  s.libraries = "bz2", "z", "stdc++"
+  s.libraries = "bz2", "z", "c++"
   s.dependency 'Flutter'
 
   # s.use_frameworks!
   s.dependency 'XIJKPlayer', '~> 0.7.18'
 
-  s.ios.deployment_target = '8.0'
+  s.ios.deployment_target = '12.0'
 end
 

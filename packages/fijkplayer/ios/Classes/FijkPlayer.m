@@ -600,9 +600,9 @@ static int renderType = 0;
         for (NSDictionary *track in tracks) {
             NSMutableDictionary *map = [[NSMutableDictionary alloc] init];
             [map setObject:[NSNumber numberWithInt:[track[@"type"] intValue]] forKey:@"type"];
-            [map setObject:track[@"language"] forKey:@"language"];
-            [map setObject:track[@"title"] forKey:@"title"];
-            [map setObject:track[@"info"] forKey:@"info"];
+            [map setObject:(track[@"language"] ?: @"") forKey:@"language"];
+            [map setObject:(track[@"title"] ?: @"und") forKey:@"title"];
+            [map setObject:(track[@"info"] ?: @"") forKey:@"info"];
 
             [ret addObject:map];
         }

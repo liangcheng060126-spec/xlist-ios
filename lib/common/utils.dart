@@ -1,6 +1,7 @@
 import 'dart:ui';
 import 'dart:math';
 
+import 'package:collection/collection.dart' show compareNatural;
 import 'package:get/get.dart';
 import 'package:path/path.dart' as p;
 import 'package:flutter/services.dart';
@@ -50,12 +51,13 @@ class CommonUtils {
   /// 格式化 ijk track 信息
   /// [track] track 信息
   static String formatIjkTrack(String track) {
-    return capitalize(track == 'und' ? '未知' : track);
+    return capitalize(track.isEmpty || track == 'und' ? '未知' : track);
   }
 
   /// 首字母大写
   /// [str] 字符串
   static String capitalize(String str) {
+    if (str.isEmpty) return str;
     return str.substring(0, 1).toUpperCase() + str.substring(1);
   }
 
@@ -121,7 +123,8 @@ class CommonUtils {
   /// 排序对象列表
   /// [list] 对象列表
   /// [sortType] 排序方式
-  static sortObjectList(List<ObjectModel> list, int sortType) {
+  static List<ObjectModel> sortObjectList(
+      List<ObjectModel> list, int sortType) {
     // 获取所有文件夹 & 文件
     final folders = <ObjectModel>[];
     final files = <ObjectModel>[];
@@ -143,16 +146,15 @@ class CommonUtils {
       files.sort((a, b) => a.modified!.compareTo(b.modified!));
     }
 
-    // 名称降序
-    if (sortType == SortType.NAME_DESC) {
-      folders.sort((a, b) => b.name!.compareTo(a.name!));
-      files.sort((a, b) => b.name!.compareTo(a.name!));
-    }
+    // 名称中的连续数字按数值比较，降序时仍保持文件夹在前。
+    if (sortType == SortType.NAME_ASC || sortType == SortType.NAME_DESC) {
+      int byName(ObjectModel a, ObjectModel b) {
+        final order = compareNatural(a.name ?? '', b.name ?? '');
+        return sortType == SortType.NAME_DESC ? -order : order;
+      }
 
-    // 名称升序
-    if (sortType == SortType.NAME_ASC) {
-      folders.sort((a, b) => a.name!.compareTo(b.name!));
-      files.sort((a, b) => a.name!.compareTo(b.name!));
+      folders.sort(byName);
+      files.sort(byName);
     }
 
     return [...folders, ...files];

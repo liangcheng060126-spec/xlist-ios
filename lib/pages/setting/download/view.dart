@@ -2,6 +2,7 @@ import 'package:get/get.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:xlist/helper/share_origin.dart';
 import 'package:flutter_slidable/flutter_slidable.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:flutter_downloader/flutter_downloader.dart';
@@ -79,7 +80,8 @@ class DownloadPage extends GetView<DownloadController> {
                     children: [
                       SlidableAction(
                         onPressed: (context) => Share.shareXFiles(
-                            [XFile(controller.filePath(task, entity))]),
+                            [XFile(controller.filePath(task, entity))],
+                            sharePositionOrigin: sharePositionOrigin(context)),
                         backgroundColor: CupertinoColors.systemBlue,
                         foregroundColor: Colors.white,
                         icon: CupertinoIcons.share,

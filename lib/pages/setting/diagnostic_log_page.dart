@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:xlist/services/diagnostic_log.dart';
+import 'package:xlist/common/platform_features.dart';
 
 class DiagnosticLogPage extends StatefulWidget {
   const DiagnosticLogPage({super.key});
@@ -87,10 +88,11 @@ class _DiagnosticLogPageState extends State<DiagnosticLogPage> {
       body: SafeArea(
           child: Column(children: [
         if (_busy) const LinearProgressIndicator(),
-        const Padding(
-            padding: EdgeInsets.all(16),
+        Padding(
+            padding: const EdgeInsets.all(16),
             child: Text(
-                '自动记录异常、请求耗时和慢帧，最多保留约 1 MB。日志仅保存在手机，不自动上传；不记录请求正文、密码和令牌。复现问题后可分享日志，或通过 USB 调试导出。')),
+                '自动记录异常、请求耗时和慢帧，最多保留约 1 MB。日志仅保存在手机，不自动上传；不记录请求正文、密码和令牌。'
+                '${supportsAndroidNativeFeatures ? '复现问题后可分享日志，或通过 USB 调试导出。' : '复现问题后可通过右上角分享按钮导出日志。'}')),
         const Divider(height: 1),
         Expanded(
             child: SingleChildScrollView(

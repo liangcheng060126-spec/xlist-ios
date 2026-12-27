@@ -1106,12 +1106,10 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
                         ? Ink(
                             padding: EdgeInsets.all(5),
                             child: InkWell(
-                              onTap: () {
-                                final _vp = Get.find<VideoPlayerController>();
-                                _vp.currentIndex.value == _vp.objects.length - 1
-                                    ? _vp.changePlaylist(0)
-                                    : _vp.changePlaylist(
-                                        _vp.currentIndex.value + 1);
+                              onTap: () async {
+                                if (await widget.onSwitchVideo?.call(1) != true) {
+                                  _hint('已到列表末尾，或正在切换');
+                                }
                               },
                               child: Container(
                                 alignment: Alignment.center,

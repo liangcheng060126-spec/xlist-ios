@@ -12,7 +12,7 @@ import 'package:xlist/storages/preferences_storage.dart';
 void main() {
   for (final grid in [true, false]) {
     testWidgets(
-        'double tapping video ${grid ? 'grid' : 'row'} opens fullscreen once',
+        'single and double tap on video ${grid ? 'grid' : 'row'} each open fullscreen once',
         (tester) async {
       Get.testMode = true;
       Get.put<PreferencesStorage>(PreferencesStorage());
@@ -59,6 +59,14 @@ void main() {
               ])));
       await tester.pumpAndSettle();
       final position = tester.getCenter(find.text('clip.mp4'));
+      await tester.tapAt(position);
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pumpAndSettle();
+      expect(opened, 1);
+      expect(arguments?['fullScreen'], isTrue);
+      Get.back();
+      await tester.pumpAndSettle();
+      opened = 0;
       await tester.tapAt(position);
       await tester.pump(const Duration(milliseconds: 70));
       await tester.tapAt(position);

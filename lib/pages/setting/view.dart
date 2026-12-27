@@ -114,30 +114,32 @@ class SettingPage extends GetView<SettingController> {
           title: '手势设置',
           icon: Icons.swipe_rounded,
           onTap: () => Get.to(() => const GestureSettingsPage())),
-      _buildListTile(
-          title: '本地缩略图缓存',
-          icon: Icons.storage_rounded,
-          onTap: () => Get.to(() => const CacheStoragePage())),
-      _buildListTile(
-          title: '局域网目录缩略图缓存',
-          icon: Icons.folder_copy_outlined,
-          onTap: () => showCupertinoDialog<void>(
-              context: Get.context!,
-              builder: (context) => CupertinoAlertDialog(
-                      title: const Text('局域网目录缩略图缓存'),
-                      content: const Text(
-                          '仅对局域网服务器的 Local 本地挂载生效。开启后在视频所在目录创建 .xlist-thumbnails 隐藏缓存文件夹，复用已生成的视频封面。公网与网盘挂载不写入；需目录写入权限，失败时继续使用手机缓存。关闭不会删除已有缓存。'),
-                      actions: [
-                        CupertinoDialogAction(
-                            onPressed: () => Navigator.pop(context),
-                            child: const Text('知道了'))
-                      ])),
-          trailing: Obx(() => CupertinoSwitch(
-              value: controller.lanThumbnailStore.value,
-              onChanged: (value) {
-                controller.lanThumbnailStore.value = value;
-                Get.find<PreferencesStorage>().lanThumbnailStore.val = value;
-              }))),
+      if (supportsAndroidNativeFeatures)
+        _buildListTile(
+            title: '本地缩略图缓存',
+            icon: Icons.storage_rounded,
+            onTap: () => Get.to(() => const CacheStoragePage())),
+      if (supportsAndroidNativeFeatures)
+        _buildListTile(
+            title: '局域网目录缩略图缓存',
+            icon: Icons.folder_copy_outlined,
+            onTap: () => showCupertinoDialog<void>(
+                context: Get.context!,
+                builder: (context) => CupertinoAlertDialog(
+                        title: const Text('局域网目录缩略图缓存'),
+                        content: const Text(
+                            '仅对局域网服务器的 Local 本地挂载生效。开启后在视频所在目录创建 .xlist-thumbnails 隐藏缓存文件夹，复用已生成的视频封面。公网与网盘挂载不写入；需目录写入权限，失败时继续使用手机缓存。关闭不会删除已有缓存。'),
+                        actions: [
+                          CupertinoDialogAction(
+                              onPressed: () => Navigator.pop(context),
+                              child: const Text('知道了'))
+                        ])),
+            trailing: Obx(() => CupertinoSwitch(
+                value: controller.lanThumbnailStore.value,
+                onChanged: (value) {
+                  controller.lanThumbnailStore.value = value;
+                  Get.find<PreferencesStorage>().lanThumbnailStore.val = value;
+                }))),
       _buildListTile(
         title: 'setting_preview_image'.tr,
         icon: Icons.perm_media_rounded,
@@ -193,28 +195,33 @@ class SettingPage extends GetView<SettingController> {
                       onTap: () => controller.changeTheme(),
                     ),
                     ...favorite,
-                    Obx(() => _buildListTile(
-                          title: '内置代理',
-                          icon: Icons.vpn_key_outlined,
-                          additionalInfo:
-                              ProxyService.to.enabled ? '已开启' : '已关闭',
-                          onTap: () => Get.to(() => const ProxySettingsPage()),
-                        )),
-                    _buildListTile(
-                      title: '局域网网页端',
-                      icon: Icons.devices_rounded,
-                      onTap: () => Get.to(() => const LanLibraryPage()),
-                    ),
-                    _buildListTile(
-                      title: '局域网分享',
-                      icon: Icons.connected_tv_rounded,
-                      onTap: () => Get.to(() => const LanSharePage()),
-                    ),
-                    _buildListTile(
-                      title: '本地文件',
-                      icon: Icons.phone_android_rounded,
-                      onTap: () => Get.to(() => const LocalFilesPage()),
-                    ),
+                    if (supportsAndroidNativeFeatures)
+                      Obx(() => _buildListTile(
+                            title: '内置代理',
+                            icon: Icons.vpn_key_outlined,
+                            additionalInfo:
+                                ProxyService.to.enabled ? '已开启' : '已关闭',
+                            onTap: () =>
+                                Get.to(() => const ProxySettingsPage()),
+                          )),
+                    if (supportsAndroidNativeFeatures)
+                      _buildListTile(
+                        title: '局域网网页端',
+                        icon: Icons.devices_rounded,
+                        onTap: () => Get.to(() => const LanLibraryPage()),
+                      ),
+                    if (supportsAndroidNativeFeatures)
+                      _buildListTile(
+                        title: '局域网分享',
+                        icon: Icons.connected_tv_rounded,
+                        onTap: () => Get.to(() => const LanSharePage()),
+                      ),
+                    if (supportsAndroidNativeFeatures)
+                      _buildListTile(
+                        title: '本地文件',
+                        icon: Icons.phone_android_rounded,
+                        onTap: () => Get.to(() => const LocalFilesPage()),
+                      ),
                     _buildListTile(
                       title: '隐藏的文件夹',
                       icon: Icons.folder_off_outlined,

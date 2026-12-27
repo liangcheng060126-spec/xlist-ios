@@ -26,7 +26,7 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
 
   Future<void> _share() async {
     final title = controller.currentName.value;
-    final url = controller.object.value.rawUrl ?? '';
+    final url = controller.mediaUrl;
     final headers = Map<String, String>.from(controller.httpHeaders);
     Map<String, dynamic> directory = {};
     try {
@@ -59,15 +59,18 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
     }
     items.add(PullDownMenuItem(
         title: '手势设置', onTap: () => Get.to(() => const GestureSettingsPage())));
-    items.add(PullDownMenuItem(
-      title: '局域网分享本集',
-      onTap: _share,
-    ));
+    if (supportsAndroidNativeFeatures) {
+      items.add(PullDownMenuItem(
+        title: '局域网分享本集',
+        onTap: _share,
+      ));
+    }
 
     // 收藏
     if (!controller.isDeviceFile)
       items.add(PullDownMenuItem(
         title: 'favorite'.tr,
+        enabled: controller.canUseMediaActions,
         onTap: () => controller.favorite(),
       ));
 
@@ -104,6 +107,7 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
       if (!controller.isLocalPlayback)
         PullDownMenuItem(
           title: 'pull_down_download_file'.tr,
+          enabled: controller.canUseMediaActions,
           onTap: () => controller.download(),
         ),
     ]);
@@ -214,6 +218,20 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
                             showTimedText: controller.showTimedText.value,
                             playerTitle: controller.currentName.value,
                           ),
+                          if (controller.loadingFolder.value)
+                            Center(
+                              child: TextButton.icon(
+                                style: TextButton.styleFrom(
+                                    foregroundColor: Colors.white,
+                                    backgroundColor: Colors.black54),
+                                onPressed: controller.cancelFolderChange,
+                                icon: const SizedBox.square(
+                                    dimension: 16,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2, color: Colors.white)),
+                                label: const Text('正在切换文件夹，点击取消'),
+                              ),
+                            ),
                           if (controller.sourceWarning.isNotEmpty)
                             Positioned(
                                 top: 10,
@@ -345,16 +363,18 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
 
   // 播放列表
   Widget _buildPlayList() {
+    final videos = controller.objects;
     return ListView.separated(
+      key: ValueKey(controller.localDirectoryUri ?? controller.path),
       shrinkWrap: true,
       separatorBuilder: (context, index) => Divider(
         height: 0.5,
         indent: CommonUtils.isPad ? 10 : 30.w,
         endIndent: CommonUtils.isPad ? 10 : 30.w,
       ),
-      itemCount: controller.objects.length,
+      itemCount: videos.length,
       itemBuilder: (context, index) {
-        final object = controller.objects[index];
+        final object = videos[index];
         return Column(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
@@ -489,6 +509,26 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
   }
 
   Widget _buildPageInfo() {
+    if (controller.sourceError.isNotEmpty) {
+      return Center(
+          child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text(controller.sourceError.value, textAlign: TextAlign.center),
+          const SizedBox(height: 12),
+          if (controller.partialDiscAvailable.value)
+            FilledButton(
+                onPressed: controller.isLoading.value
+                    ? null
+                    : controller.playReadableDisc,
+                child: const Text('播放可读取部分')),
+          TextButton(
+              onPressed:
+                  controller.isLoading.value ? null : controller.retrySource,
+              child: const Text('重试')),
+        ]),
+      ));
+    }
     if (controller.object.value.rawUrl == null) {
       return Column(
         children: [

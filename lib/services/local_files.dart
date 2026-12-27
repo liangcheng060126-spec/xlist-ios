@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:collection/collection.dart' show compareNatural;
 import 'package:flutter/services.dart';
 
 enum LocalFileKind {
@@ -119,7 +120,7 @@ class LocalFilesApi {
     final entries = rows.map((row) => LocalEntry.fromMap(row as Map)).toList();
     entries.sort((a, b) {
       if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
-      final order = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      final order = compareNatural(a.name.toLowerCase(), b.name.toLowerCase());
       return order == 0 ? a.name.compareTo(b.name) : order;
     });
     return entries;

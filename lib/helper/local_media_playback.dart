@@ -1,6 +1,5 @@
 import 'package:get/get.dart';
-import 'package:xlist/constants/index.dart';
-import 'package:xlist/models/object.dart';
+import 'package:xlist/helper/video_folders.dart';
 import 'package:xlist/pages/video_player/index.dart';
 import 'package:xlist/pages/audio_player/index.dart';
 import 'package:xlist/services/local_files.dart';
@@ -8,7 +7,10 @@ import 'package:xlist/services/local_files.dart';
 class LocalMediaPlayback {
   static Map<String, dynamic> arguments(
       LocalEntry selected, List<LocalEntry> entries,
-      {String directoryName = '本地文件', String? directoryUri}) {
+      {String directoryName = '本地文件',
+      String? directoryUri,
+      List<LocalEntry> siblings = const [],
+      LocalFilesApi api = const LocalFilesApi()}) {
     final kind = selected.kind;
     final rows = entries.where((entry) => entry.kind == kind).toList();
     if (!rows.any((entry) => entry.uri == selected.uri))
@@ -20,29 +22,22 @@ class LocalMediaPlayback {
       'name': selected.name,
       'selectedUri': selected.uri,
       if (directoryUri != null) 'localDirectoryUri': directoryUri,
-      'objects': rows
-          .map((entry) => ObjectModel.fromJson({
-                'name': entry.name,
-                'raw_url': entry.uri,
-                'size': entry.size,
-                'is_dir': false,
-                'type': kind == LocalFileKind.video
-                    ? FileType.VIDEO
-                    : FileType.AUDIO,
-                'provider': '本地存储',
-                if (entry.modified > 0)
-                  'modified':
-                      DateTime.fromMillisecondsSinceEpoch(entry.modified)
-                          .toIso8601String(),
-              }))
-          .toList()
+      if (kind == LocalFileKind.video && siblings.isNotEmpty)
+        'videoFolders': VideoFolders.local(siblings, api),
+      'objects': rows.map(localMediaObject).toList(),
     };
   }
 
   static Future<void> open(LocalEntry selected, List<LocalEntry> entries,
-      {String directoryName = '本地文件', String? directoryUri}) async {
+      {String directoryName = '本地文件',
+      String? directoryUri,
+      List<LocalEntry> siblings = const [],
+      LocalFilesApi api = const LocalFilesApi()}) async {
     final args = arguments(selected, entries,
-        directoryName: directoryName, directoryUri: directoryUri);
+        directoryName: directoryName,
+        directoryUri: directoryUri,
+        siblings: siblings,
+        api: api);
     final video = selected.kind == LocalFileKind.video;
     // Use the same pages and bindings, without the remote authentication guard.
     await Get.to<void>(

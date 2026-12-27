@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import 'package:path/path.dart' as p;
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:xlist/helper/share_origin.dart';
 import 'package:adaptive_dialog/adaptive_dialog.dart';
 import 'package:flutter_downloader/flutter_downloader.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
@@ -234,7 +235,8 @@ class DownloadController extends GetxController with WidgetsBindingObserver {
 
     // 打开文件
     if (!await FlutterDownloader.open(taskId: task.taskId)) {
-      Share.shareXFiles([XFile(filePath(task, entity))]);
+      await Share.shareXFiles([XFile(filePath(task, entity))],
+          sharePositionOrigin: sharePositionOrigin(Get.context));
     }
   }
 

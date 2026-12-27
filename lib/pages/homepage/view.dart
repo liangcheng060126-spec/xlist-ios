@@ -107,7 +107,7 @@ class HomeFilesPage extends GetView<HomepageController> {
   Widget _buildEmptyServer() {
     return Column(
       children: [
-        const LocalFilesShortcut(list: true),
+        if (supportsAndroidNativeFeatures) const LocalFilesShortcut(list: true),
         SizedBox(height: 160.h),
         Text(
           'homepage_empty_server_title'.tr,
@@ -173,7 +173,9 @@ class HomeFilesPage extends GetView<HomepageController> {
     return controller.layoutType.value == LayoutType.GRID
         ? ObjectGridComponent(
             leading: const FavoriteShortcut(),
-            shortcuts: const [LocalFilesShortcut()],
+            shortcuts: [
+              if (supportsAndroidNativeFeatures) const LocalFilesShortcut(),
+            ],
             tag: '',
             source: PageSource.HOMEPAGE,
             userInfo: controller.userInfo.value,
@@ -186,7 +188,10 @@ class HomeFilesPage extends GetView<HomepageController> {
           )
         : ObjectListComponent(
             leading: const FavoriteShortcut(list: true),
-            shortcuts: const [LocalFilesShortcut(list: true)],
+            shortcuts: [
+              if (supportsAndroidNativeFeatures)
+                const LocalFilesShortcut(list: true),
+            ],
             tag: '',
             source: PageSource.HOMEPAGE,
             userInfo: controller.userInfo.value,

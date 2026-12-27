@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:xlist/helper/playback_gestures.dart';
 import 'package:xlist/storages/preferences_storage.dart';
+import 'package:xlist/common/platform_features.dart';
 
 class GestureSettingsPage extends StatefulWidget {
   const GestureSettingsPage({super.key});
@@ -64,7 +65,9 @@ class _GestureSettingsPageState extends State<GestureSettingsPage> {
             child: ListView(padding: const EdgeInsets.all(16), children: [
           SwitchListTile(
               title: const Text('播放滑动手势'),
-              subtitle: const Text('适用于软件内的服务器及本地视频'),
+              subtitle: Text(supportsAndroidNativeFeatures
+                  ? '适用于软件内的服务器及本地视频'
+                  : '适用于软件内的服务器视频'),
               value: config.enabled,
               onChanged:
                   saving ? null : (v) => save(config.copyWith(enabled: v))),
@@ -119,10 +122,11 @@ class _GestureSettingsPageState extends State<GestureSettingsPage> {
                   : (v) =>
                       setState(() => config = config.copyWith(sensitivity: v)),
               onChangeEnd: (v) => save(config.copyWith(sensitivity: v))),
-          const Padding(
-              padding: EdgeInsets.all(16),
+          Padding(
+              padding: const EdgeInsets.all(16),
               child: Text('区域按手指落点划分，滑动中不跨区。切换视频需滑过一定距离，松手才执行；列表首尾不循环。'
-                  '点按、双击、长按倍速与底部进度条保持原有操作。局域网页播放器可在网页的“手势设置”中单独配置。')),
+                  '点按、双击、长按倍速与底部进度条保持原有操作。'
+                  '${supportsAndroidNativeFeatures ? '局域网页播放器可在网页的“手势设置”中单独配置。' : ''}')),
           if (error.isNotEmpty)
             Text(error, style: const TextStyle(color: Colors.red)),
         ])),

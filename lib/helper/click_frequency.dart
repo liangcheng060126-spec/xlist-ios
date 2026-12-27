@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:collection/collection.dart' show compareNatural;
 import 'package:get_storage/get_storage.dart';
 import 'package:xlist/models/object.dart';
 
@@ -64,7 +65,7 @@ class ClickFrequencyStore {
       if (folderA != folderB) return folderA ? -1 : 1;
       final frequency = scores[b].compareTo(scores[a]);
       if (frequency != 0) return frequency;
-      final name = (items[a].name ?? '').compareTo(items[b].name ?? '');
+      final name = compareNatural(items[a].name ?? '', items[b].name ?? '');
       return name != 0 ? name : a.compareTo(b);
     });
     return indices.map((index) => items[index]).toList();

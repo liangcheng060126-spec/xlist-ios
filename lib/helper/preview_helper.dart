@@ -3,6 +3,7 @@ import 'package:path/path.dart' as p;
 
 import 'package:xlist/constants/index.dart';
 import 'package:xlist/storages/preferences_storage.dart';
+import 'package:xlist/common/platform_features.dart';
 
 class PreviewHelper {
   /// 图片类型是否支持预览
@@ -20,7 +21,8 @@ class PreviewHelper {
     final videoSupportTypes =
         Get.find<PreferencesStorage>().videoSupportTypes.val;
     final ext = p.extension(name).replaceAll('.', '').toLowerCase();
-    return ext == 'iso' || videoSupportTypes.contains(ext);
+    if (ext == 'iso') return supportsAndroidNativeFeatures;
+    return videoSupportTypes.contains(ext);
   }
 
   /// 音频类型是否支持预览

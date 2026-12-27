@@ -6,6 +6,7 @@ import 'package:xlist/services/video_thumbnail_cache.dart';
 import 'package:xlist/services/disc_playback.dart';
 import 'package:xlist/services/picture_in_picture.dart';
 import 'package:xlist/helper/foreground_video_player.dart';
+import 'package:xlist/helper/video_folders.dart';
 import 'package:xlist/services/diagnostic_log.dart';
 
 import 'package:dio/dio.dart';
@@ -31,6 +32,7 @@ import 'package:xlist/repositorys/index.dart';
 import 'package:xlist/helper/fijk_helper.dart';
 import 'package:xlist/helper/playback_source.dart';
 import 'package:xlist/helper/media_request.dart';
+import 'package:xlist/common/platform_features.dart';
 import 'package:xlist/database/entity/index.dart';
 
 class VideoPlayerController extends SuperController {
@@ -44,16 +46,38 @@ class VideoPlayerController extends SuperController {
   String? _partialDiscName;
   bool _initialOpened = false;
   int? _retryDiscIndex;
-  final _disc = DiscPlaybackSession();
-  String get _playerUrl => _disc.url ?? object.value.rawUrl ?? '';
+  VideoFolder? _retryFolder;
+  var _disc = DiscPlaybackSession();
+  MediaRequest? _mediaRequest;
+  bool _notificationsInitialized = false;
+  String get mediaUrl => _mediaRequest?.url ?? object.value.rawUrl ?? '';
+  String get _playerUrl => _disc.url ?? mediaUrl;
+  bool get canUseMediaActions =>
+      !isLoading.value &&
+      sourceError.isEmpty &&
+      object.value.type != null &&
+      object.value.size != null &&
+      (object.value.rawUrl?.isNotEmpty ?? false);
   Map<String, String> get _playerHeaders =>
       _disc.url == null ? httpHeaders : {};
   bool get allowPartialIso =>
       _partialDiscName != null && object.value.name == _partialDiscName;
+  void _checkDiscPlatform(String sourceName) {
+    if (!supportsAndroidNativeFeatures &&
+        DiscPlaybackSession.handles(sourceName)) {
+      throw UnsupportedError('DVD ISO 播放仅支持 Android');
+    }
+  }
+
   Future<void> _prepareDisc() async {
-    await _disc.prepare(object.value.name ?? currentName.value,
-        object.value.rawUrl ?? '', Map<String, String>.from(httpHeaders),
+    _checkDiscPlatform(object.value.name ?? currentName.value);
+    await _disc.prepare(object.value.name ?? currentName.value, mediaUrl,
+        Map<String, String>.from(httpHeaders),
         allowPartial: allowPartialIso);
+    _updateDiscWarning();
+  }
+
+  void _updateDiscWarning() {
     sourceWarning.value = _disc.missingBytes > 0
         ? '正在播放可读取部分，约 ${(_disc.missingBytes / 1048576).toStringAsFixed(1)} MiB 缺失；播到现有内容末尾即停止。'
         : '';
@@ -62,15 +86,17 @@ class VideoPlayerController extends SuperController {
   void _sourceFailure(Object error, String fallback) {
     partialDiscAvailable.value =
         error is PlatformException && error.code == 'DVD_ISO_INCOMPLETE';
-    sourceError.value =
-        error is PlatformException && error.code.startsWith('DVD_ISO')
+    sourceError.value = error is UnsupportedError
+        ? error.message ?? fallback
+        : error is PlatformException && error.code.startsWith('DVD_ISO')
             ? error.message ?? '无法读取 DVD ISO'
             : fallback;
   }
 
   Future<void> playReadableDisc() async {
     if (isClosed || isLoading.value || !partialDiscAvailable.value) return;
-    _partialDiscName = object.value.name ?? currentName.value;
+    if (!_initialOpened)
+      _partialDiscName = object.value.name ?? currentName.value;
     partialDiscAvailable.value = false;
     sourceError.value = '';
     isLoading.value = true;
@@ -106,15 +132,15 @@ class VideoPlayerController extends SuperController {
   bool _changingDecoder = false;
   String? _localCover;
 
-  Map<String, String> _playbackHeaders(ObjectModel item) {
+  MediaRequest _requestFor(ObjectModel item) {
     final user = Get.find<UserStorage>();
-    return MediaRequest.resolve(item.rawUrl,
-                serverUrl: user.serverUrl.val,
-                token: user.token.val,
-                account: '${user.serverId.val}:${user.id.val}',
-                provider: item.provider)
-            ?.headers ??
-        DriverHelper.getHeaders(item.provider, item.rawUrl);
+    final request = MediaRequest.resolve(item.rawUrl,
+        serverUrl: user.serverUrl.val,
+        token: user.token.val,
+        account: '${user.serverId.val}:${user.id.val}',
+        provider: item.provider);
+    if (request == null) throw StateError('无效的媒体地址');
+    return request;
   }
 
   Future<void> _loadCover() async {
@@ -134,7 +160,7 @@ class VideoPlayerController extends SuperController {
       await player.setCover(CachedNetworkImageProvider(request.url,
           headers: request.headers, cacheKey: request.cacheKey));
     }
-    if (file.isNotEmpty) return;
+    if (file.isNotEmpty || !supportsAndroidNativeFeatures) return;
     final generated = await VideoThumbnailCache.instance.forObject(path, item);
     if (generated == null ||
         isClosed ||
@@ -164,8 +190,12 @@ class VideoPlayerController extends SuperController {
           FijkOption.playerCategory, 'seek-at-start', position.inMilliseconds);
       unawaited(_loadCover());
       await player.setDataSource(_playerUrl, autoPlay: playing);
-    } catch (_) {
-      SmartDialog.showToast('toast_get_object_fail'.tr);
+      if (player.value.exception.code != FijkException.ok) {
+        throw player.value.exception;
+      }
+    } catch (error) {
+      _sourceFailure(error, 'toast_get_object_fail'.tr);
+      SmartDialog.showToast(sourceError.value);
     } finally {
       _changingDecoder = false;
       SmartDialog.dismiss();
@@ -182,25 +212,29 @@ class VideoPlayerController extends SuperController {
   final playMode = Get.find<PreferencesStorage>().playMode;
 
   // 获取参数
-  final String path = Get.arguments['path'] ?? '';
+  String path = Get.arguments['path'] ?? '';
   final String name = Get.arguments['name'] ?? '';
   List<ObjectModel> objects = Get.arguments['objects'] ?? [];
+  VideoFolders? _folders;
+  int _generation = 0;
+  bool _completed = false;
 
   // 下载页面点击
   final String file = Get.arguments['file'] ?? '';
   final int downloadId = Get.arguments['downloadId'] ?? 0;
   final bool isDeviceFile = Get.arguments['localPlayback'] == true;
   final String? _selectedUri = Get.arguments['selectedUri'];
-  final String? localDirectoryUri = Get.arguments['localDirectoryUri'];
+  String? localDirectoryUri = Get.arguments['localDirectoryUri'];
   bool get isLocalPlayback => isDeviceFile || file.isNotEmpty;
   String get progressPath => isDeviceFile ? object.value.rawUrl ?? path : path;
 
-  Future<ObjectModel> _resolve(ObjectModel candidate) => PlaybackSource.resolve(
-      candidate: candidate,
-      local: isLocalPlayback,
-      file: file,
-      remoteLoader: () =>
-          DownloadHelper.getDownloadUrl(path, candidate.name ?? name));
+  Future<ObjectModel> _resolve(ObjectModel candidate, {String? directory}) =>
+      PlaybackSource.resolve(
+          candidate: candidate,
+          local: isLocalPlayback,
+          file: file,
+          remoteLoader: () => DownloadHelper.getDownloadUrl(
+              directory ?? path, candidate.name ?? name));
 
   // 初始化播放器
   late final FijkPlayer player =
@@ -227,6 +261,9 @@ class VideoPlayerController extends SuperController {
       await player.setOption(FijkOption.playerCategory, 'seek-at-start',
           currentPos.value.inMilliseconds);
       await player.setDataSource(_playerUrl, autoPlay: false);
+      if (player.value.exception.code != FijkException.ok) {
+        throw player.value.exception;
+      }
       if (isClosed || _background) {
         if (!isClosed) await player.reset();
         return false;
@@ -240,6 +277,8 @@ class VideoPlayerController extends SuperController {
   Future<void> _suspendVideo() async {
     if (isClosed || pictureInPicture.keepPlaying) return;
     _background = true;
+    cancelFolderChange();
+    ++_generation;
     isAutoPaused.value = false;
     if (videoSuspended.value) return;
     videoSuspended.value = true;
@@ -303,109 +342,202 @@ class VideoPlayerController extends SuperController {
   void onInit() async {
     super.onInit();
     unawaited(pictureInPicture.attach());
+    await _initializePlayback();
+  }
 
-    // 过滤掉非视频文件
-    objects = objects
-        .where((o) => isDeviceFile
-            ? o.type == FileType.VIDEO
-            : PreviewHelper.isVideo(o.name ?? ''))
-        .toList();
-    if (!isLocalPlayback) userInfo.value = await UserRepository.me();
-    if (isDeviceFile) serverId.value = 0;
+  Future<void> retrySource() async {
+    if (isClosed || isLoading.value) return;
+    isLoading.value = true;
+    try {
+      await player.reset();
+      if (_initialOpened) {
+        await changePlaylist(currentIndex.value, retry: true);
+      } else {
+        await _initializePlayback();
+      }
+    } catch (error) {
+      _sourceFailure(error, 'toast_get_object_fail'.tr);
+    } finally {
+      if (!isClosed) isLoading.value = false;
+    }
+  }
 
-    // 当前播放文件名
-    currentName.value = name;
-    currentIndex.value = objects.indexWhere((o) => o.name == name); // 当前播放文件下标
-    if (isDeviceFile)
-      currentIndex.value = objects.indexWhere((o) => o.rawUrl == _selectedUri);
-    if (currentIndex.value < 0 && objects.isNotEmpty) currentIndex.value = 0;
-    showPlaylist.value = objects.length > 1; // 是否显示播放列表
+  Future<void> _initializePlayback() async {
+    isLoading.value = true;
+    sourceError.value = '';
+    try {
+      final args = Get.arguments as Map;
+      serverId.value = args['serverId'] ?? serverId.value;
+      objects = objects
+          .where((o) =>
+              isDeviceFile ? o.type == FileType.VIDEO : VideoFolders.isVideo(o))
+          .toList();
+      if (isDeviceFile) {
+        serverId.value = 0;
+        _folders = args['videoFolders'] as VideoFolders?;
+      } else if (!isLocalPlayback) {
+        userInfo.value = await UserRepository.me();
+        if (isClosed) return;
+        if (path.isNotEmpty && !path.endsWith('/')) path = '$path/';
+        _folders = VideoFolders.remote(path,
+            siblingNames: args['siblingNames'] as List<String>?);
+        if (objects.isEmpty) {
+          objects = [
+            ObjectModel.fromJson(
+                {'name': name, 'type': FileType.VIDEO, 'size': 0})
+          ];
+        }
+      }
 
-    // PlayerNotificationService
-    audioHandler.initializeStreamController(player, showPlaylist.value, true);
-    audioHandler.playbackState.addStream(audioHandler.streamController.stream);
-    audioHandler.setVideoFunctions(
-        player.start, player.pause, player.seekTo, player.stop);
+      // 当前播放文件名
+      currentName.value = name;
+      currentIndex.value =
+          objects.indexWhere((o) => o.name == name); // 当前播放文件下标
+      if (isDeviceFile)
+        currentIndex.value =
+            objects.indexWhere((o) => o.rawUrl == _selectedUri);
+      if (currentIndex.value < 0 && objects.isNotEmpty) currentIndex.value = 0;
+      showPlaylist.value = objects.length > 1 || _folders != null;
 
-    await _openInitialVideo();
+      if (!_notificationsInitialized) {
+        // PlayerNotificationService
+        audioHandler.initializeStreamController(
+            player, showPlaylist.value, true);
+        audioHandler.playbackState
+            .addStream(audioHandler.streamController.stream);
+        audioHandler.setVideoFunctions(
+            player.start, player.pause, player.seekTo, player.stop);
+        _notificationsInitialized = true;
+      }
+
+      await _openInitialVideo();
+    } catch (error) {
+      _sourceFailure(error, 'toast_get_object_fail'.tr);
+    } finally {
+      if (!isClosed) isLoading.value = false;
+    }
   }
 
   Future<void> _openInitialVideo() async {
-    // 获取视频播放地址
-    {
-      try {
-        object.value = await _resolve(objects.isNotEmpty
-            ? objects[currentIndex.value]
-            : ObjectModel.fromJson(
-                {'name': name, 'type': FileType.VIDEO, 'size': 0}));
-        httpHeaders.value =
-            isLocalPlayback ? {} : _playbackHeaders(object.value);
-        await _prepareDisc();
-        if (isClosed) return;
-      } catch (e) {
-        isLoading.value = false;
-        _sourceFailure(e, 'toast_get_object_fail'.tr);
-        SmartDialog.showToast(sourceError.value);
-        return;
+    isLoading.value = true;
+    sourceError.value = '';
+    try {
+      _checkDiscPlatform(name);
+      object.value = await _resolve(objects.isNotEmpty
+          ? objects[currentIndex.value]
+          : ObjectModel.fromJson(
+              {'name': name, 'type': FileType.VIDEO, 'size': 0}));
+      _mediaRequest = isLocalPlayback ? null : _requestFor(object.value);
+      httpHeaders.value = _mediaRequest?.headers ?? {};
+      await _prepareDisc();
+      if (isClosed) return;
+
+      // 获取字幕文件名列表
+      updateSubtitleNameList(object.value.related ?? []);
+      thumbnail.value = object.value.thumb ?? '';
+
+      // 更新播放进度
+      await updateProgress();
+      if (isClosed) return;
+
+      // 初始化播放器
+      await FijkHelper.setFijkOption(player,
+          headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
+      await player.setOption(FijkOption.playerCategory, 'seek-at-start',
+          currentPos.value.inMilliseconds);
+      player.removeListener(_fijkValueListener);
+      player.addListener(_fijkValueListener);
+      unawaited(_loadCover());
+      if (!_background) {
+        await player.setDataSource(_playerUrl, autoPlay: isAutoPlay);
+        if (player.value.exception.code != FijkException.ok) {
+          throw player.value.exception;
+        }
       }
+
+      if (isClosed) return;
+      await _currentPosSubs?.cancel();
+      _currentPosSubs = player.onCurrentPosUpdate.listen((v) {
+        if (!videoSuspended.value &&
+            !_completed &&
+            player.state != FijkState.idle) {
+          currentPos.value = v;
+        }
+      });
+      isLoading.value = false;
+      _initialOpened = true;
+      if (!isLocalPlayback)
+        await CommonUtils.addRecent(object.value, path, name);
+    } catch (error) {
+      _sourceFailure(error, 'toast_get_object_fail'.tr);
+    } finally {
+      if (!isClosed) isLoading.value = false;
     }
-
-    // 获取字幕文件名列表
-    updateSubtitleNameList(object.value.related ?? []);
-    thumbnail.value = object.value.thumb ?? '';
-
-    // 获取服务器 id
-    if (Get.arguments['serverId'] != null) {
-      serverId.value = Get.arguments['serverId'] ?? 0;
-    }
-
-    // 更新播放进度
-    await updateProgress();
-
-    // 初始化播放器
-    await FijkHelper.setFijkOption(player,
-        headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
-    await player.setOption(FijkOption.playerCategory, 'seek-at-start',
-        currentPos.value.inMilliseconds);
-    player.addListener(_fijkValueListener);
-    unawaited(_loadCover());
-    if (!_background) {
-      await player.setDataSource(_playerUrl, autoPlay: isAutoPlay);
-    }
-
-    // 监听播放进度
-    _currentPosSubs = player.onCurrentPosUpdate.listen((v) {
-      if (!videoSuspended.value) currentPos.value = v;
-    });
-
-    // 加入最近浏览
-    if (!isLocalPlayback) await CommonUtils.addRecent(object.value, path, name);
-
-    // 绑定进度监听
-    isLoading.value = false; // 加载完成
-    _initialOpened = true;
   }
 
-  bool _requestedFullscreen = Get.arguments['fullScreen'] == true;
+  bool _requestedFullscreen = Get.arguments['fullScreen'] != false;
   bool _fullscreenScheduled = false;
 
+  bool get _canEnterFullscreen =>
+      !isClosed &&
+      !_background &&
+      !videoSuspended.value &&
+      !pictureInPicture.keepPlaying &&
+      (player.value.prepared ||
+          (!isAutoPlay && player.state == FijkState.initialized));
+
   void openRequestedFullscreen() {
-    if (!_requestedFullscreen ||
-        _fullscreenScheduled ||
-        isClosed ||
-        !player.value.prepared) return;
+    if (!_requestedFullscreen || _fullscreenScheduled || !_canEnterFullscreen)
+      return;
     _fullscreenScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _fullscreenScheduled = false;
-      if (isClosed || fijkViewKey.currentContext == null) return;
+      final context = fijkViewKey.currentContext;
+      if (!_canEnterFullscreen || context == null || !_requestedFullscreen)
+        return;
+      if (player.value.fullScreen) {
+        _requestedFullscreen = false;
+        return;
+      }
+      if (ModalRoute.of(context)?.isCurrent != true) return;
       _requestedFullscreen = false;
       player.enterFullScreen();
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  static Map<String, List<Map<String, String>>> formatIjkTracks(
+      List<dynamic> tracks) {
+    final audio = <Map<String, String>>[];
+    final subtitles = <Map<String, String>>[];
+    for (var index = 0; index < tracks.length; index++) {
+      final track = tracks[index];
+      if (track is! Map) continue;
+      final target = track['type'] == IjkPlayerTrackType.AUDIO
+          ? audio
+          : track['type'] == IjkPlayerTrackType.TIMEDTEXT
+              ? subtitles
+              : null;
+      target?.add({
+        'index': '$index',
+        'title': CommonUtils.formatIjkTrack(track['title']?.toString() ?? ''),
+        'language': track['language']?.toString() ?? '',
+        'info': track['info']?.toString() ?? '',
+      });
+    }
+    return {'audio': audio, 'subtitles': subtitles};
   }
 
   /// todo 切到后台, 播放其他 app 声音源再暂停, 再切回来, 会自动播放, 但是声音消失了
   void _fijkValueListener() async {
-    FijkValue value = player.value;
+    if (isClosed) return;
+    final value = player.value;
+    if (value.exception.code != FijkException.ok) {
+      _sourceFailure(value.exception, 'toast_get_object_fail'.tr);
+      isLoading.value = false;
+      return;
+    }
+    if (value.state != FijkState.completed) _completed = false;
     unawaited(pictureInPicture.update(
         ready: value.prepared,
         playing: value.state == FijkState.started,
@@ -424,72 +556,54 @@ class VideoPlayerController extends SuperController {
     // 播放预加载完成
     if (value.state == FijkState.prepared) {
       if (value.duration.inMilliseconds > 0) _playerNotificationHandler();
-      final trackInfo = await player.getTrackInfo(); // 获取音轨信息
-      final _audioTracks = <Map<String, String>>[];
-      final _timedTextTracks = <Map<String, String>>[];
-      for (var index = 0; index < trackInfo.length; index++) {
-        final track = trackInfo[index];
-        if (track['type'] == IjkPlayerTrackType.AUDIO) {
-          _audioTracks.add({
-            'index': index.toString(),
-            'title': CommonUtils.formatIjkTrack(track['title']),
-            'language': track['language'],
-            'info': track['info'],
-          });
-        } else if (track['type'] == IjkPlayerTrackType.TIMEDTEXT) {
-          _timedTextTracks.add({
-            'index': index.toString(),
-            'title': CommonUtils.formatIjkTrack(track['title']),
-            'language': track['language'],
-            'info': track['info'],
-          });
-        }
+      final trackSource = object.value;
+      try {
+        final trackInfo = await player.getTrackInfo();
+        if (isClosed || !identical(trackSource, object.value)) return;
+        final parsed = formatIjkTracks(trackInfo);
+        audioTracks.value = parsed['audio']!;
+        timedTextTracks.value = parsed['subtitles']!;
+      } catch (error, stack) {
+        DiagnosticLog.instance.error('video.track_info_failed', error, stack);
       }
-      audioTracks.value = _audioTracks;
-      timedTextTracks.value = _timedTextTracks;
     }
 
-    // 播放完成
-    if (value.state == FijkState.completed && !_background) {
-      if (_disc.missingBytes > 0) {
-        sourceWarning.value = '已播完当前可读取部分；镜像末尾缺失，播放已停止。';
-        await Wakelock.disable();
-        DiagnosticLog.instance.record('video.partial_disc_end');
-        return;
-      }
-      currentPos.value = Duration.zero;
-
-      // 更新播放进度 - 重置
-      await DatabaseService.to.database.progressDao.updateProgress(
-        ProgressEntity(
-          id: _progressId,
-          serverId: serverId.value,
-          path: progressPath,
-          name: currentName.value,
-          currentPos: currentPos.value.inMilliseconds,
-        ),
-      );
-
-      // 列表循环
-      if (playMode.val == PlayMode.LIST_LOOP && showPlaylist.isTrue) {
-        player.seekTo(0);
-        currentIndex.value == objects.length - 1
-            ? changePlaylist(0)
-            : changePlaylist(currentIndex.value + 1);
-        return;
-      }
-
-      // 单集循环
-      if (playMode.val == PlayMode.SINGLE_LOOP && showPlaylist.isTrue) {
-        player.seekTo(0);
-        player.start();
-        return;
-      }
+    if (value.state != FijkState.completed) return;
+    // Several player events can carry the same completed state.
+    if (_completed ||
+        _background ||
+        isClosed ||
+        _changingPlaylist ||
+        _changingDecoder) return;
+    _completed = true;
+    final generation = _generation;
+    unawaited(Wakelock.disable());
+    if (_disc.missingBytes > 0) {
+      sourceWarning.value = '已播完当前可读取部分；镜像末尾缺失，播放已停止。';
+      DiagnosticLog.instance.record('video.partial_disc_end');
+      return;
+    }
+    currentPos.value = Duration.zero;
+    await _saveProgress();
+    if (_cancelled(generation) || player.state != FijkState.completed) return;
+    if (playMode.val == PlayMode.SINGLE_LOOP) {
+      await player.seekTo(0);
+      if (!_cancelled(generation)) await player.start();
+    } else if (playMode.val == PlayMode.LIST_LOOP && showPlaylist.value) {
+      await switchByGesture(1, automatic: true);
     }
   }
 
   /// 通知栏控制器
   void _playerNotificationHandler() {
+    final user = Get.find<UserStorage>();
+    final art = isLocalPlayback || _localCover != null
+        ? null
+        : MediaRequest.resolve(object.value.thumb,
+            serverUrl: user.serverUrl.val,
+            token: user.token.val,
+            account: '${user.serverId.val}:${user.id.val}',
+            provider: object.value.provider);
     _mediaItem = MediaItem(
       id: '${path}${currentName.value}',
       title: CommonUtils.formatFileNme(currentName.value),
@@ -498,11 +612,10 @@ class VideoPlayerController extends SuperController {
           ? null
           : _localCover != null
               ? Uri.file(_localCover!)
-              : object.value.thumb != null && object.value.thumb!.isNotEmpty
-                  ? Uri.parse(object.value.thumb!)
-                  : Uri.parse(
-                      'https://s2.loli.net/2023/07/05/viCwFoLceMtAB3m.jpg'),
-      artHeaders: httpHeaders,
+              : art == null
+                  ? null
+                  : Uri.parse(art.url),
+      artHeaders: art?.headers,
     );
 
     // Add media
@@ -511,99 +624,171 @@ class VideoPlayerController extends SuperController {
 
   /// 切换播放列表文件
   /// [index] 下标
-  bool _changingPlaylist = false;
+  int? _switchGeneration;
+  bool get _changingPlaylist => _switchGeneration != null;
+  final loadingFolder = false.obs;
 
-  Future<bool> switchByGesture(int direction) async {
-    final index = currentIndex.value + direction;
-    if (isClosed ||
-        _changingPlaylist ||
-        _changingDecoder ||
-        isLoading.value ||
-        objects.length < 2 ||
-        index < 0 ||
-        index >= objects.length) return false;
-    await changePlaylist(index);
-    return !isClosed && currentIndex.value == index;
+  void cancelFolderChange() {
+    if (!loadingFolder.value) return;
+    ++_generation;
+    _switchGeneration = null;
+    loadingFolder.value = false;
+  }
+
+  bool _cancelled(int generation) =>
+      isClosed ||
+      _background ||
+      generation != _generation ||
+      _folders?.isCurrent() == false;
+
+  Future<bool> switchByGesture(int direction, {bool automatic = false}) {
+    if (direction.abs() != 1 || isLoading.value || objects.isEmpty)
+      return Future.value(false);
+    return _switch(currentIndex.value + direction,
+        direction: direction, automatic: automatic);
   }
 
   Future<void> changePlaylist(int index, {bool retry = false}) async {
-    if (isClosed ||
-        _changingPlaylist ||
+    await _switch(index, retry: retry);
+  }
+
+  // Hold one lock from folder lookup through source preparation. A completion,
+  // swipe and notification button must not advance the same clip twice.
+  Future<bool> _switch(int index,
+      {int? direction, bool automatic = false, bool retry = false}) async {
+    if (_changingPlaylist ||
         _changingDecoder ||
-        index < 0 ||
-        index >= objects.length) return;
-    final _object = objects[index];
-    if (!retry &&
-        (isDeviceFile
-            ? _object.rawUrl == object.value.rawUrl
-            : _object.name == currentName.value)) {
-      SmartDialog.showToast('toast_current_play_file'.tr);
-      return;
-    }
-
-    _changingPlaylist = true;
+        _cancelled(_generation) ||
+        videoSuspended.value) return false;
+    final generation = ++_generation;
+    _switchGeneration = generation;
+    bool cancelled() => _cancelled(generation);
+    Timer? loadingDelay;
+    VideoFolder? folder = retry ? _retryFolder : null;
+    DiscPlaybackSession? pending;
     try {
-      // 获取视频播放地址
-      SmartDialog.showLoading();
-      try {
-        final resolved = await _resolve(_object);
-        if (isClosed) return;
-        object.value = resolved;
-        httpHeaders.value =
-            isLocalPlayback ? {} : _playbackHeaders(object.value);
-        await _prepareDisc();
-        if (isClosed) return;
-        sourceError.value = '';
-        partialDiscAvailable.value = false;
-      } catch (e) {
-        SmartDialog.dismiss();
-        _retryDiscIndex = index;
-        _sourceFailure(e, '无法打开此视频，请重试');
-        SmartDialog.showToast(sourceError.value);
-        return;
+      if (direction != null && (index < 0 || index >= objects.length)) {
+        if (_folders == null) {
+          if (!automatic || objects.length < 2) return false;
+          index = 0;
+        } else {
+          loadingDelay = Timer(const Duration(milliseconds: 350), () {
+            if (!cancelled()) loadingFolder.value = true;
+          });
+          folder = await _folders!.adjacent(
+              localDirectoryUri ?? path, direction,
+              cancelled: cancelled);
+          if (cancelled()) return false;
+          if (folder == null) {
+            if (automatic) SmartDialog.showToast('已播完当前目录下的所有视频');
+            return false;
+          }
+          index = direction > 0 ? 0 : folder.videos.length - 1;
+        }
       }
+      final videos = folder?.videos ?? objects;
+      if (index < 0 || index >= videos.length) return false;
+      if (!retry && folder == null && index == currentIndex.value) {
+        SmartDialog.showToast('toast_current_play_file'.tr);
+        return false;
+      }
+      final candidate = videos[index];
+      _checkDiscPlatform(candidate.name ?? '');
+      final resolved = await _resolve(candidate, directory: folder?.path);
+      if (cancelled()) return false;
+      final request = isLocalPlayback ? null : _requestFor(resolved);
+      final headers = request?.headers ?? <String, String>{};
+      pending = DiscPlaybackSession();
+      await pending.prepare(
+          candidate.name!, request?.url ?? resolved.rawUrl!, headers,
+          allowPartial: retry);
+      if (cancelled()) return false;
+      if (!automatic) await _saveProgress();
+      if (cancelled()) return false;
+      loadingDelay?.cancel();
+      loadingFolder.value = false;
+      await player.reset();
+      if (cancelled()) return false;
 
-      // 更新初始化信息
+      // Commit all folder-specific state together after the source is usable.
+      _timer?.cancel();
+      _progressId = 0;
+      final oldDisc = _disc;
+      _disc = pending;
+      pending = null;
+      unawaited(oldDisc.dispose());
+      _partialDiscName = retry ? candidate.name : null;
+      _retryFolder = null;
+      _retryDiscIndex = null;
+      sourceError.value = '';
+      partialDiscAvailable.value = false;
+      _updateDiscWarning();
+      if (folder != null) {
+        path = folder.path;
+        localDirectoryUri = folder.uri;
+        objects = videos;
+      }
+      _localCover = null;
+      _requestedFullscreen =
+          !player.value.fullScreen && !pictureInPicture.keepPlaying;
       currentIndex.value = index;
-      currentName.value = _object.name!;
+      currentName.value = candidate.name!;
+      object.value = resolved;
+      _mediaRequest = request;
+      httpHeaders.value = headers;
       isAutoPaused.value = false;
       subtitles.clear();
       audioTracks.clear();
       timedTextTracks.clear();
-
-      // 获取字幕文件名列表
-      updateSubtitleNameList(object.value.related ?? []);
-
-      // 重置播放器信息
-      SmartDialog.dismiss();
-      await player.reset();
-      if (isClosed) return;
+      updateSubtitleNameList(resolved.related ?? []);
       currentPos.value = Duration.zero;
-      await updateProgress(); // 更新播放进度
-
-      thumbnail.value = object.value.thumb ?? '';
+      await updateProgress();
+      if (cancelled()) return false;
+      thumbnail.value = resolved.thumb ?? '';
       unawaited(_loadCover());
-
-      // 初始化播放器
       await FijkHelper.setFijkOption(player,
           headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
+      if (cancelled()) return false;
       await player.setOption(FijkOption.playerCategory, 'seek-at-start',
           currentPos.value.inMilliseconds);
-      if (!_background) {
-        await player.setDataSource(_playerUrl, autoPlay: true);
-      } else {
-        await _disc.suspend();
+      if (cancelled()) return false;
+      await player.setDataSource(_playerUrl, autoPlay: true);
+      if (player.value.exception.code != FijkException.ok) {
+        throw player.value.exception;
       }
-
-      // 加入最近浏览
+      if (cancelled()) return false;
       if (!isLocalPlayback)
-        await CommonUtils.addRecent(object.value, path, _object.name!);
-      SmartDialog.showToast('toast_switch_success'.tr);
-    } catch (_) {
-      if (!isClosed) SmartDialog.showToast('视频切换失败，请重试');
+        await CommonUtils.addRecent(resolved, path, candidate.name!);
+      if (folder != null && !cancelled()) {
+        DiagnosticLog.instance.record('video.folder_changed', {
+          'direction': direction,
+          'count': videos.length,
+          'local': isDeviceFile
+        });
+        SmartDialog.showToast(
+            '已切换到 ${folder.path.split('/').where((s) => s.isNotEmpty).last}',
+            displayType: SmartToastType.last,
+            displayTime: const Duration(milliseconds: 900));
+      }
+      return !cancelled();
+    } catch (error) {
+      if (cancelled()) return false;
+      if (error is PlatformException && error.code == 'DVD_ISO_INCOMPLETE') {
+        _retryDiscIndex = index;
+        _retryFolder = folder;
+        _sourceFailure(error, '无法打开此视频，请重试');
+      } else {
+        _sourceFailure(error, '视频切换失败，请重试');
+        SmartDialog.showToast(sourceError.value);
+      }
+      return false;
     } finally {
-      _changingPlaylist = false;
-      SmartDialog.dismiss();
+      loadingDelay?.cancel();
+      if (_switchGeneration == generation) {
+        _switchGeneration = null;
+        loadingFolder.value = false;
+      }
+      if (pending != null) await pending.dispose();
     }
   }
 
@@ -721,11 +906,12 @@ class VideoPlayerController extends SuperController {
 
     try {
       SmartDialog.showLoading(msg: 'toast_switch_loading'.tr);
-      final _object = await ObjectRepository.get(path: '${path}${value}');
+      final _object = await DownloadHelper.getDownloadUrl(path, value);
+      final request = _requestFor(_object);
       final response = await DioService.to.dio.get(
-        _object.rawUrl!,
+        request.url,
         options: Options(
-          headers: httpHeaders,
+          headers: request.headers,
           responseDecoder: (List<int> responseBytes, RequestOptions options,
               ResponseBody responseBody) {
             String _data = '';
@@ -802,9 +988,14 @@ class VideoPlayerController extends SuperController {
       );
     }
 
-    // 每五秒记录一下播放进度
+    if (isClosed) return;
     _timer?.cancel();
-    _timer = Timer.periodic(Duration(seconds: 5), (timer) async {
+    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _saveProgress());
+  }
+
+  Future<void> _saveProgress() async {
+    if (isClosed || _progressId == 0) return;
+    try {
       await DatabaseService.to.database.progressDao.updateProgress(
         ProgressEntity(
           id: _progressId,
@@ -814,11 +1005,14 @@ class VideoPlayerController extends SuperController {
           currentPos: currentPos.value.inMilliseconds,
         ),
       );
-    });
+    } catch (_) {
+      DiagnosticLog.instance.record('video.progress_save_failed');
+    }
   }
 
   /// 收藏
   void favorite() async {
+    if (!canUseMediaActions) return;
     await CommonUtils.addFavorite(object.value, path, currentName.value);
   }
 
@@ -838,6 +1032,7 @@ class VideoPlayerController extends SuperController {
 
   /// 下载文件
   void download() async {
+    if (!canUseMediaActions || isLocalPlayback) return;
     DownloadHelper.file(
         path, currentName.value, object.value.type!, object.value.size!);
   }

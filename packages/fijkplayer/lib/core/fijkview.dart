@@ -181,6 +181,21 @@ class _FijkViewState extends State<FijkView> {
   double _vWidth = -1;
   double _vHeight = -1;
   bool _fullScreen = false;
+  Orientation? _fullscreenOrientation;
+  bool _rotateFullscreen = false;
+
+  void _followVideoOrientation() {
+    if (!_rotateFullscreen || !_fullScreen || _vWidth <= 0 || _vHeight <= 0) return;
+    final portrait = _vWidth < _vHeight;
+    final target = portrait ? Orientation.portrait : Orientation.landscape;
+    if (_fullscreenOrientation == target) return;
+    _fullscreenOrientation = target;
+    if (portrait) {
+      FijkPlugin.setOrientationPortrait();
+    } else {
+      FijkPlugin.setOrientationLandscape();
+    }
+  }
 
   FijkData _fijkData = FijkData();
   ValueNotifier<int> paramNotifier = ValueNotifier(0);
@@ -226,20 +241,20 @@ class _FijkViewState extends State<FijkView> {
     }
 
     if (widget.fs) {
+      // A playlist can change aspect ratio without leaving the fullscreen route.
+      final size = value.size;
+      if (size != null && value.prepared) {
+        final rotated = value.rotate % 180 != 0;
+        _vWidth = rotated ? size.height : size.width;
+        _vHeight = rotated ? size.width : size.height;
+        _followVideoOrientation();
+      }
       if (value.fullScreen && !_fullScreen) {
         _fullScreen = true;
         await _pushFullScreenWidget(context);
       } else if (_fullScreen && !value.fullScreen) {
-        Navigator.of(context).pop();
         _fullScreen = false;
-      }
-
-      // save width and height to make judgement about whether to
-      // request landscape when enter full screen mode
-      Size? size = value.size;
-      if (size != null && value.prepared) {
-        _vWidth = size.width;
-        _vHeight = size.height;
+        if (_fullscreenRoute?.isCurrent == true) Navigator.of(context).pop();
       }
     }
   }
@@ -296,43 +311,37 @@ class _FijkViewState extends State<FijkView> {
     return _defaultRoutePageBuilder(context, animation);
   }
 
-  Future<dynamic> _pushFullScreenWidget(BuildContext context) async {
-    final TransitionRoute<Null> route = PageRouteBuilder<Null>(
-      settings: RouteSettings(),
-      pageBuilder: _fullScreenRoutePageBuilder,
-    );
+  PageRoute<Null>? _fullscreenRoute;
 
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-        overlays: []);
-
-    bool changed = false;
-    var orientation = MediaQuery.of(context).orientation;
+  Future<void> _pushFullScreenWidget(BuildContext context) async {
+    final original = MediaQuery.of(context).orientation;
     final isPad = MediaQuery.of(context).size.shortestSide > 600;
-
-    FijkLog.d("start enter fullscreen. orientation:$orientation");
-    if (_vWidth >= _vHeight) {
-      if (MediaQuery.of(context).orientation == Orientation.portrait && !isPad)
-        changed = await FijkPlugin.setOrientationLandscape();
-    } else {
-      if (MediaQuery.of(context).orientation == Orientation.landscape && !isPad)
-        changed = await FijkPlugin.setOrientationPortrait();
-    }
-    FijkLog.d("screen orientation changed:$changed");
-
-    await Navigator.of(context).push(route);
-    setState(() {
-      _fullScreen = false;
-    });
-    widget.player.exitFullScreen();
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-        overlays: [SystemUiOverlay.top, SystemUiOverlay.bottom]);
-
-    if (changed && !isPad) {
-      if (_vWidth >= _vHeight) {
-        await FijkPlugin.setOrientationPortrait();
-      } else {
-        await FijkPlugin.setOrientationLandscape();
+    final route = PageRouteBuilder<Null>(pageBuilder: _fullScreenRoutePageBuilder);
+    _fullscreenRoute = route;
+    try {
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
+      if (!mounted || !_fullScreen || ModalRoute.of(context)?.isCurrent != true) return;
+      _fullscreenOrientation = original;
+      _rotateFullscreen = !isPad;
+      _followVideoOrientation();
+      await Navigator.of(context).push(route);
+    } finally {
+      _fullscreenRoute = null;
+      _rotateFullscreen = false;
+      if (_fullscreenOrientation != null && _fullscreenOrientation != original) {
+        if (original == Orientation.portrait) {
+          FijkPlugin.setOrientationPortrait();
+        } else {
+          FijkPlugin.setOrientationLandscape();
+        }
       }
+      _fullscreenOrientation = null;
+      if (mounted) {
+        setState(() { _fullScreen = false; });
+        if (widget.player.value.fullScreen) widget.player.exitFullScreen();
+      }
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+          overlays: [SystemUiOverlay.top, SystemUiOverlay.bottom]);
     }
   }
 

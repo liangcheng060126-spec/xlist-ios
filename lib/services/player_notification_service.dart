@@ -8,6 +8,7 @@ import 'package:audio_service/audio_service.dart';
 import 'package:xlist/constants/index.dart';
 import 'package:xlist/pages/audio_player/index.dart';
 import 'package:xlist/pages/video_player/index.dart';
+import 'package:xlist/services/diagnostic_log.dart';
 
 // PlayerNotificationService https://pub.dev/packages/audio_service
 class PlayerNotificationService extends GetxService {
@@ -18,16 +19,21 @@ class PlayerNotificationService extends GetxService {
 
   // Init
   Future<PlayerNotificationService> init() async {
-    _audioHandler = await AudioService.init(
-      builder: () => PlayerNotificationHandler(),
-      config: AudioServiceConfig(
-        androidNotificationChannelId: 'io.xlist.channel.audio',
-        androidNotificationChannelName: 'Xlist playback',
-        androidNotificationOngoing: true,
-        rewindInterval: const Duration(seconds: 15),
-        fastForwardInterval: const Duration(seconds: 15),
-      ),
-    );
+    try {
+      _audioHandler = await AudioService.init(
+        builder: () => PlayerNotificationHandler(),
+        config: AudioServiceConfig(
+          androidNotificationChannelId: 'io.xlist.channel.audio',
+          androidNotificationChannelName: 'Xlist playback',
+          androidNotificationOngoing: true,
+          rewindInterval: const Duration(seconds: 15),
+          fastForwardInterval: const Duration(seconds: 15),
+        ),
+      );
+    } catch (error, stack) {
+      DiagnosticLog.instance.error('notification.init_failed', error, stack);
+      _audioHandler = PlayerNotificationHandler();
+    }
     return this;
   }
 }
@@ -102,6 +108,10 @@ class PlayerNotificationHandler extends BaseAudioHandler
         return;
       }
 
+      if (_vp is VideoPlayerController) {
+        await _vp.switchByGesture(-1);
+        return;
+      }
       // Change the current index to the previous index.
       _vp.currentIndex.value == 0
           ? _vp.changePlaylist(_vp.objects.length - 1)
@@ -127,6 +137,10 @@ class PlayerNotificationHandler extends BaseAudioHandler
         return;
       }
 
+      if (_vp is VideoPlayerController) {
+        await _vp.switchByGesture(1);
+        return;
+      }
       // Change the current index to the next index.
       _vp.currentIndex.value == _vp.objects.length - 1
           ? _vp.changePlaylist(0)

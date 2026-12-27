@@ -1,4 +1,5 @@
 import 'package:flutter/services.dart';
+import 'package:xlist/common/platform_features.dart';
 
 /// A DVD's original URI stays on the object for sharing and history. Only the
 /// existing native player receives this short-lived loopback movie view.
@@ -18,6 +19,9 @@ class DiscPlaybackSession {
     if (!handles(name)) {
       await _release();
       return;
+    }
+    if (!supportsAndroidNativeFeatures) {
+      throw UnsupportedError('DVD ISO 播放仅支持 Android');
     }
     final row = await channel.invokeMapMethod<String, dynamic>('open',
         {'url': original, 'headers': headers, 'allowPartial': allowPartial});
@@ -44,6 +48,7 @@ class DiscPlaybackSession {
   }
 
   Future<void> _close(String id) async {
+    if (!supportsAndroidNativeFeatures) return;
     try {
       await channel.invokeMethod('close', {'session': id});
     } catch (_) {}

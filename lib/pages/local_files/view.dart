@@ -13,8 +13,12 @@ import 'package:xlist/storages/preferences_storage.dart';
 
 class LocalFilesPage extends StatefulWidget {
   const LocalFilesPage(
-      {super.key, this.directory, this.api = const LocalFilesApi()});
+      {super.key,
+      this.directory,
+      this.siblings = const [],
+      this.api = const LocalFilesApi()});
   final LocalEntry? directory;
+  final List<LocalEntry> siblings;
   final LocalFilesApi api;
   @override
   State<LocalFilesPage> createState() => _LocalFilesPageState();
@@ -102,7 +106,15 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
     Widget? page;
     switch (entry.kind) {
       case LocalFileKind.folder:
-        page = LocalFilesPage(directory: entry, api: widget.api);
+        // Separate SAF roots are independent grants, not sibling folders.
+        page = LocalFilesPage(
+            directory: entry,
+            api: widget.api,
+            siblings: _root
+                ? const []
+                : _entries
+                    .where((e) => e.isDirectory && e.accessible)
+                    .toList());
         break;
       case LocalFileKind.image:
         page =
@@ -115,7 +127,9 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
       case LocalFileKind.video:
         await LocalMediaPlayback.open(entry, _entries,
             directoryName: widget.directory?.name ?? '本地文件',
-            directoryUri: widget.directory?.uri);
+            directoryUri: widget.directory?.uri,
+            siblings: widget.siblings,
+            api: widget.api);
         return;
       default:
         await openLocalExternally(context, entry, widget.api);

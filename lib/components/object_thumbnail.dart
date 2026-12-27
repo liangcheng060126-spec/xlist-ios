@@ -9,6 +9,7 @@ import 'package:xlist/models/object.dart';
 import 'package:xlist/storages/user_storage.dart';
 import 'package:xlist/helper/preview_helper.dart';
 import 'package:xlist/services/video_thumbnail_cache.dart';
+import 'package:xlist/common/platform_features.dart';
 
 /// Shared by list, grid and cover views so their request policies cannot drift.
 class ObjectThumbnail extends StatelessWidget {
@@ -48,7 +49,8 @@ class ObjectThumbnail extends StatelessWidget {
             account: '${user.serverId.val}:${user.id.val}',
             provider: object.provider)
         : null;
-    final videoFallback = enabled &&
+    final videoFallback = supportsAndroidNativeFeatures &&
+            enabled &&
             parentPath != null &&
             PreviewHelper.isVideo(object.name ?? '')
         ? _VideoFrameThumbnail(

@@ -2,6 +2,8 @@ import 'package:get/get.dart';
 import 'package:fijkplayer/fijkplayer.dart';
 
 import 'package:xlist/storages/index.dart';
+import 'package:flutter/foundation.dart';
+import 'package:xlist/common/platform_features.dart';
 
 /// FijkPlayer Helper
 /// [FijkHelper]
@@ -19,9 +21,12 @@ class FijkHelper {
     // Finish every native option before prepareAsync / setDataSource can start.
     final options = <String, dynamic>{
       'framedrop': 5,
-      'mediacodec': hardware ? 1 : 0,
-      'mediacodec-hevc': hardware ? 1 : 0,
-      'videotoolbox': hardware ? 1 : 0,
+      if (supportsAndroidNativeFeatures) ...{
+        'mediacodec': hardware ? 1 : 0,
+        'mediacodec-hevc': hardware ? 1 : 0,
+      },
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS)
+        'videotoolbox': hardware ? 1 : 0,
       'enable-accurate-seek': 1,
       'soundtouch': 1,
       'subtitle': 1,

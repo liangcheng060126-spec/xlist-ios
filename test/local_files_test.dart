@@ -58,6 +58,18 @@ void main() {
     expect(entry.sizeLabel, '2.0 KB');
   });
 
+  test('local folders and files sort by number ignoring case', () async {
+    messenger.setMockMethodCallHandler(LocalFilesApi.channel, (call) async => [
+          row('Clip10.mp4', '1'),
+          row('10', '2', folder: true),
+          row('clip2.mp4', '3'),
+          row('2', '4', folder: true),
+        ]);
+    final entries = await const LocalFilesApi().entries(rootUri);
+    expect(entries.map((entry) => entry.name),
+        ['2', '10', 'clip2.mp4', 'Clip10.mp4']);
+  });
+
   test('listing keeps folders first and keeps exact provider URIs', () async {
     final calls = <MethodCall>[];
     messenger.setMockMethodCallHandler(LocalFilesApi.channel, (call) async {
