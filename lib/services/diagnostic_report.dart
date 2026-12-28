@@ -122,6 +122,23 @@ class DiagnosticReport {
                 : 'available'
           },
         },
+        'adapters': {
+          'thumbnail': {
+            for (final event in RuntimeEvent.values
+                .where((e) => e.name.startsWith('thumbnail_')))
+              event.name: count(event)
+          },
+          'pip': {
+            for (final event
+                in RuntimeEvent.values.where((e) => e.name.startsWith('pip_')))
+              event.name: count(event)
+          },
+          'local': {
+            for (final event in RuntimeEvent.values.where((e) =>
+                e.name.startsWith('local_') || e.name.startsWith('inspector_')))
+              event.name: count(event)
+          },
+        },
         'findings': findings.map((f) => f.toJson()).toList(),
       };
   String toMarkdown() {
@@ -139,6 +156,7 @@ class DiagnosticReport {
           '- ${entry.key.toString().replaceAll('_', '.')}: ${jsonEncode(entry.value)}');
     }
     text.writeln('\n## 本次运行\n\n${jsonEncode(data['current'])}');
+    text.writeln('\n原生抽帧 / PiP / 本地文件与只读检查器计数：${jsonEncode(data['adapters'])}');
     text.writeln('\n样本状态：${jsonEncode(data['samples'])}');
     text.writeln('\n## 上一会话\n\n${jsonEncode(data['previous'])}');
     text.writeln('\n零样本为 untested，缺失信息为 unknown。本报告不包含原始日志或可识别内容。');

@@ -101,7 +101,21 @@ class RuntimeDiagnostics {
       group['count'] = (group['count'] as int) + 1;
     }
     _counters.update(event.name, (n) => n + 1, ifAbsent: () => 1);
-    _events.add({'event': event.name, 'data': DiagnosticWhitelist.map(data)});
+    final adapterEvent = event.name.startsWith('pip_') ||
+        event.name.startsWith('local_') ||
+        event.name.startsWith('inspector_') ||
+        const {
+          RuntimeEvent.thumbnail_cache_hit,
+          RuntimeEvent.thumbnail_generate_attempt,
+          RuntimeEvent.thumbnail_generated,
+          RuntimeEvent.thumbnail_unsupported,
+          RuntimeEvent.thumbnail_failed,
+          RuntimeEvent.thumbnail_cancelled,
+        }.contains(event);
+    _events.add({
+      'event': event.name,
+      'data': adapterEvent ? <String, Object?>{} : DiagnosticWhitelist.map(data)
+    });
     if (_events.length > 64) _events.removeAt(0);
     if (_directory != null) {
       _saveTimer ??= Timer(const Duration(milliseconds: 500), () {

@@ -74,8 +74,9 @@ class VideoPlayerController extends SuperController {
       _runtime.playback(_attempt, RuntimeEvent.playback_prepared);
       _diagnosticStage = PlaybackStage.render;
     }
-    if (value.state == FijkState.started)
+    if (value.state == FijkState.started) {
       _runtime.playback(_attempt, RuntimeEvent.playback_started);
+    }
     if (value.videoRenderStart) {
       _runtime.playback(_attempt, RuntimeEvent.playback_first_frame);
     }
@@ -124,10 +125,11 @@ class VideoPlayerController extends SuperController {
 
   void _sourceFailure(Object error, String fallback,
       {bool recordDiagnostic = true}) {
-    if (recordDiagnostic)
+    if (recordDiagnostic) {
       _runtime.playback(
           _candidateAttempt ?? _attempt, RuntimeEvent.playback_failed,
           stage: _diagnosticStage, error: error);
+    }
     partialDiscAvailable.value =
         error is PlatformException && error.code == 'DVD_ISO_INCOMPLETE';
     sourceError.value = error is UnsupportedError
@@ -139,8 +141,9 @@ class VideoPlayerController extends SuperController {
 
   Future<void> playReadableDisc() async {
     if (isClosed || isLoading.value || !partialDiscAvailable.value) return;
-    if (!_initialOpened)
+    if (!_initialOpened) {
       _partialDiscName = object.value.name ?? currentName.value;
+    }
     partialDiscAvailable.value = false;
     sourceError.value = '';
     isLoading.value = true;
@@ -190,8 +193,9 @@ class VideoPlayerController extends SuperController {
 
   Future<void> _loadCover() async {
     if (isLocalPlayback ||
-        DiscPlaybackSession.handles(object.value.name ?? currentName.value))
+        DiscPlaybackSession.handles(object.value.name ?? currentName.value)) {
       return;
+    }
     final item = object.value;
     final current = currentName.value;
     _localCover = null;
@@ -202,11 +206,32 @@ class VideoPlayerController extends SuperController {
         account: '${user.serverId.val}:${user.id.val}',
         provider: item.provider);
     if (request != null) {
-      await player.setCover(CachedNetworkImageProvider(request.url,
-          headers: request.headers, cacheKey: request.cacheKey));
+      try {
+        final provider = CachedNetworkImageProvider(request.url,
+            headers: request.headers, cacheKey: request.cacheKey);
+        final stream = provider.resolve(ImageConfiguration.empty);
+        final ready = Completer<void>();
+        final listener = ImageStreamListener((info, __) {
+          info.dispose();
+          if (!ready.isCompleted) ready.complete();
+        }, onError: (Object error, StackTrace? stack) {
+          if (!ready.isCompleted) ready.completeError(error, stack);
+        });
+        stream.addListener(listener);
+        try {
+          await ready.future.timeout(const Duration(seconds: 8));
+        } finally {
+          stream.removeListener(listener);
+        }
+        if (isClosed ||
+            currentName.value != current ||
+            object.value.rawUrl != item.rawUrl) return;
+        await player.setCover(provider);
+        return;
+      } catch (_) {/* Native frame fallback below. */}
     }
     if (file.isNotEmpty ||
-        !supportsAndroidChannel(PlatformCapability.videoThumbnails)) return;
+        !supportsPlatformChannel(PlatformCapability.videoThumbnails)) return;
     final generated = await VideoThumbnailCache.instance.forObject(path, item);
     if (generated == null ||
         isClosed ||
@@ -218,7 +243,8 @@ class VideoPlayerController extends SuperController {
   }
 
   Future<void> toggleDecoder() async {
-    if (_changingDecoder ||
+    if (pictureInPicture.nativeOwnsPlayback ||
+        _changingDecoder ||
         _changingPlaylist ||
         _background ||
         isClosed ||
@@ -227,7 +253,22 @@ class VideoPlayerController extends SuperController {
     final position = currentPos.value;
     final playing = player.state == FijkState.started;
     SmartDialog.showLoading();
+    final operation = _localAccess.beginOperation();
+    var boundLease = false;
     try {
+      final stable = _localAccess.sourceUri;
+      if (isDeviceFile &&
+          stable != null &&
+          Uri.tryParse(stable)?.scheme == 'xlist-local' &&
+          !_localAccess.hasActiveLease) {
+        final resolved = await _resolve(
+            ObjectModel.fromJson({...object.value.toJson(), 'raw_url': stable}),
+            operation: operation);
+        if (isClosed || _background) return;
+        object.value = resolved;
+        operation.publish(resolved.rawUrl, sourceUri: stable);
+        boundLease = true;
+      }
       _beginAttempt();
       useHardwareDecode.toggle();
       final recovery = !useHardwareDecode.value &&
@@ -250,10 +291,14 @@ class VideoPlayerController extends SuperController {
       if (player.value.exception.code != FijkException.ok) {
         throw player.value.exception;
       }
+      if (boundLease) await operation.confirm();
     } catch (error) {
+      await operation.fail();
+      await _localAccess.releaseActive();
       _sourceFailure(error, 'toast_get_object_fail'.tr);
       SmartDialog.showToast(sourceError.value);
     } finally {
+      await operation.dispose();
       _changingDecoder = false;
       SmartDialog.dismiss();
     }
@@ -283,12 +328,18 @@ class VideoPlayerController extends SuperController {
   final String? _selectedUri = Get.arguments['selectedUri'];
   String? localDirectoryUri = Get.arguments['localDirectoryUri'];
   bool get isLocalPlayback => isDeviceFile || file.isNotEmpty;
-  String get progressPath => isDeviceFile ? object.value.rawUrl ?? path : path;
+  String get progressPath => isDeviceFile
+      ? _localAccess.sourceUri ?? object.value.rawUrl ?? path
+      : path;
 
-  Future<ObjectModel> _resolve(ObjectModel candidate, {String? directory}) =>
+  final _localAccess = LocalPlaybackAccess();
+  Future<ObjectModel> _resolve(ObjectModel candidate,
+          {String? directory, LocalPlaybackOperation? operation}) =>
       PlaybackSource.resolve(
           candidate: candidate,
           local: isLocalPlayback,
+          access: _localAccess,
+          operation: operation,
           file: file,
           remoteLoader: () => DownloadHelper.getDownloadUrl(
               directory ?? path, candidate.name ?? name));
@@ -301,38 +352,64 @@ class VideoPlayerController extends SuperController {
   Future<void>? _suspendJob;
 
   Future<bool> _prepareForegroundPlayback() async {
-    if (isClosed || _background) return false;
+    if (isClosed ||
+        _background ||
+        (pictureInPicture.nativeOwnsPlayback && !_restoringPip)) return false;
     await _suspendJob;
-    if (isClosed || _background) return false;
+    if (isClosed ||
+        _background ||
+        (pictureInPicture.nativeOwnsPlayback && !_restoringPip)) return false;
     if (videoSuspended.value) {
       final url = object.value.rawUrl;
       if (url == null || url.isEmpty) return false;
-      await player.reset();
-      await _prepareDisc();
-      if (isClosed || _background) {
-        await _disc.suspend();
-        return false;
+      final operation = _localAccess.beginOperation();
+      try {
+        final stable = _localAccess.sourceUri;
+        if (stable != null &&
+            Uri.tryParse(stable)?.scheme == 'xlist-local' &&
+            !_localAccess.hasActiveLease) {
+          final resolved = await _resolve(
+              ObjectModel.fromJson(
+                  {...object.value.toJson(), 'raw_url': stable}),
+              operation: operation);
+          if (isClosed || _background) return false;
+          object.value = resolved;
+          operation.publish(resolved.rawUrl, sourceUri: stable);
+        }
+        await player.reset();
+        await _prepareDisc();
+        if (isClosed || _background) {
+          await _disc.suspend();
+          return false;
+        }
+        _diagnosticStage = PlaybackStage.options;
+        await FijkHelper.setFijkOption(player,
+            headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
+        await player.setOption(FijkOption.playerCategory, 'seek-at-start',
+            currentPos.value.inMilliseconds);
+        _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
+            stage: PlaybackStage.source);
+        _diagnosticStage = PlaybackStage.prepare;
+        _acceptPlayerSignals = true;
+        await player.setDataSource(_playerUrl, autoPlay: false);
+        _observePlayer(player.value);
+        if (player.value.exception.code != FijkException.ok) {
+          throw player.value.exception;
+        }
+        await operation.confirm();
+        if (isClosed || _background) {
+          if (!isClosed) await player.reset();
+          return false;
+        }
+        videoSuspended.value = false;
+        DiagnosticLog.instance.record('video.foreground_restore');
+      } catch (_) {
+        await operation.fail();
+        await _localAccess.releaseActive();
+        rethrow;
+      } finally {
+        await operation.dispose();
       }
-      _diagnosticStage = PlaybackStage.options;
-      await FijkHelper.setFijkOption(player,
-          headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
-      await player.setOption(FijkOption.playerCategory, 'seek-at-start',
-          currentPos.value.inMilliseconds);
-      _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
-          stage: PlaybackStage.source);
-      _diagnosticStage = PlaybackStage.prepare;
-      _acceptPlayerSignals = true;
-      await player.setDataSource(_playerUrl, autoPlay: false);
-      _observePlayer(player.value);
-      if (player.value.exception.code != FijkException.ok) {
-        throw player.value.exception;
-      }
-      if (isClosed || _background) {
-        if (!isClosed) await player.reset();
-        return false;
-      }
-      videoSuspended.value = false;
-      DiagnosticLog.instance.record('video.foreground_restore');
     }
     return true;
   }
@@ -354,21 +431,145 @@ class VideoPlayerController extends SuperController {
         await Wakelock.disable();
         DiagnosticLog.instance.record('video.background_suspend');
       } catch (e, stack) {
-        if (!isClosed)
+        if (!isClosed) {
           DiagnosticLog.instance
               .error('video.background_suspend_failed', e, stack);
+        }
       }
     }();
     await _suspendJob;
     _suspendJob = null;
   }
 
+  bool _restoringPip = false;
+  Map<String, Object>? _pendingPipRestore;
+  Completer<void>? _pipRestoreWaiter;
+  Future<void> _restorePip(int positionMs, bool playing, String reason) async {
+    if (isClosed) return;
+    final id = pictureInPicture.id;
+    final generation = _sourceGeneration;
+    currentPos.value = Duration(milliseconds: positionMs);
+    final waiter = Completer<void>();
+    final pending = <String, Object>{
+      'id': id,
+      'generation': generation,
+      'positionMs': positionMs,
+      'playing': playing,
+      'reason': reason
+    };
+    _pipRestoreWaiter = waiter;
+    _pendingPipRestore = pending;
+    try {
+      if (_background) {
+        await _saveProgress();
+      } else {
+        await _resumePendingPipRestore(pending);
+      }
+      // Keep the handoff lock until foreground restore actually settles.
+      await waiter.future;
+    } finally {
+      if (identical(_pipRestoreWaiter, waiter)) {
+        _pipRestoreWaiter = null;
+        _pendingPipRestore = null;
+      }
+    }
+  }
+
+  Future<void> _resumePendingPipRestore(Map<String, Object> pending) async {
+    if (_restoringPip) return;
+    final waiter = _pipRestoreWaiter;
+    try {
+      await _performPipRestore(
+          pending['id'] as String,
+          pending['generation'] as int,
+          pending['positionMs'] as int,
+          pending['playing'] as bool);
+      if (isClosed) return;
+      if (_background &&
+          pictureInPicture.id == pending['id'] &&
+          _sourceGeneration == pending['generation']) {
+        // Keep waiter and pending alive until the next foreground resumed event.
+        return;
+      }
+      if (waiter != null && !waiter.isCompleted) waiter.complete();
+    } catch (error, stack) {
+      if (waiter != null && !waiter.isCompleted)
+        waiter.completeError(error, stack);
+    }
+  }
+
+  Future<void> _waitUntilPlayable(bool Function() current) async {
+    final ready = Completer<void>();
+    void observe() {
+      if (ready.isCompleted) return;
+      if (!current() || player.value.exception.code != FijkException.ok) {
+        ready.complete();
+        return;
+      }
+      if (player.isPlayable()) ready.complete();
+    }
+
+    player.addListener(observe);
+    try {
+      await player.setOption(FijkOption.playerCategory, 'start-on-prepared', 0);
+      if (!current()) return;
+      if (player.state == FijkState.initialized) await player.prepareAsync();
+      observe();
+      await ready.future.timeout(const Duration(seconds: 12));
+      if (current() && player.value.exception.code != FijkException.ok)
+        throw player.value.exception;
+    } finally {
+      player.removeListener(observe);
+    }
+  }
+
+  Future<void> _performPipRestore(
+      String id, int generation, int positionMs, bool playing) async {
+    bool current() =>
+        !isClosed &&
+        !_background &&
+        pictureInPicture.id == id &&
+        _sourceGeneration == generation;
+    if (!current()) return;
+    _restoringPip = true;
+    try {
+      final rebuilding = videoSuspended.value;
+      currentPos.value = Duration(milliseconds: positionMs);
+      if (rebuilding && !await _prepareForegroundPlayback()) return;
+      if (!current()) return;
+      if (!player.isPlayable()) await _waitUntilPlayable(current);
+      if (!current()) return;
+      // A rebuilt source already received seek-at-start before preparation.
+      if (!rebuilding) await player.seekTo(positionMs);
+      if (!current()) return;
+      if (playing) {
+        await player.start();
+      } else {
+        await player.pause();
+      }
+      await _saveProgress();
+    } finally {
+      _restoringPip = false;
+    }
+  }
+
   late final pictureInPicture = PictureInPictureSession(
-      play: () => player.start(), pause: () => player.pause());
+      play: () => player.start(),
+      pause: () => player.pause(),
+      generation: () => _sourceGeneration,
+      restore: _restorePip,
+      failureNotice: (reason) {
+        if (!isClosed) {
+          SmartDialog.showToast(PictureInPictureSession.reasonText(reason));
+        }
+      });
   Timer? _resumeTimer;
 
   Future<void> enterPictureInPicture([Rect? source]) async {
-    if (isClosed || _changingPlaylist || _changingDecoder) return;
+    if (isClosed ||
+        pictureInPicture.nativeOwnsPlayback ||
+        _changingPlaylist ||
+        _changingDecoder) return;
     _resumeTimer?.cancel();
     try {
       if (source == null) {
@@ -382,16 +583,25 @@ class VideoPlayerController extends SuperController {
           playing: player.state == FijkState.started,
           size: player.value.size);
       await pictureInPicture.enter(
+          url: mediaUrl,
+          headers: DriverHelper.nativeHeaders(_playerHeaders),
+          positionMs: currentPos.value.inMilliseconds,
+          playing: player.state == FijkState.started,
+          localAccessId: _localAccess.tokenFor(mediaUrl),
           source: source,
           pixelRatio: WidgetsBinding
               .instance.platformDispatcher.views.first.devicePixelRatio);
     } catch (error) {
-      if (!isClosed)
+      // iOS enter failures are reported once by the session's failureNotice.
+      if (supportsIosChannel(PlatformCapability.pictureInPicture) &&
+          pictureInPicture.failureReported) return;
+      if (!isClosed) {
         SmartDialog.showToast(error is PlatformException
             ? error.message ?? '无法进入小窗播放'
             : error is StateError
                 ? error.message.toString()
                 : '无法进入小窗播放，请稍后重试');
+      }
     }
   }
 
@@ -414,6 +624,13 @@ class VideoPlayerController extends SuperController {
     if (isClosed || isLoading.value) return;
     isLoading.value = true;
     try {
+      if (_initialOpened && videoSuspended.value) {
+        if (await _prepareForegroundPlayback() && !isClosed) {
+          sourceError.value = '';
+          await player.start();
+        }
+        return;
+      }
       await player.reset();
       if (_initialOpened) {
         await changePlaylist(currentIndex.value, retry: true);
@@ -459,9 +676,10 @@ class VideoPlayerController extends SuperController {
       currentName.value = name;
       currentIndex.value =
           objects.indexWhere((o) => o.name == name); // 当前播放文件下标
-      if (isDeviceFile)
+      if (isDeviceFile) {
         currentIndex.value =
             objects.indexWhere((o) => o.rawUrl == _selectedUri);
+      }
       if (currentIndex.value < 0 && objects.isNotEmpty) currentIndex.value = 0;
       showPlaylist.value = objects.length > 1 || _folders != null;
 
@@ -471,8 +689,15 @@ class VideoPlayerController extends SuperController {
             player, showPlaylist.value, true);
         audioHandler.playbackState
             .addStream(audioHandler.streamController.stream);
-        audioHandler.setVideoFunctions(
-            player.start, player.pause, player.seekTo, player.stop);
+        audioHandler.setVideoFunctions(() async {
+          if (!pictureInPicture.nativeOwnsPlayback) await player.start();
+        }, () async {
+          if (!pictureInPicture.nativeOwnsPlayback) await player.pause();
+        }, (int ms) async {
+          if (!pictureInPicture.nativeOwnsPlayback) await player.seekTo(ms);
+        }, () async {
+          if (!pictureInPicture.nativeOwnsPlayback) await player.stop();
+        });
         _notificationsInitialized = true;
       }
 
@@ -485,14 +710,22 @@ class VideoPlayerController extends SuperController {
   }
 
   Future<void> _openInitialVideo() async {
+    final operation = _localAccess.beginOperation();
     isLoading.value = true;
     sourceError.value = '';
     try {
       _checkDiscPlatform(name);
-      object.value = await _resolve(objects.isNotEmpty
+      final candidate = objects.isNotEmpty
           ? objects[currentIndex.value]
           : ObjectModel.fromJson(
-              {'name': name, 'type': FileType.VIDEO, 'size': 0}));
+              {'name': name, 'type': FileType.VIDEO, 'size': 0});
+      final resolved = await _resolve(candidate, operation: operation);
+      if (isClosed) return;
+      object.value = resolved;
+      operation.publish(resolved.rawUrl,
+          sourceUri: file.isNotEmpty
+              ? PlaybackSource.localUri(file)
+              : candidate.rawUrl);
       _mediaRequest = isLocalPlayback ? null : _requestFor(object.value);
       httpHeaders.value = _mediaRequest?.headers ?? {};
       await _prepareDisc();
@@ -526,11 +759,15 @@ class VideoPlayerController extends SuperController {
         if (player.value.exception.code != FijkException.ok) {
           throw player.value.exception;
         }
+        await operation.confirm();
       }
 
       if (isClosed) return;
       await _currentPosSubs?.cancel();
       _currentPosSubs = player.onCurrentPosUpdate.listen((v) {
+        if (pictureInPicture.nativeOwnsPlayback || _pendingPipRestore != null) {
+          return;
+        }
         if (!videoSuspended.value &&
             !_completed &&
             player.state != FijkState.idle) {
@@ -539,11 +776,14 @@ class VideoPlayerController extends SuperController {
       });
       isLoading.value = false;
       _initialOpened = true;
-      if (!isLocalPlayback)
+      if (!isLocalPlayback) {
         await CommonUtils.addRecent(object.value, path, name);
+      }
     } catch (error) {
+      await operation.fail();
       _sourceFailure(error, 'toast_get_object_fail'.tr);
     } finally {
+      await operation.dispose();
       if (!isClosed) isLoading.value = false;
     }
   }
@@ -560,14 +800,16 @@ class VideoPlayerController extends SuperController {
           (!isAutoPlay && player.state == FijkState.initialized));
 
   void openRequestedFullscreen() {
-    if (!_requestedFullscreen || _fullscreenScheduled || !_canEnterFullscreen)
+    if (!_requestedFullscreen || _fullscreenScheduled || !_canEnterFullscreen) {
       return;
+    }
     _fullscreenScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _fullscreenScheduled = false;
       final context = fijkViewKey.currentContext;
-      if (!_canEnterFullscreen || context == null || !_requestedFullscreen)
+      if (!_canEnterFullscreen || context == null || !_requestedFullscreen) {
         return;
+      }
       if (player.value.fullScreen) {
         _requestedFullscreen = false;
         return;
@@ -603,11 +845,14 @@ class VideoPlayerController extends SuperController {
 
   /// todo 切到后台, 播放其他 app 声音源再暂停, 再切回来, 会自动播放, 但是声音消失了
   void _fijkValueListener() async {
-    if (isClosed) return;
+    if (isClosed ||
+        !_acceptPlayerSignals ||
+        pictureInPicture.nativeOwnsPlayback) return;
     final sourceGeneration = _sourceGeneration;
     final value = player.value;
     _observePlayer(value);
     if (value.exception.code != FijkException.ok) {
+      unawaited(_localAccess.releaseActive());
       _sourceFailure(value.exception, 'toast_get_object_fail'.tr,
           recordDiagnostic: false);
       isLoading.value = false;
@@ -727,8 +972,9 @@ class VideoPlayerController extends SuperController {
       _folders?.isCurrent() == false;
 
   Future<bool> switchByGesture(int direction, {bool automatic = false}) {
-    if (direction.abs() != 1 || isLoading.value || objects.isEmpty)
+    if (direction.abs() != 1 || isLoading.value || objects.isEmpty) {
       return Future.value(false);
+    }
     return _switch(currentIndex.value + direction,
         direction: direction, automatic: automatic);
   }
@@ -741,7 +987,8 @@ class VideoPlayerController extends SuperController {
   // swipe and notification button must not advance the same clip twice.
   Future<bool> _switch(int index,
       {int? direction, bool automatic = false, bool retry = false}) async {
-    if (_changingPlaylist ||
+    if (pictureInPicture.nativeOwnsPlayback ||
+        _changingPlaylist ||
         _changingDecoder ||
         _cancelled(_generation) ||
         videoSuspended.value) return false;
@@ -752,6 +999,7 @@ class VideoPlayerController extends SuperController {
     VideoFolder? folder = retry ? _retryFolder : null;
     DiscPlaybackSession? pending;
     PlaybackAttempt? switchAttempt;
+    final operation = _localAccess.beginOperation();
     try {
       if (direction != null && (index < 0 || index >= objects.length)) {
         if (_folders == null) {
@@ -782,7 +1030,8 @@ class VideoPlayerController extends SuperController {
       _beginAttempt();
       switchAttempt = _candidateAttempt;
       _checkDiscPlatform(candidate.name ?? '');
-      final resolved = await _resolve(candidate, directory: folder?.path);
+      final resolved = await _resolve(candidate,
+          directory: folder?.path, operation: operation);
       if (cancelled()) return false;
       final request = isLocalPlayback ? null : _requestFor(resolved);
       final headers = request?.headers ?? <String, String>{};
@@ -823,6 +1072,10 @@ class VideoPlayerController extends SuperController {
       currentIndex.value = index;
       currentName.value = candidate.name!;
       object.value = resolved;
+      operation.publish(resolved.rawUrl,
+          sourceUri: file.isNotEmpty
+              ? PlaybackSource.localUri(file)
+              : candidate.rawUrl);
       _mediaRequest = request;
       httpHeaders.value = headers;
       isAutoPaused.value = false;
@@ -851,9 +1104,11 @@ class VideoPlayerController extends SuperController {
       if (player.value.exception.code != FijkException.ok) {
         throw player.value.exception;
       }
+      await operation.confirm();
       if (cancelled()) return false;
-      if (!isLocalPlayback)
+      if (!isLocalPlayback) {
         await CommonUtils.addRecent(resolved, path, candidate.name!);
+      }
       if (folder != null && !cancelled()) {
         DiagnosticLog.instance.record('video.folder_changed', {
           'direction': direction,
@@ -867,6 +1122,7 @@ class VideoPlayerController extends SuperController {
       }
       return !cancelled();
     } catch (error) {
+      await operation.fail();
       if (cancelled()) return false;
       _runtime.playback(switchAttempt, RuntimeEvent.playback_failed,
           stage: identical(_attempt, switchAttempt)
@@ -883,9 +1139,11 @@ class VideoPlayerController extends SuperController {
       }
       return false;
     } finally {
+      await operation.dispose();
       if (identical(_candidateAttempt, switchAttempt)) _candidateAttempt = null;
-      if (cancelled())
+      if (cancelled()) {
         _runtime.playback(switchAttempt, RuntimeEvent.playback_cancelled);
+      }
       loadingDelay?.cancel();
       if (_switchGeneration == generation) {
         _switchGeneration = null;
@@ -941,9 +1199,10 @@ class VideoPlayerController extends SuperController {
             await player.pause();
           }
         } catch (restoreError) {
-          if (current())
+          if (current()) {
             _runtime.failure(event, restoreError,
                 stage: PlaybackStage.lifecycle);
+          }
         }
         if (current()) SmartDialog.showToast('切换失败，请重试');
       }
@@ -1184,6 +1443,7 @@ class VideoPlayerController extends SuperController {
   @override
   void onPaused() {
     _runtime.record(RuntimeEvent.lifecycle_background);
+    _background = true;
     _resumeTimer?.cancel();
     unawaited(_suspendVideo());
   }
@@ -1194,6 +1454,10 @@ class VideoPlayerController extends SuperController {
     _resumeTimer?.cancel();
     _background = false;
     pictureInPicture.consumeReturn();
+    final pending = _pendingPipRestore;
+    if (pending != null) {
+      unawaited(_resumePendingPipRestore(pending));
+    }
   }
 
   @override
@@ -1204,11 +1468,15 @@ class VideoPlayerController extends SuperController {
 
   @override
   void onHidden() {
+    _background = true;
     unawaited(_suspendVideo());
   }
 
   @override
   void onClose() {
+    final waiter = _pipRestoreWaiter;
+    if (waiter != null && !waiter.isCompleted) waiter.complete();
+    _pendingPipRestore = null;
     ++_sourceGeneration;
     _runtime.playback(_candidateAttempt, RuntimeEvent.playback_cancelled);
     _runtime.playback(_attempt, RuntimeEvent.playback_cancelled);
@@ -1222,7 +1490,7 @@ class VideoPlayerController extends SuperController {
     _currentPosSubs?.cancel();
     audioHandler.closeStreamController(player);
     player.removeListener(_fijkValueListener);
-    player.release();
+    unawaited(player.release().whenComplete(_localAccess.dispose));
 
     Wakelock.disable();
   }

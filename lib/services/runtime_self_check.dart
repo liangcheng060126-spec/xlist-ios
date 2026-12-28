@@ -1,3 +1,4 @@
+import 'package:xlist/common/capability_channel.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
@@ -114,7 +115,27 @@ class RuntimeSelfCheck {
     if (active != null) await active;
   }
 
+  static Future<ProbeResult> _adapter(
+      ProbeId id, PlatformCapability cap, String name) async {
+    if (simulated || !supportsPlatformChannel(cap)) {
+      return ProbeResult(id, ProbeStatus.unknown);
+    }
+    if (!supportsIosChannel(cap)) return ProbeResult(id, ProbeStatus.unknown);
+    final available =
+        await CapabilityMethodChannel(name).invokeMethod<bool>('supported');
+    return ProbeResult(
+        id,
+        available == true ? ProbeStatus.passed : ProbeStatus.degraded,
+        {'available': available == true});
+  }
+
   Map<ProbeId, LocalProbe> _probes() => {
+        ProbeId.thumbnail_adapter: () => _adapter(ProbeId.thumbnail_adapter,
+            PlatformCapability.videoThumbnails, 'io.xlist/video_thumbnail'),
+        ProbeId.pip_support: () => _adapter(ProbeId.pip_support,
+            PlatformCapability.pictureInPicture, 'io.xlist/picture_in_picture'),
+        ProbeId.local_files_adapter: () => _adapter(ProbeId.local_files_adapter,
+            PlatformCapability.localFiles, 'io.xlist/local_files'),
         ProbeId.app_build: () async {
           final info = await PackageInfo.fromPlatform();
           return ProbeResult(ProbeId.app_build, ProbeStatus.passed, {
@@ -149,8 +170,9 @@ class RuntimeSelfCheck {
             _storage(ProbeId.storage_temporary, getTemporaryDirectory),
         ProbeId.diagnostics_storage: () async => diagnostics.storageProbe(),
         ProbeId.database_ready: () async {
-          if (!Get.isRegistered<DatabaseService>())
+          if (!Get.isRegistered<DatabaseService>()) {
             return ProbeResult(ProbeId.database_ready, ProbeStatus.unknown);
+          }
           await DatabaseService.to.database.database.rawQuery('SELECT 1');
           return ProbeResult(ProbeId.database_ready, ProbeStatus.passed);
         },
@@ -165,8 +187,9 @@ class RuntimeSelfCheck {
                         : ProbeStatus.degraded,
                     DeviceInfoService.to.safeSummary),
         ProbeId.audio_service_mode: () async {
-          if (!Get.isRegistered<PlayerNotificationService>())
+          if (!Get.isRegistered<PlayerNotificationService>()) {
             return ProbeResult(ProbeId.audio_service_mode, ProbeStatus.unknown);
+          }
           final service = PlayerNotificationService.to;
           return ProbeResult(
               ProbeId.audio_service_mode,
@@ -187,8 +210,9 @@ class RuntimeSelfCheck {
                     : ProbeStatus.degraded,
                 DownloadService.to.safeSummary),
         ProbeId.servers_summary: () async {
-          if (!Get.isRegistered<DatabaseService>())
+          if (!Get.isRegistered<DatabaseService>()) {
             return ProbeResult(ProbeId.servers_summary, ProbeStatus.unknown);
+          }
           final rows = await DatabaseService.to.database.database
               .rawQuery('SELECT url FROM server');
           return ProbeResult(ProbeId.servers_summary, ProbeStatus.passed, {

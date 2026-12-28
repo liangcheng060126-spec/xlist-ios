@@ -1,6 +1,13 @@
 import 'package:xlist/constants/index.dart';
 
 class DriverHelper {
+  /// AVFoundation needs only overrides. Compare values as well as header names.
+  static Map<String, String> nativeHeaders(Map<String, String> headers) =>
+      Map.fromEntries(headers.entries.where((entry) => !DEFAULT_HEADERS.entries
+          .any((standard) =>
+              standard.key.toLowerCase() == entry.key.toLowerCase() &&
+              standard.value == entry.value)));
+
   /// 默认请求头
   static const Map<String, String> DEFAULT_HEADERS = {
     'User-Agent':

@@ -55,7 +55,12 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
     List<PullDownMenuEntry> items = [];
     if (controller.pictureInPicture.supported.value) {
       items.add(PullDownMenuItem(
-          title: '小窗播放', onTap: () => controller.enterPictureInPicture()));
+          title: '小窗播放',
+          onTap: () {
+            if (!controller.pictureInPicture.nativeOwnsPlayback) {
+              controller.enterPictureInPicture();
+            }
+          }));
     }
     items.add(PullDownMenuItem(
         title: '手势设置', onTap: () => Get.to(() => const GestureSettingsPage())));

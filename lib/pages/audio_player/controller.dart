@@ -30,9 +30,12 @@ class AudioPlayerController extends GetxController
   PlaybackAttempt? _attempt;
   PlaybackAttempt? _candidateAttempt;
   int _sourceGeneration = 0;
+  int _operationGeneration = 0;
+  int _activeTimerGeneration = 0;
   PlaybackStage _diagnosticStage = PlaybackStage.source;
   bool _acceptPlayerSignals = false;
   void _beginAttempt() {
+    ++_operationGeneration;
     _runtime.playback(_candidateAttempt, RuntimeEvent.playback_cancelled);
     _candidateAttempt = _runtime.beginPlayback();
   }
@@ -90,13 +93,20 @@ class AudioPlayerController extends GetxController
   final bool isDeviceFile = Get.arguments['localPlayback'] == true;
   final String? _selectedUri = Get.arguments['selectedUri'];
   bool get isLocalPlayback => isDeviceFile || file.isNotEmpty;
-  String get progressPath => isDeviceFile ? object.value.rawUrl ?? path : path;
-  Future<ObjectModel> _resolve(ObjectModel candidate) => PlaybackSource.resolve(
-      candidate: candidate,
-      local: isLocalPlayback,
-      file: file,
-      remoteLoader: () =>
-          DownloadHelper.getDownloadUrl(path, candidate.name ?? name));
+  String get progressPath => isDeviceFile
+      ? _localAccess.sourceUri ?? object.value.rawUrl ?? path
+      : path;
+  final _localAccess = LocalPlaybackAccess();
+  Future<ObjectModel> _resolve(
+          ObjectModel candidate, LocalPlaybackOperation operation) =>
+      PlaybackSource.resolve(
+          candidate: candidate,
+          local: isLocalPlayback,
+          access: _localAccess,
+          operation: operation,
+          file: file,
+          remoteLoader: () =>
+              DownloadHelper.getDownloadUrl(path, candidate.name ?? name));
 
   // 当前播放音频
   final currentName = ''.obs;
@@ -153,6 +163,7 @@ class AudioPlayerController extends GetxController
     isLoading.value = true;
     try {
       await player.reset();
+      if (isClosed) return;
       if (currentName.value.isNotEmpty) name = currentName.value;
       await _initializePlayback();
     } catch (error) {
@@ -167,6 +178,9 @@ class AudioPlayerController extends GetxController
 
   Future<void> _initializePlayback() async {
     _beginAttempt();
+    final generation = _operationGeneration;
+    bool current() => !isClosed && generation == _operationGeneration;
+    final operation = _localAccess.beginOperation();
     isLoading.value = true;
     sourceError.value = '';
     try {
@@ -176,7 +190,11 @@ class AudioPlayerController extends GetxController
               ? o.type == FileType.AUDIO
               : PreviewHelper.isAudio(o.name ?? ''))
           .toList();
-      if (!isLocalPlayback) userInfo.value = await UserRepository.me();
+      if (!isLocalPlayback) {
+        final user = await UserRepository.me();
+        if (!current()) return;
+        userInfo.value = user;
+      }
       if (Get.arguments['serverId'] != null)
         serverId.value = Get.arguments['serverId'];
       if (isDeviceFile) serverId.value = 0;
@@ -185,9 +203,10 @@ class AudioPlayerController extends GetxController
       currentName.value = name;
       currentIndex.value =
           objects.indexWhere((o) => o.name == name); // 当前播放文件下标
-      if (isDeviceFile)
-        currentIndex.value =
-            objects.indexWhere((o) => o.rawUrl == _selectedUri);
+      if (isDeviceFile) {
+        final selected = _localAccess.sourceUri ?? _selectedUri;
+        currentIndex.value = objects.indexWhere((o) => o.rawUrl == selected);
+      }
       if (currentIndex.value < 0 && objects.isNotEmpty) currentIndex.value = 0;
 
       if (!_notificationsInitialized) {
@@ -201,31 +220,44 @@ class AudioPlayerController extends GetxController
         _notificationsInitialized = true;
       }
 
-      object.value = await _resolve(objects.isNotEmpty
+      final candidate = objects.isNotEmpty
           ? objects[currentIndex.value]
           : ObjectModel.fromJson(
-              {'name': name, 'type': FileType.AUDIO, 'size': 0}));
+              {'name': name, 'type': FileType.AUDIO, 'size': 0});
+      final resolved = await _resolve(candidate, operation);
+      if (!current()) return;
+      object.value = resolved;
+      operation.publish(resolved.rawUrl,
+          sourceUri: file.isNotEmpty
+              ? PlaybackSource.localUri(file)
+              : candidate.rawUrl);
       _prepareRequest();
 
       // 更新播放进度
       await updateProgress();
+      if (!current()) return;
 
       // 初始化播放器
       _commitAttempt();
       _diagnosticStage = PlaybackStage.options;
       await FijkHelper.setFijkOption(player,
           isAudioOnly: true, headers: httpHeaders);
+      if (!current()) return;
       await player.setOption(FijkOption.playerCategory, 'seek-at-start',
           currentPos.value.inMilliseconds);
+      if (!current()) return;
       _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
           stage: PlaybackStage.source);
       _diagnosticStage = PlaybackStage.prepare;
       _acceptPlayerSignals = true;
       await player.setDataSource(_playerUrl, autoPlay: true);
+      if (!current()) return;
       _observePlayer(player.value);
       if (player.value.exception.code != FijkException.ok) {
         throw player.value.exception;
       }
+      await operation.confirm();
+      if (!current()) return;
 
       // Listener
       player.removeListener(_fijkValueListener);
@@ -233,16 +265,19 @@ class AudioPlayerController extends GetxController
 
       // 监听播放进度
       await _currentPosSubs?.cancel();
+      if (!current()) return;
       _currentPosSubs = player.onCurrentPosUpdate.listen((v) {
         currentPos.value = v;
       });
 
       await _bufferPosSubs?.cancel();
+      if (!current()) return;
       _bufferPosSubs = player.onBufferPosUpdate.listen((v) {
         bufferPos.value = v;
       });
 
       await _bufferingSubs?.cancel();
+      if (!current()) return;
       _bufferingSubs = player.onBufferStateUpdate.listen((v) {
         _notificationTimer?.cancel();
         _notificationTimer = Timer(const Duration(seconds: 1), () {
@@ -256,21 +291,25 @@ class AudioPlayerController extends GetxController
 
       // 绑定进度监听
     } catch (error) {
+      await operation.fail();
+      if (!current()) return;
       _runtime.playback(
           _candidateAttempt ?? _attempt, RuntimeEvent.playback_failed,
           stage: _diagnosticStage, error: error);
       sourceError.value = 'toast_get_object_fail'.tr;
     } finally {
-      if (!isClosed) isLoading.value = false;
+      await operation.dispose();
+      if (current()) isLoading.value = false;
     }
   }
 
   void _fijkValueListener() async {
     final generation = _sourceGeneration;
-    if (isClosed) return;
+    if (isClosed || !_acceptPlayerSignals) return;
     FijkValue value = player.value;
     _observePlayer(value);
     if (value.exception.code != FijkException.ok) {
+      unawaited(_localAccess.releaseActive());
       sourceError.value = 'toast_get_object_fail'.tr;
       isLoading.value = false;
       return;
@@ -372,11 +411,14 @@ class AudioPlayerController extends GetxController
     isLoading.value = true;
     sourceError.value = '';
     SmartDialog.showLoading();
+    _beginAttempt();
+    final generation = _operationGeneration;
+    bool current() => !isClosed && generation == _operationGeneration;
+    final operation = _localAccess.beginOperation();
     try {
-      _beginAttempt();
       final candidate = objects[index];
-      final resolved = await _resolve(candidate);
-      if (isClosed) return;
+      final resolved = await _resolve(candidate, operation);
+      if (!current()) return;
       // Validate the candidate before publishing it to the active source.
       final oldObject = object.value;
       final oldRequest = _mediaRequest;
@@ -388,35 +430,49 @@ class AudioPlayerController extends GetxController
         _mediaRequest = oldRequest;
         rethrow;
       }
+      operation.publish(resolved.rawUrl,
+          sourceUri: file.isNotEmpty
+              ? PlaybackSource.localUri(file)
+              : candidate.rawUrl);
       currentIndex.value = index;
       currentName.value = candidate.name ?? name;
       _commitAttempt();
       await player.reset();
+      if (!current()) return;
       currentPos.value = Duration.zero;
       await updateProgress();
+      if (!current()) return;
       _diagnosticStage = PlaybackStage.options;
       await FijkHelper.setFijkOption(player,
           isAudioOnly: true, headers: httpHeaders);
+      if (!current()) return;
       await player.setOption(FijkOption.playerCategory, 'seek-at-start',
           currentPos.value.inMilliseconds);
+      if (!current()) return;
       _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
           stage: PlaybackStage.source);
       _diagnosticStage = PlaybackStage.prepare;
       _acceptPlayerSignals = true;
       await player.setDataSource(_playerUrl, autoPlay: true);
+      if (!current()) return;
       _observePlayer(player.value);
       if (player.value.exception.code != FijkException.ok) {
         throw player.value.exception;
       }
+      await operation.confirm();
+      if (!current()) return;
       if (!isLocalPlayback)
         await CommonUtils.addRecent(object.value, path, currentName.value);
     } catch (error) {
+      await operation.fail();
+      if (!current()) return;
       _runtime.playback(
           _candidateAttempt ?? _attempt, RuntimeEvent.playback_failed,
           stage: _diagnosticStage, error: error);
       sourceError.value = 'toast_get_object_fail'.tr;
     } finally {
-      if (!isClosed) isLoading.value = false;
+      await operation.dispose();
+      if (current()) isLoading.value = false;
       SmartDialog.dismiss();
     }
   }
@@ -454,6 +510,10 @@ class AudioPlayerController extends GetxController
     _timer?.cancel();
     timerDuration.value = Duration(minutes: value);
     _timer = Timer.periodic(Duration(seconds: 1), (timer) {
+      if (isClosed) {
+        timer.cancel();
+        return;
+      }
       timerDuration.value = timerDuration.value - Duration(seconds: 1);
       if (timerDuration.value.inSeconds == 0) {
         _timer?.cancel();
@@ -488,16 +548,19 @@ class AudioPlayerController extends GetxController
 
   /// 更新本地播放进度
   Future<void> updateProgress() async {
+    final generation = _operationGeneration;
+    bool current() => !isClosed && generation == _operationGeneration;
+    if (!current()) return;
     final progress = await DatabaseService.to.database.progressDao
         .findProgressByServerIdAndPath(
             serverId.value, progressPath, currentName.value);
 
+    if (!current()) return;
     if (progress != null) {
       _progressId = progress.id!;
       currentPos.value = Duration(milliseconds: progress.currentPos);
     } else {
-      _progressId =
-          await DatabaseService.to.database.progressDao.insertProgress(
+      final id = await DatabaseService.to.database.progressDao.insertProgress(
         ProgressEntity(
           serverId: serverId.value,
           path: progressPath,
@@ -505,11 +568,19 @@ class AudioPlayerController extends GetxController
           currentPos: 0,
         ),
       );
+      if (!current()) return;
+      _progressId = id;
     }
 
     // 每五秒记录一下播放进度
+    if (!current()) return;
+    _activeTimerGeneration = generation;
     _timerProgress?.cancel();
     _timerProgress = Timer.periodic(Duration(seconds: 5), (timer) async {
+      if (isClosed || generation != _activeTimerGeneration) {
+        timer.cancel();
+        return;
+      }
       await DatabaseService.to.database.progressDao.updateProgress(
         ProgressEntity(
           id: _progressId,
@@ -561,6 +632,7 @@ class AudioPlayerController extends GetxController
   void onClose() {
     WidgetsBinding.instance.removeObserver(this);
     ++_sourceGeneration;
+    ++_operationGeneration;
     _runtime.playback(_candidateAttempt, RuntimeEvent.playback_cancelled);
     _runtime.playback(_attempt, RuntimeEvent.playback_cancelled);
     _acceptPlayerSignals = false;
@@ -574,6 +646,6 @@ class AudioPlayerController extends GetxController
     _bufferingSubs?.cancel();
     audioHandler.closeStreamController(player);
     player.removeListener(_fijkValueListener);
-    player.release();
+    unawaited(player.release().whenComplete(_localAccess.dispose));
   }
 }

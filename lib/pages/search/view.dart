@@ -48,6 +48,14 @@ class SearchPage extends GetView<SearchController> {
     );
   }
 
+  String _parent(String parent) {
+    final base = controller.userInfo.value.basePath ?? '/';
+    final path = base != '/' && parent.startsWith(base)
+        ? parent.substring(base.length)
+        : parent;
+    return '${path == '/' ? '' : path}/';
+  }
+
   // SliverList
   Widget _buildSliverList() {
     if (CommonUtils.isPad) {
@@ -90,6 +98,7 @@ class SearchPage extends GetView<SearchController> {
                     );
                   },
                   child: ObjectGridItem(
+                    parentPath: _parent(search.parent ?? '/'),
                     isShowPreview: controller.isShowPreview.value,
                     object: ObjectModel.fromJson(
                       {
@@ -142,6 +151,7 @@ class SearchPage extends GetView<SearchController> {
               child: Column(
                 children: [
                   ObjectListItem(
+                    parentPath: _parent(search.parent ?? '/'),
                     isShowPreview: controller.isShowPreview.value,
                     object: ObjectModel.fromJson(
                       {

@@ -43,7 +43,7 @@ class CapabilityStrategy {
 }
 
 const capabilitySchemaVersion = 1;
-const capabilityRevision = 1;
+const capabilityRevision = 2;
 const capabilityMatrix = <PlatformCapability, CapabilityStrategy>{
   PlatformCapability.remoteBrowse: CapabilityStrategy(
       CapabilityPolicy.shared, CapabilityPolicy.shared, 0, []),
@@ -79,7 +79,7 @@ const capabilityMatrix = <PlatformCapability, CapabilityStrategy>{
       CapabilityPolicy.shared, CapabilityPolicy.shared, 1, []),
   PlatformCapability.videoThumbnails: CapabilityStrategy(
       CapabilityPolicy.native,
-      CapabilityPolicy.disabled,
+      CapabilityPolicy.native,
       3,
       ['io.xlist/video_thumbnail']),
   PlatformCapability.cacheStorage: CapabilityStrategy(CapabilityPolicy.native,
@@ -95,11 +95,11 @@ const capabilityMatrix = <PlatformCapability, CapabilityStrategy>{
       CapabilityPolicy.disabled, 4, ['io.xlist/disc_media']),
   PlatformCapability.pictureInPicture: CapabilityStrategy(
       CapabilityPolicy.native,
-      CapabilityPolicy.disabled,
+      CapabilityPolicy.native,
       3,
       ['io.xlist/picture_in_picture']),
   PlatformCapability.localFiles: CapabilityStrategy(CapabilityPolicy.native,
-      CapabilityPolicy.disabled, 3, ['io.xlist/local_files']),
+      CapabilityPolicy.native, 3, ['io.xlist/local_files']),
   PlatformCapability.processDiagnostics: CapabilityStrategy(
       CapabilityPolicy.native,
       CapabilityPolicy.fallback,
@@ -166,3 +166,18 @@ PlatformCapability? capabilityForChannel(String channel) {
   }
   return null;
 }
+
+/// Only these three adapters are registered on the main iOS engine.
+bool supportsIosChannel(PlatformCapability capability) =>
+    !kIsWeb &&
+    hostPlatform == TargetPlatform.iOS &&
+    capabilityProfile == CapabilityProfile.ios &&
+    const {
+      PlatformCapability.videoThumbnails,
+      PlatformCapability.pictureInPicture,
+      PlatformCapability.localFiles
+    }.contains(capability) &&
+    capabilityMatrix[capability]!.ios == CapabilityPolicy.native &&
+    capabilityMatrix[capability]!.channels.isNotEmpty;
+bool supportsPlatformChannel(PlatformCapability capability) =>
+    supportsAndroidChannel(capability) || supportsIosChannel(capability);

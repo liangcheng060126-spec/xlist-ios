@@ -17,6 +17,45 @@ class _Notification extends PlayerNotificationService {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('Revision 2 private material never persists', () async {
+    final dir = await Directory.systemTemp.createTemp('privacy-r2-');
+    final runtime = RuntimeDiagnostics();
+    const secrets = [
+      'bookmark-private-base64',
+      'private_sql_table',
+      'private_column_value',
+      'pip-session-private',
+      'cache-digest-private',
+      'Bearer private-media-token',
+      '/private/Documents/secret.mp4'
+    ];
+    try {
+      await runtime.init(dir);
+      for (final secret in secrets) {
+        runtime.record(RuntimeEvent.thumbnail_loaded, {
+          'bookmark': secret,
+          'table': secret,
+          'value': secret,
+          'id': secret,
+          'cacheKey': secret,
+          'headers': {'Authorization': secret},
+          'path': secret,
+          'status': secret,
+          'count': secret,
+        });
+      }
+      await runtime.persist();
+      final output =
+          await File('${dir.path}/session-summary.json').readAsString();
+      for (final secret in secrets) {
+        expect(output, isNot(contains(secret)));
+        expect(jsonEncode(runtime.snapshot()), isNot(contains(secret)));
+      }
+    } finally {
+      await runtime.clear();
+      await dir.delete(recursive: true);
+    }
+  });
   late RuntimeDiagnostics diagnostics;
   setUp(() {
     diagnostics = RuntimeDiagnostics();
@@ -27,6 +66,22 @@ void main() {
   });
   int count(RuntimeEvent event) =>
       ((diagnostics.snapshot()['counters'] as Map)[event.name] as int?) ?? 0;
+  test('adapter events are counts only even for otherwise whitelisted context',
+      () {
+    for (final event in RuntimeEvent.values.where((e) =>
+        e.name.startsWith('pip_') ||
+        e.name.startsWith('local_') ||
+        e.name.startsWith('inspector_'))) {
+      diagnostics.record(event, {
+        'count': 123,
+        'status': 'success',
+        'headers': {'Authorization': 'secret'}
+      });
+    }
+    for (final row in diagnostics.snapshot()['events'] as List) {
+      expect((row as Map)['data'], isEmpty);
+    }
+  });
   test('a playback attempt counts actual first frame and failure once', () {
     final attempt = diagnostics.beginPlayback();
     for (var i = 0; i < 10; i++) {

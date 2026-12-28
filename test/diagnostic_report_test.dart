@@ -4,6 +4,43 @@ import 'package:xlist/services/diagnostic_report.dart';
 import 'package:xlist/services/runtime_diagnostics.dart';
 
 void main() {
+  test('Revision 2 private material is excluded from JSON and Markdown', () {
+    const secrets = [
+      'bookmark-private-base64',
+      'private_sql_table',
+      'private_column_value',
+      'pip-session-private',
+      'cache-digest-private',
+      'Bearer private-media-token',
+      '/private/Documents/secret.mp4'
+    ];
+    final unsafe = <String, Object?>{
+      for (final name in [
+        'bookmark',
+        'table',
+        'value',
+        'id',
+        'cacheKey',
+        'headers',
+        'path'
+      ])
+        name: secrets,
+      'events': [
+        for (final secret in secrets)
+          {
+            'event': 'thumbnail_loaded',
+            'data': {'path': secret, 'status': secret}
+          }
+      ],
+    };
+    final report = DiagnosticReport(probes: [
+      ProbeResult(ProbeId.database_ready, ProbeStatus.passed, unsafe)
+    ], current: unsafe, previous: unsafe);
+    for (final secret in secrets) {
+      expect(report.toMarkdown(), isNot(contains(secret)));
+      expect(jsonEncode(report.toJson()), isNot(contains(secret)));
+    }
+  });
   test('Markdown embeds JSON from the identical whitelist model', () {
     final report = DiagnosticReport(
         probes: [ProbeResult(ProbeId.database_ready, ProbeStatus.passed)],

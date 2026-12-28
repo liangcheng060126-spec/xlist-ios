@@ -10,6 +10,7 @@ class MediaRequest {
   final String cacheKey;
 
   const MediaRequest._(this.url, this.headers, this.cacheKey);
+  Map<String, String> get nativeHeaders => DriverHelper.nativeHeaders(headers);
 
   static MediaRequest? resolve(
     String? value, {

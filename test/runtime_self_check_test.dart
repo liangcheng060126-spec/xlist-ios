@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:xlist/services/device_info_service.dart';
 import 'package:xlist/pages/setting/download/controller.dart';
@@ -53,6 +54,56 @@ void main() {
   tearDown(() async {
     Get.reset();
     await RuntimeDiagnostics.instance.clear();
+  });
+  test(
+      'three iOS adapter probes invoke supported only, without starting media or choosing directories',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final dir = await Directory.systemTemp.createTemp('adapter-probes-');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <String>[];
+    final channels = [
+      for (final name in [
+        'video_thumbnail',
+        'picture_in_picture',
+        'local_files'
+      ])
+        MethodChannel('io.xlist/$name')
+    ];
+    const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+    messenger.setMockMethodCallHandler(pathChannel, (_) async => dir.path);
+    for (final channel in channels) {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add('${channel.name}:${call.method}');
+        return true;
+      });
+    }
+    final diagnostics = RuntimeDiagnostics();
+    try {
+      final check =
+          RuntimeSelfCheck(diagnostics: diagnostics, foreground: () => true);
+      final results = await check.run();
+      for (final id in [
+        ProbeId.thumbnail_adapter,
+        ProbeId.pip_support,
+        ProbeId.local_files_adapter
+      ]) {
+        expect(results.singleWhere((row) => row.id == id).status,
+            ProbeStatus.passed);
+      }
+      expect(calls.toSet(),
+          {for (final channel in channels) '${channel.name}:supported'});
+      expect(calls, hasLength(3));
+    } finally {
+      for (final channel in channels) {
+        messenger.setMockMethodCallHandler(channel, null);
+      }
+      messenger.setMockMethodCallHandler(pathChannel, null);
+      debugDefaultTargetPlatformOverride = null;
+      await diagnostics.clear();
+      await dir.delete(recursive: true);
+    }
   });
   test('real local probes use read-only SQL and clean random storage files',
       () async {

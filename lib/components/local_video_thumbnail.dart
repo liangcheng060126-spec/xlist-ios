@@ -1,8 +1,13 @@
+import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'package:get/get.dart';
+import 'package:get_storage/get_storage.dart';
+import 'package:xlist/storages/preferences_storage.dart';
+import 'package:xlist/services/runtime_diagnostics.dart';
 import 'package:xlist/services/video_thumbnail_cache.dart';
 
-/// Uses local URI + modification metadata, never the currently selected server.
 class LocalVideoThumbnail extends StatefulWidget {
   const LocalVideoThumbnail(
       {super.key,
@@ -11,7 +16,9 @@ class LocalVideoThumbnail extends StatefulWidget {
       required this.fileSize,
       required this.modified,
       required this.size,
+      this.cache,
       required this.fallback});
+  final VideoThumbnailCache? cache;
   final String uri, name;
   final int fileSize, modified;
   final double size;
@@ -21,16 +28,37 @@ class LocalVideoThumbnail extends StatefulWidget {
 }
 
 class _LocalVideoThumbnailState extends State<LocalVideoThumbnail> {
-  late Future<String?> _frame;
-  Future<String?> _load() => VideoThumbnailCache.instance.forLocal(
-      uri: widget.uri,
-      name: widget.name,
-      size: widget.fileSize,
-      modified: widget.modified);
+  Future<String?>? _frame;
+  LocalThumbnailRequest? _request;
+  VoidCallback? _removeListener;
+  bool get enabled =>
+      !Get.isRegistered<PreferencesStorage>() ||
+      Get.find<PreferencesStorage>().isShowPreview.val;
+  String get memoryKey => sha256
+      .convert(utf8.encode(
+          '${widget.uri}|${widget.name}|${widget.fileSize}|${widget.modified}'))
+      .toString();
+  void _cancel() {
+    _request?.cancel();
+    _request = null;
+  }
+
   @override
   void initState() {
     super.initState();
-    _frame = _load();
+    if (Get.isRegistered<PreferencesStorage>()) {
+      _removeListener =
+          GetStorage('PreferencesStorage').listenKey('isShowPreview', (_) {
+        if (mounted) {
+          setState(() {
+            if (!enabled) {
+              _cancel();
+              _frame = null;
+            }
+          });
+        }
+      });
+    }
   }
 
   @override
@@ -39,24 +67,67 @@ class _LocalVideoThumbnailState extends State<LocalVideoThumbnail> {
     if (old.uri != widget.uri ||
         old.fileSize != widget.fileSize ||
         old.modified != widget.modified ||
-        old.name != widget.name) _frame = _load();
+        old.name != widget.name ||
+        old.cache != widget.cache) {
+      _cancel();
+      _frame = null;
+    }
   }
 
   @override
-  Widget build(BuildContext context) => SizedBox.square(
-      dimension: widget.size,
-      child: ClipRRect(
-          borderRadius: BorderRadius.circular(10),
-          child: FutureBuilder<String?>(
-              future: _frame,
-              builder: (context, snapshot) => snapshot.data == null
-                  ? widget.fallback
-                  : Image.file(File(snapshot.data!),
+  void dispose() {
+    _removeListener?.call();
+    _cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!enabled) {
+      _cancel();
+      _frame = null;
+      return widget.fallback;
+    }
+    final runtime = RuntimeDiagnostics.instance;
+    runtime.thumbnail(memoryKey, RuntimeEvent.thumbnail_sample);
+    _request ??= (widget.cache ?? VideoThumbnailCache.instance).requestLocal(
+        uri: widget.uri,
+        name: widget.name,
+        size: widget.fileSize,
+        modified: widget.modified);
+    _frame ??= _request!.future;
+    return SizedBox.square(
+        dimension: widget.size,
+        child: ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: FutureBuilder<String?>(
+                future: _frame,
+                builder: (context, snapshot) {
+                  if (snapshot.data == null) {
+                    if (snapshot.connectionState == ConnectionState.done) {
+                      runtime.thumbnail(memoryKey, RuntimeEvent.thumbnail_icon);
+                    }
+                    return widget.fallback;
+                  }
+                  runtime.thumbnail(
+                      memoryKey, RuntimeEvent.thumbnail_resolvable);
+                  return Image.file(File(snapshot.data!),
                       width: widget.size,
                       height: widget.size,
                       fit: BoxFit.cover,
                       cacheWidth:
                           (widget.size * MediaQuery.devicePixelRatioOf(context))
                               .round(),
-                      errorBuilder: (_, __, ___) => widget.fallback))));
+                      frameBuilder: (context, child, frame, sync) {
+                    if (frame != null) {
+                      runtime.thumbnail(
+                          memoryKey, RuntimeEvent.thumbnail_loaded);
+                    }
+                    return child;
+                  }, errorBuilder: (_, __, ___) {
+                    runtime.thumbnail(memoryKey, RuntimeEvent.thumbnail_icon);
+                    return widget.fallback;
+                  });
+                })));
+  }
 }

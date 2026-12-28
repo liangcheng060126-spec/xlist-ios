@@ -163,10 +163,10 @@ void main() {
   const events = MethodChannel('befovy.com/fijkplayer/event/831');
   const root = MethodChannel('befovy.com/fijk');
   final androidCalls = <MethodCall>[];
+  final iosThumbnailCalls = <MethodCall>[];
   final androidChannels = [
     DiscPlaybackSession.channel,
     VideoThumbnailCache.storageChannel,
-    const MethodChannel('io.xlist/video_thumbnail'),
     const MethodChannel('flutter.baseflow.com/permissions/methods'),
   ];
 
@@ -190,6 +190,12 @@ void main() {
     Get.find<UserStorage>().serverUrl.val = 'https://alist.example';
     Get.find<UserStorage>().token.val = 'private-token';
     androidCalls.clear();
+    iosThumbnailCalls.clear();
+    messenger.setMockMethodCallHandler(
+        const MethodChannel('io.xlist/video_thumbnail'), (call) async {
+      iosThumbnailCalls.add(call);
+      return null;
+    });
     for (final channel in androidChannels) {
       messenger.setMockMethodCallHandler(channel, (call) async {
         androidCalls.add(call);
@@ -223,7 +229,8 @@ void main() {
   });
 
   for (final layout in ['empty', 'grid', 'list']) {
-    _testIosWidgets('iOS home $layout omits the local shortcut and its slot',
+    _testIosWidgets(
+        'iOS home $layout exposes the local shortcut and preserves favorites',
         (tester) async {
       final home = Get.put<HomepageController>(_Home());
       home.isFirstLoading.value = false;
@@ -232,18 +239,20 @@ void main() {
           layout == 'list' ? LayoutType.LIST : LayoutType.GRID;
       await tester.pumpWidget(_app(const HomeFilesPage()));
       await tester.pumpAndSettle();
-      expect(find.byType(LocalFilesShortcut), findsNothing);
-      expect(find.text('本地文件'), findsNothing);
+      expect(find.byType(LocalFilesShortcut), findsOneWidget);
+      expect(find.text('本地文件'), findsOneWidget);
       if (layout == 'grid') {
         final grid = tester
             .widget<ObjectGridComponent>(find.byType(ObjectGridComponent));
-        expect(grid.shortcuts, isEmpty);
+        expect(grid.shortcuts, hasLength(1));
+        expect(grid.shortcuts.single, isA<LocalFilesShortcut>());
         expect(grid.leading, isA<FavoriteShortcut>());
         expect(find.byType(FavoriteShortcut), findsOneWidget);
       } else if (layout == 'list') {
         final list = tester
             .widget<ObjectListComponent>(find.byType(ObjectListComponent));
-        expect(list.shortcuts, isEmpty);
+        expect(list.shortcuts, hasLength(1));
+        expect(list.shortcuts.single, isA<LocalFilesShortcut>());
         expect(list.leading, isA<FavoriteShortcut>());
       } else {
         expect(find.text('homepage_empty_server_title'), findsOneWidget);
@@ -259,16 +268,10 @@ void main() {
     expect(Get.isRegistered<ProxyService>(), isFalse);
     await tester.pumpWidget(_app(const SettingPage(embedded: true)));
     await tester.pumpAndSettle();
-    for (final title in [
-      '本地缩略图缓存',
-      '局域网目录缩略图缓存',
-      '内置代理',
-      '局域网网页端',
-      '局域网分享',
-      '本地文件'
-    ]) {
+    for (final title in ['本地缩略图缓存', '局域网目录缩略图缓存', '内置代理', '局域网网页端', '局域网分享']) {
       expect(find.text(title, skipOffstage: false), findsNothing);
     }
+    expect(find.text('本地文件', skipOffstage: false), findsOneWidget);
     expect(find.text('手势设置', skipOffstage: false), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
@@ -366,6 +369,9 @@ void main() {
             size: 10,
             modified: 1),
         isNull);
+    expect(
+        iosThumbnailCalls.map((c) => c.method), everyElement('cacheDirectory'));
+    expect(iosThumbnailCalls, isNotEmpty);
     expect(await DownloadHelper.checkPermissionStorage(), isTrue);
     expect(androidCalls, isEmpty);
   });
@@ -400,7 +406,15 @@ void main() {
         tester.element(find.byType(CachedNetworkImage)),
         image.imageUrl,
         Exception('unavailable'));
-    expect(fallback, isA<Icon>());
+    expect(fallback, isA<StatefulWidget>(),
+        reason:
+            'iOS server cover failure offers native frame generation before icon');
+    await tester.pumpWidget(_app(Scaffold(body: fallback)));
+    await tester.pumpAndSettle();
+    expect(iosThumbnailCalls.map((call) => call.method),
+        contains('cacheDirectory'));
+    expect(find.byType(Icon), findsOneWidget,
+        reason: 'An unavailable native adapter still ends in the file icon');
     expect(androidCalls, isEmpty);
     await tester.pumpWidget(const SizedBox());
   });

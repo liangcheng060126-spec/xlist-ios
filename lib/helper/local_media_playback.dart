@@ -20,6 +20,7 @@ class LocalMediaPlayback {
       'serverId': 0,
       'path': '$directoryName/',
       'name': selected.name,
+      // The player resolves this opaque URI and owns its security-scoped lease.
       'selectedUri': selected.uri,
       if (directoryUri != null) 'localDirectoryUri': directoryUri,
       if (kind == LocalFileKind.video && siblings.isNotEmpty)

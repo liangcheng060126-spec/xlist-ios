@@ -1,3 +1,5 @@
+import 'package:xlist/common/platform_capabilities.dart';
+import 'package:xlist/pages/local_files/inspector_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
@@ -29,6 +31,10 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
   bool _loading = true, _choosing = false, _grid = true;
   String _error = '', _query = '';
   int _generation = 0;
+  LocalSort _sort = LocalSort.name;
+  bool _descending = false;
+  final _selected = <String>{};
+  bool get _ios => supportsIosChannel(PlatformCapability.localFiles);
   bool get _root => widget.directory == null;
 
   Widget _thumbnail(LocalEntry entry, double size) {
@@ -63,17 +69,21 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
     });
     try {
       final entries = await widget.api.entries(widget.directory?.uri);
-      if (mounted && generation == _generation)
+      if (mounted && generation == _generation) {
         setState(() => _entries = entries);
+      }
     } on PlatformException catch (e) {
-      if (mounted && generation == _generation)
+      if (mounted && generation == _generation) {
         setState(() => _error = e.message ?? '读取文件夹失败，请重新授权');
+      }
     } catch (_) {
-      if (mounted && generation == _generation)
+      if (mounted && generation == _generation) {
         setState(() => _error = '读取文件夹失败，请重试');
+      }
     } finally {
-      if (mounted && generation == _generation)
+      if (mounted && generation == _generation) {
         setState(() => _loading = false);
+      }
     }
   }
 
@@ -83,6 +93,12 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
     try {
       final entry = await widget.api.chooseRoot();
       if (!mounted || entry == null) return;
+      if (!entry.isDirectory) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('文件已复制导入“我的文件”。iOS 12 使用单文件导入。')));
+        await _load();
+        return;
+      }
       if (_root) {
         await _load();
       } else {
@@ -90,15 +106,35 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
             builder: (_) => LocalFilesPage(directory: entry, api: widget.api)));
       }
     } on PlatformException catch (e) {
-      if (mounted)
+      if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(e.message ?? '无法选择文件夹')));
+      }
     } finally {
       if (mounted) setState(() => _choosing = false);
     }
   }
 
   Future<void> _open(LocalEntry entry) async {
+    if (_selected.isNotEmpty) {
+      setState(() {
+        if (!_selected.add(entry.uri)) _selected.remove(entry.uri);
+      });
+      return;
+    }
+    if (_ios &&
+        !entry.isDirectory &&
+        ['plist', 'db', 'sqlite', 'sqlite3']
+            .contains(entry.name.split('.').last.toLowerCase())) {
+      await Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (_) => InspectorPage(
+              entry: entry,
+              api: widget.api,
+              mode: entry.name.toLowerCase().endsWith('.plist')
+                  ? InspectorMode.plist
+                  : InspectorMode.sqlite)));
+      return;
+    }
     if (!entry.accessible) {
       await _choose();
       return;
@@ -121,7 +157,9 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
             LocalImagesPage(entry: entry, entries: _entries, api: widget.api);
         break;
       case LocalFileKind.text:
-        page = LocalPreviewPage(entry: entry, api: widget.api);
+        page = _ios
+            ? InspectorPage(entry: entry, api: widget.api)
+            : LocalPreviewPage(entry: entry, api: widget.api);
         break;
       case LocalFileKind.audio:
       case LocalFileKind.video:
@@ -135,9 +173,10 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
         await openLocalExternally(context, entry, widget.api);
         return;
     }
-    if (mounted)
+    if (mounted) {
       await Navigator.of(context)
           .push(MaterialPageRoute<void>(builder: (_) => page!));
+    }
   }
 
   Future<void> _remove(LocalEntry entry) async {
@@ -160,34 +199,232 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
       await widget.api.removeRoot(entry);
       if (mounted) await _load();
     } on PlatformException catch (e) {
-      if (mounted)
+      if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(e.message ?? '移除失败')));
+      }
     }
   }
 
+  Future<String?> _name(String title, [String initial = '']) async {
+    final result = await showDialog<String>(
+        context: context,
+        builder: (_) => _LocalNameDialog(title: title, initial: initial));
+    return result == null || result.trim().isEmpty ? null : result.trim();
+  }
+
+  Future<void> _mkdir() async {
+    final name = await _name('新建文件夹');
+    if (name == null || widget.directory == null) return;
+    await _run(() => widget.api.mkdir(widget.directory!, name));
+  }
+
+  Future<void> _run(Future<void> Function() action) async {
+    try {
+      await action();
+      if (mounted) await _load();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('操作失败，请检查授权或同名文件。原文件不会被静默覆盖。')));
+      }
+    }
+  }
+
+  Future<LocalEntry?> _destination() async {
+    final navigator = <LocalEntry>[];
+    var entries = await widget.api.entries();
+    if (!mounted) return null;
+    return showDialog<LocalEntry>(
+        context: context,
+        builder: (context) => StatefulBuilder(
+            builder: (context, setDialog) => AlertDialog(
+                    title: Text(
+                        navigator.isEmpty ? '选择目标目录' : navigator.last.name),
+                    content: SizedBox(
+                        width: 360,
+                        height: 320,
+                        child: ListView(children: [
+                          if (navigator.isNotEmpty)
+                            ListTile(
+                                leading: const Icon(Icons.arrow_upward),
+                                title: const Text('上一级'),
+                                onTap: () async {
+                                  navigator.removeLast();
+                                  final rows = await widget.api.entries(
+                                      navigator.isEmpty
+                                          ? null
+                                          : navigator.last.uri);
+                                  if (context.mounted) {
+                                    setDialog(() => entries = rows);
+                                  }
+                                }),
+                          for (final entry in entries
+                              .where((e) => e.isDirectory && e.accessible))
+                            ListTile(
+                                leading: const Icon(Icons.folder),
+                                title: Text(entry.name),
+                                onTap: () async {
+                                  try {
+                                    final rows =
+                                        await widget.api.entries(entry.uri);
+                                    if (context.mounted) {
+                                      setDialog(() {
+                                        navigator.add(entry);
+                                        entries = rows;
+                                      });
+                                    }
+                                  } catch (_) {
+                                    /* Keep the current destination when a grant is unavailable. */
+                                  }
+                                }),
+                        ])),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(context),
+                          child: const Text('取消')),
+                      TextButton(
+                          onPressed: navigator.isEmpty
+                              ? null
+                              : () => Navigator.pop(context, navigator.last),
+                          child: const Text('选择此目录'))
+                    ])));
+  }
+
+  Future<void> _batch(String action, List<LocalEntry> entries) async {
+    LocalEntry? destination;
+    if (action == 'copy' || action == 'move') {
+      destination = await _destination();
+      if (destination == null) return;
+    }
+    if (!mounted) return;
+    if (action == 'delete') {
+      final confirm = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+                  title: Text('删除 ${entries.length} 项文件？'),
+                  content: const Text('此操作会删除选中的文件，无法在本应用中撤销。'),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(context, false),
+                        child: const Text('取消')),
+                    TextButton(
+                        onPressed: () => Navigator.pop(context, true),
+                        child: const Text('删除'))
+                  ]));
+      if (confirm != true) return;
+    }
+    final result = await LocalBatchResult.run(entries, (entry) {
+      if (action == 'copy') return widget.api.copy(entry, destination!);
+      if (action == 'move') return widget.api.move(entry, destination!);
+      return widget.api.delete(entry);
+    });
+    if (!mounted) return;
+    setState(() => _selected.clear());
+    await _load();
+    if (!mounted) return;
+    await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+                title: Text(result.partial.isEmpty
+                    ? '成功 ${result.succeeded.length} 项，失败 ${result.failed.length} 项'
+                    : '成功 ${result.succeeded.length} 项，部分成功 ${result.partial.length} 项，失败 ${result.failed.length} 项'),
+                content: SingleChildScrollView(
+                    child: Text([
+                  for (final entry in result.succeeded) '成功：${entry.name}',
+                  for (final entry in result.partial)
+                    '部分成功：${entry.name}（目标已复制，源文件删除失败）',
+                  for (final entry in result.failed) '失败：${entry.name}',
+                ].join('\n'))),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('确定'))
+                ]));
+  }
+
   Future<void> _menu(LocalEntry entry) async {
+    try {
+      await _menuAction(entry);
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('文件操作失败，请检查授权后重试')));
+    }
+  }
+
+  Future<void> _menuAction(LocalEntry entry) async {
+    final externalRoot = _root &&
+        entry.treeUri != null &&
+        (!_ios ||
+            !const {'files', 'downloads'}
+                .contains(Uri.tryParse(entry.uri)?.host));
+    final actions = <String, String>{
+      if (supportsAndroidChannel(PlatformCapability.lanShare) &&
+          entry.isDirectory &&
+          entry.accessible)
+        'lan': '局域网分享文件夹',
+      if (externalRoot) 'remove': '移除入口',
+      if (_ios && !_root) ...{
+        'select': '选择',
+        'rename': '重命名',
+        'copy': '复制',
+        'move': '移动',
+        'delete': '删除',
+        'stat': '详情',
+        'systemShare': '分享'
+      },
+      if (_ios && !entry.isDirectory) ...{
+        'text': '按文本查看',
+        'hex': '按 Hex 查看',
+        'plist': '按 Plist 查看',
+        'sqlite': '按 SQLite 查看'
+      },
+    };
     final action = await showModalBottomSheet<String>(
         context: context,
         builder: (context) => SafeArea(
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-              if (entry.isDirectory && entry.accessible)
+                child: SingleChildScrollView(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+              for (final item in actions.entries)
                 ListTile(
-                    leading: const Icon(Icons.wifi),
-                    title: const Text('局域网分享文件夹'),
-                    onTap: () => Navigator.pop(context, 'share')),
-              if (entry.treeUri != null)
-                ListTile(
-                    leading: const Icon(Icons.remove_circle_outline),
-                    title: const Text('移除入口'),
-                    onTap: () => Navigator.pop(context, 'remove')),
-            ])));
-    if (!mounted) return;
-    if (action == 'share') {
+                    title: Text(item.value),
+                    onTap: () => Navigator.pop(context, item.key))
+            ]))));
+    if (!mounted || action == null) return;
+    if (action == 'lan') {
       await Navigator.of(context).push(MaterialPageRoute<void>(
           builder: (_) => LanSharePage(source: FolderSharing.local(entry))));
     } else if (action == 'remove') {
       await _remove(entry);
+    } else if (action == 'select') {
+      setState(() => _selected.add(entry.uri));
+    } else if (action == 'rename') {
+      final name = await _name('重命名', entry.name);
+      if (name != null) await _run(() => widget.api.rename(entry, name));
+    } else if (['copy', 'move', 'delete'].contains(action)) {
+      await _batch(action, [entry]);
+    } else if (action == 'systemShare') {
+      await _run(() => widget.api.share(entry));
+    } else if (action == 'stat') {
+      final info = await widget.api.stat(entry);
+      if (!mounted) return;
+      await showDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+                  title: Text(info.name),
+                  content: Text(
+                      '${info.sizeLabel}\n类型：${info.kind.name}\n修改：${DateTime.fromMillisecondsSinceEpoch(info.modified)}'),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: const Text('确定'))
+                  ]));
+    } else {
+      final mode = InspectorMode.values.byName(action);
+      await Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (_) =>
+              InspectorPage(entry: entry, api: widget.api, mode: mode)));
     }
   }
 
@@ -214,7 +451,7 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
 
   Widget _files(int columns) {
     if (_loading) return const Center(child: CircularProgressIndicator());
-    if (_error.isNotEmpty)
+    if (_error.isNotEmpty) {
       return Center(
           child: Padding(
               padding: const EdgeInsets.all(24),
@@ -227,11 +464,12 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
                     onPressed: _choosing ? null : _choose,
                     child: const Text('重新选择文件夹')),
               ])));
-    final rows = _entries
+    }
+    final rows = sortLocalEntries(_entries, _sort, descending: _descending)
         .where(
             (entry) => entry.name.toLowerCase().contains(_query.toLowerCase()))
         .toList();
-    if (rows.isEmpty)
+    if (rows.isEmpty) {
       return Center(
           child: Padding(
               padding: const EdgeInsets.all(24),
@@ -258,7 +496,8 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
                           icon: const Icon(Icons.add),
                           label: const Text('添加本地文件夹'))),
               ])));
-    if (!_grid)
+    }
+    if (!_grid) {
       return RefreshIndicator(
           onRefresh: _load,
           child: ListView.builder(
@@ -272,18 +511,21 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
                       maxLines: 2, overflow: TextOverflow.ellipsis),
                   subtitle:
                       Text(entry.accessible ? entry.sizeLabel : '授权已失效，点击重新选择'),
-                  trailing: entry.treeUri == null
+                  selected: _selected.contains(entry.uri),
+                  trailing: entry.treeUri == null && !_ios
                       ? null
                       : IconButton(
                           tooltip: '移除入口',
                           onPressed: () => _menu(entry),
                           icon: const Icon(Icons.more_horiz)),
                   onTap: () => _open(entry),
-                  onLongPress: entry.isDirectory || entry.treeUri != null
-                      ? () => _menu(entry)
-                      : null);
+                  onLongPress:
+                      _ios || entry.isDirectory || entry.treeUri != null
+                          ? () => _menu(entry)
+                          : null);
             },
           ));
+    }
     return LayoutBuilder(builder: (context, constraints) {
       final width = (constraints.maxWidth - 32 - 10 * (columns - 1)) / columns;
       final iconSize = (width * 0.6).clamp(30, 76).toDouble();
@@ -309,10 +551,13 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
                   child: InkWell(
                       borderRadius: BorderRadius.circular(12),
                       onTap: () => _open(entry),
-                      onLongPress: entry.isDirectory || entry.treeUri != null
-                          ? () => _menu(entry)
-                          : null,
+                      onLongPress:
+                          _ios || entry.isDirectory || entry.treeUri != null
+                              ? () => _menu(entry)
+                              : null,
                       child: Column(children: [
+                        if (_selected.contains(entry.uri))
+                          const Icon(Icons.check_circle),
                         _thumbnail(entry, iconSize),
                         const SizedBox(height: 10),
                         Text(entry.name,
@@ -343,6 +588,60 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
             title: Text(widget.directory?.name ?? '本地文件',
                 maxLines: 1, overflow: TextOverflow.ellipsis),
             actions: [
+              PopupMenuButton<LocalSort>(
+                  tooltip: '排序',
+                  initialValue: _sort,
+                  onSelected: (value) => setState(() {
+                        if (_sort == value) _descending = !_descending;
+                        _sort = value;
+                      }),
+                  itemBuilder: (_) => [
+                        for (final value in LocalSort.values)
+                          PopupMenuItem(
+                              value: value,
+                              child: Text(const [
+                                '名称',
+                                '大小',
+                                '修改时间',
+                                '类型'
+                              ][value.index]))
+                      ]),
+              if (_ios && !_root)
+                IconButton(
+                    tooltip: '新建文件夹',
+                    onPressed: _mkdir,
+                    icon: const Icon(Icons.create_new_folder)),
+              if (_ios && _root)
+                IconButton(
+                    tooltip: '导入文件（iOS 12 通过复制导入）',
+                    onPressed: () => _run(() async {
+                          await widget.api.importFile();
+                        }),
+                    icon: const Icon(Icons.file_download)),
+              if (_selected.isNotEmpty)
+                PopupMenuButton<String>(
+                    tooltip: '批量操作',
+                    onSelected: (action) {
+                      if (action == 'cancel') {
+                        setState(() => _selected.clear());
+                        return;
+                      }
+                      _batch(
+                          action,
+                          _entries
+                              .where((entry) => _selected.contains(entry.uri))
+                              .toList());
+                    },
+                    itemBuilder: (_) => [
+                          for (final item in {
+                            'copy': '复制所选',
+                            'move': '移动所选',
+                            'delete': '删除所选',
+                            'cancel': '取消选择'
+                          }.entries)
+                            PopupMenuItem(
+                                value: item.key, child: Text(item.value))
+                        ]),
               if (_root)
                 IconButton(
                     tooltip: '添加本地文件夹',
@@ -378,4 +677,33 @@ class _LocalFilesPageState extends State<LocalFilesPage> {
                   : _files(3)),
         ])),
       );
+}
+
+class _LocalNameDialog extends StatefulWidget {
+  const _LocalNameDialog({required this.title, required this.initial});
+  final String title, initial;
+  @override
+  State<_LocalNameDialog> createState() => _LocalNameDialogState();
+}
+
+class _LocalNameDialogState extends State<_LocalNameDialog> {
+  late final input = TextEditingController(text: widget.initial);
+  @override
+  void dispose() {
+    input.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+          title: Text(widget.title),
+          content: TextField(controller: input, autofocus: true),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('取消')),
+            TextButton(
+                onPressed: () => Navigator.pop(context, input.text),
+                child: const Text('确定')),
+          ]);
 }

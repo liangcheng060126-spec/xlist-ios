@@ -16,6 +16,12 @@
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
+		B645EC2B58DC344AE6CCB6B4 /* MediaAssetFactory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E092E9E8D4EC735FE82EA93 /* MediaAssetFactory.swift */; };
+		E29E9BE5C6C8C0CE13CEB124 /* VideoThumbnailBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52B98C2EBADF839B00A311F4 /* VideoThumbnailBridge.swift */; };
+		9AA7789DB1A75CB1439E1DE5 /* PictureInPictureBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D6E9456270EC1CC1D28CEE5 /* PictureInPictureBridge.swift */; };
+		88C48EAB989D85F85AFDF4C8 /* LocalFilesBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77DC877BA7BE4CE1AF955B8E /* LocalFilesBridge.swift */; };
+		5F1DD163061D9CC9F0A78F4F /* FileInspectorBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DE0A612385D5CD6A5CBE632 /* FileInspectorBridge.swift */; };
+		FC21F0654A229878FC023D19 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = BBD6A7E12B82FC3B00625EEC /* libsqlite3.tbd */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -66,6 +72,11 @@
 		BBD6A7E12B82FC3B00625EEC /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		E3CEF650EF3B7D8DD6858488 /* Pods-RunnerTests.profile.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.profile.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.profile.xcconfig"; sourceTree = "<group>"; };
 		E966A960C66ACB48069784B6 /* Pods-RunnerTests.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.debug.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.debug.xcconfig"; sourceTree = "<group>"; };
+		4E092E9E8D4EC735FE82EA93 /* MediaAssetFactory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaAssetFactory.swift; sourceTree = "<group>"; };
+		52B98C2EBADF839B00A311F4 /* VideoThumbnailBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoThumbnailBridge.swift; sourceTree = "<group>"; };
+		8D6E9456270EC1CC1D28CEE5 /* PictureInPictureBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PictureInPictureBridge.swift; sourceTree = "<group>"; };
+		77DC877BA7BE4CE1AF955B8E /* LocalFilesBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalFilesBridge.swift; sourceTree = "<group>"; };
+		5DE0A612385D5CD6A5CBE632 /* FileInspectorBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileInspectorBridge.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -81,6 +92,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				FC21F0654A229878FC023D19 /* libsqlite3.tbd in Frameworks */,
 				746CF3AECFF2498354659B00 /* Pods_Runner.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -138,6 +150,11 @@
 				1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */,
 				1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */,
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
+				5DE0A612385D5CD6A5CBE632 /* FileInspectorBridge.swift */,
+				77DC877BA7BE4CE1AF955B8E /* LocalFilesBridge.swift */,
+				8D6E9456270EC1CC1D28CEE5 /* PictureInPictureBridge.swift */,
+				52B98C2EBADF839B00A311F4 /* VideoThumbnailBridge.swift */,
+				4E092E9E8D4EC735FE82EA93 /* MediaAssetFactory.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 			);
 			path = Runner;
@@ -379,6 +396,11 @@
 			buildActionMask = 2147483647;
 			files = (
 				74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */,
+				5F1DD163061D9CC9F0A78F4F /* FileInspectorBridge.swift in Sources */,
+				88C48EAB989D85F85AFDF4C8 /* LocalFilesBridge.swift in Sources */,
+				9AA7789DB1A75CB1439E1DE5 /* PictureInPictureBridge.swift in Sources */,
+				E29E9BE5C6C8C0CE13CEB124 /* VideoThumbnailBridge.swift in Sources */,
+				B645EC2B58DC344AE6CCB6B4 /* MediaAssetFactory.swift in Sources */,
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

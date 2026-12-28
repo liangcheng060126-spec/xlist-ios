@@ -5,6 +5,43 @@ import 'package:xlist/services/diagnostic_exports.dart';
 import 'package:xlist/services/diagnostic_report.dart';
 
 void main() {
+  test('Revision 2 export excludes bookmarks SQL sessions headers and paths',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('export-privacy-r2-');
+    final service = DiagnosticExports(directory: () async => dir);
+    const secrets = [
+      'bookmark-private-base64',
+      'private_sql_table',
+      'private_column_value',
+      'pip-session-private',
+      'cache-digest-private',
+      'Bearer private-media-token',
+      '/private/Documents/secret.mp4'
+    ];
+    try {
+      final report = DiagnosticReport(probes: [], current: {
+        for (final key in [
+          'bookmark',
+          'table',
+          'value',
+          'id',
+          'cacheKey',
+          'headers',
+          'path'
+        ])
+          key: secrets
+      });
+      final file = await service.export(report, generation: service.generation);
+      expect(file, isNotNull);
+      final output = await file!.readAsString();
+      for (final secret in secrets) {
+        expect(output, isNot(contains(secret)));
+      }
+    } finally {
+      await service.clear();
+      await dir.delete(recursive: true);
+    }
+  });
   test(
       'paused export from disposed page cannot publish after another page clears',
       () async {

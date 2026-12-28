@@ -5,8 +5,26 @@ import 'dart:ui' as ui;
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xlist/helper/media_request.dart';
+import 'package:xlist/helper/driver_helper.dart';
 
 void main() {
+  test(
+      'native requests discard exact defaults and preserve provider UA overrides',
+      () {
+    final normal = MediaRequest.resolve('https://cdn.example/video',
+        serverUrl: 'https://alist.example')!;
+    expect(normal.nativeHeaders, isEmpty);
+    final baidu = MediaRequest.resolve('https://a.baidupcs.com/video',
+        serverUrl: 'https://alist.example')!;
+    expect(baidu.nativeHeaders, {'User-Agent': 'pan.baidu.com'});
+    expect(
+        DriverHelper.nativeHeaders({
+          'user-agent': DriverHelper.DEFAULT_HEADERS['User-Agent']!,
+          'accept-language': 'en-GB',
+          'Authorization': 'provider-token',
+        }),
+        {'accept-language': 'en-GB', 'Authorization': 'provider-token'});
+  });
   test('protected image endpoint serves PNG with resolved request headers',
       () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -33,8 +51,8 @@ void main() {
               headers: request.headers, responseType: ResponseType.bytes));
       expect(response.statusCode, 200);
       expect(response.data, png);
-      final codec = await ui.instantiateImageCodec(
-        Uint8List.fromList(response.data!));
+      final codec =
+          await ui.instantiateImageCodec(Uint8List.fromList(response.data!));
       final frame = await codec.getNextFrame();
       expect(frame.image.width, 1);
       expect(frame.image.height, 1);

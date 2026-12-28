@@ -216,7 +216,7 @@ class SettingPage extends GetView<SettingController> {
                         icon: Icons.connected_tv_rounded,
                         onTap: () => Get.to(() => const LanSharePage()),
                       ),
-                    if (supportsAndroidChannel(PlatformCapability.localFiles))
+                    if (supportsPlatformChannel(PlatformCapability.localFiles))
                       _buildListTile(
                         title: '本地文件',
                         icon: Icons.phone_android_rounded,

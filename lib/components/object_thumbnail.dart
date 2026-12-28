@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
 import 'package:xlist/services/runtime_diagnostics.dart';
 import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -32,8 +34,10 @@ class ObjectThumbnail extends StatelessWidget {
   Widget build(BuildContext context) {
     final user = Get.find<UserStorage>();
     final runtime = RuntimeDiagnostics.instance;
-    final memoryKey =
-        '${user.serverId.val}:$parentPath:${object.name}:${object.thumb}:$fallbackUrl';
+    final memoryKey = sha256
+        .convert(utf8.encode(
+            '${user.serverId.val}:${user.id.val}:${user.serverUrl.val}:${user.token.val}:$parentPath:${object.name}:${object.thumb}:$fallbackUrl'))
+        .toString();
     if (enabled) runtime.thumbnail(memoryKey, RuntimeEvent.thumbnail_sample);
     final request = enabled
         ? MediaRequest.resolve(object.thumb,
@@ -54,7 +58,7 @@ class ObjectThumbnail extends StatelessWidget {
             account: '${user.serverId.val}:${user.id.val}',
             provider: object.provider)
         : null;
-    final videoFallback = supportsAndroidChannel(
+    final videoFallback = supportsPlatformChannel(
                 PlatformCapability.videoThumbnails) &&
             enabled &&
             parentPath != null &&
@@ -86,7 +90,9 @@ class ObjectThumbnail extends StatelessWidget {
           fit: BoxFit.cover,
           imageBuilder: (context, provider) {
             runtime.thumbnail(memoryKey, RuntimeEvent.thumbnail_loaded);
-            return Image(image: provider, fit: BoxFit.cover);
+            return Image(
+                image: ResizeImage.resizeIfNeeded(pixels, pixels, provider),
+                fit: BoxFit.cover);
           },
           placeholder: (context, url) =>
               const Center(child: CupertinoActivityIndicator(radius: 8)),

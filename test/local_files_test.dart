@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride;
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
@@ -34,6 +36,36 @@ void main() {
   tearDown(
       () => messenger.setMockMethodCallHandler(LocalFilesApi.channel, null));
 
+  for (final name in ['archive.db', 'config.plist']) {
+    testWidgets(
+        'iOS folder $name opens as a directory rather than an inspector',
+        (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      final listed = <String>[];
+      messenger.setMockMethodCallHandler(LocalFilesApi.channel, (call) async {
+        if (call.method == 'roots') return [root];
+        if (call.method == 'list') {
+          listed.add(call.arguments['uri'] as String);
+          return listed.length == 1 ? [row(name, name, folder: true)] : [];
+        }
+        throw StateError('directory triggered inspector method ${call.method}');
+      });
+      try {
+        await tester.pumpWidget(const MaterialApp(home: LocalFilesPage()));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('手机目录'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(name));
+        await tester.pumpAndSettle();
+        expect(listed, [rootUri, row(name, name)['uri']]);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+  }
+
   test(
       'local file recognition handles MIME, extensions and opaque document URIs',
       () {
@@ -59,12 +91,14 @@ void main() {
   });
 
   test('local folders and files sort by number ignoring case', () async {
-    messenger.setMockMethodCallHandler(LocalFilesApi.channel, (call) async => [
-          row('Clip10.mp4', '1'),
-          row('10', '2', folder: true),
-          row('clip2.mp4', '3'),
-          row('2', '4', folder: true),
-        ]);
+    messenger.setMockMethodCallHandler(
+        LocalFilesApi.channel,
+        (call) async => [
+              row('Clip10.mp4', '1'),
+              row('10', '2', folder: true),
+              row('clip2.mp4', '3'),
+              row('2', '4', folder: true),
+            ]);
     final entries = await const LocalFilesApi().entries(rootUri);
     expect(entries.map((entry) => entry.name),
         ['2', '10', 'clip2.mp4', 'Clip10.mp4']);
@@ -174,9 +208,10 @@ void main() {
     var revoked = true;
     messenger.setMockMethodCallHandler(LocalFilesApi.channel, (call) async {
       if (call.method == 'list') {
-        if (revoked)
+        if (revoked) {
           throw PlatformException(
               code: 'PERMISSION', message: '文件夹授权已失效，请重新选择文件夹');
+        }
         return [row('恢复后的文件.txt', 'restored')];
       }
       throw PlatformException(code: 'unexpected');
@@ -208,5 +243,68 @@ void main() {
     expect(find.text('局域网分享文件夹'), findsOneWidget);
     expect(find.text('移除入口'), findsNothing);
     await tester.pumpWidget(const SizedBox());
+  });
+  testWidgets(
+      'iOS local file menu supports rename and inspectors without LAN sharing',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    const folder = LocalEntry(
+        uri: 'xlist-local://files/', name: '我的文件', isDirectory: true);
+    final renamed = <Map>[];
+    messenger.setMockMethodCallHandler(LocalFilesApi.channel, (call) async {
+      if (call.method == 'list') {
+        return [
+          {
+            'uri': 'xlist-local://files/item.txt',
+            'name': 'item.txt',
+            'size': 12
+          }
+        ];
+      }
+      if (call.method == 'rename') {
+        renamed.add(call.arguments as Map);
+        return null;
+      }
+      return null;
+    });
+    try {
+      await tester.pumpWidget(
+          const MaterialApp(home: LocalFilesPage(directory: folder)));
+      await tester.pumpAndSettle();
+      await tester.longPress(find.text('item.txt'));
+      await tester.pumpAndSettle();
+      expect(find.text('局域网分享文件夹'), findsNothing);
+      expect(find.text('重命名'), findsOneWidget);
+      expect(find.text('按 Hex 查看'), findsOneWidget);
+      await tester.tap(find.text('重命名'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, 'renamed.txt');
+      await tester.tap(find.text('确定'));
+      await tester.pumpAndSettle();
+      expect(renamed, hasLength(1));
+      expect(renamed.single['uri'], 'xlist-local://files/item.txt');
+      expect(renamed.single['name'], 'renamed.txt');
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox());
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  test('batch move reports MOVE_PARTIAL_SOURCE_RETAINED separately', () async {
+    const a = LocalEntry(uri: 'xlist-local://files/a.txt', name: 'a.txt');
+    const b = LocalEntry(uri: 'xlist-local://files/b.txt', name: 'b.txt');
+    const c = LocalEntry(uri: 'xlist-local://files/c.txt', name: 'c.txt');
+    final result = await LocalBatchResult.run([a, b, c], (entry) async {
+      if (entry.name == 'b.txt') {
+        throw PlatformException(code: 'MOVE_PARTIAL_SOURCE_RETAINED');
+      }
+      if (entry.name == 'c.txt') {
+        throw PlatformException(code: 'CONFLICT');
+      }
+    });
+    expect(result.succeeded.map((e) => e.name), ['a.txt']);
+    expect(result.partial.map((e) => e.name), ['b.txt']);
+    expect(result.failed.map((e) => e.name), ['c.txt']);
   });
 }

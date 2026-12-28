@@ -1,6 +1,6 @@
 # Xlist Android→iOS 映射与渐进适配大纲
 
-更新：2026-12-28。本文区分已实施的 Stage 0 基础设施与尚待云构建、真机验收的原生能力。Android 现有行为及回归测试是适配基线，不能以适配为由删除测试或跳过守卫。
+更新：2026-12-29。Revision 2 已在工作区实现，Swift 尚未通过 Xcode 编译与真机验收。本文区分已实施的 Stage 0 基础设施与尚待云构建、真机验收的原生能力。Android 现有行为及回归测试是适配基线，不能以适配为由删除测试或跳过守卫。
 
 ## 架构契约
 
@@ -10,17 +10,17 @@
 
 ### 能力映射表
 
-根目录 YAML 的 `schema_version: 1` 与 `revision: 1` 是当前契约；28 行能力逐项登记 Android/iOS 策略、Stage、通道归属、实现、降级、验证和运行期信号。每行采用标准 YAML 支持的内联 JSON mapping，便于无额外 Python 依赖校验。Dart 常量矩阵必须逐项一致；增加能力或通道必须同时修改映射、实现、验证脚本和测试。`shared` 为共享实现，`native` 为插件/宿主实现，`fallback` 为显式降级，`disabled` 为暂不开放。
+根目录 YAML 的 `schema_version: 1` 与 `revision: 2` 是当前契约；28 行能力逐项登记 Android/iOS 策略、Stage、通道归属、实现、降级、验证和运行期信号。每行采用标准 YAML 支持的内联 JSON mapping，便于无额外 Python 依赖校验。Dart 常量矩阵必须逐项一致；增加能力或通道必须同时修改映射、实现、验证脚本和测试。`shared` 为共享实现，`native` 为插件/宿主实现，`fallback` 为显式降级，`disabled` 为暂不开放。
 
-| Android 专有通道 | 能力 | iOS Stage 0 策略 |
+| 应用通道 | 能力 | iOS Revision 2 策略 |
 | --- | --- | --- |
 | `io.xlist/cache_storage` | cacheStorage | disabled：应用沙盒缓存 |
-| `io.xlist/video_thumbnail` | videoThumbnails | disabled：服务器图或图标 |
+| `io.xlist/video_thumbnail` | videoThumbnails | native：AVAssetImageGenerator，服务器图优先、失败回退图标 |
 | `io.xlist/reader_display` | readerDisplay | fallback：Flutter 阅读布局 |
 | `io.xlist/proxy` / `io.xlist/proxy_events` | proxy | disabled：直接连接 |
 | `io.xlist/disc_media` | discMedia | disabled：普通媒体可用，拒绝 ISO |
-| `io.xlist/picture_in_picture` | pictureInPicture | disabled：应用内播放 |
-| `io.xlist/local_files` | localFiles | disabled：系统选择器/沙盒 |
+| `io.xlist/picture_in_picture` | pictureInPicture | native：可见 AVPlayerLayer + 系统 PiP，不支持则恢复 Fijk |
+| `io.xlist/local_files` | localFiles | native：两个沙盒子目录、选择器授权目录与只读检查器 |
 | `io.xlist/diagnostics` | processDiagnostics | fallback：共享运行期摘要 |
 | `io.xlist/lan_share` | lanShare | disabled：系统分享 |
 | `io.xlist/server_backup` | serverBackup | fallback：临时配置文件和系统分享 |
@@ -57,7 +57,7 @@
 
 ## 自检报告 Schema 与隐私契约
 
-Schema v1 的根字段：`schema_version`、`checkedAt`、`probes`、`current`、`previous`、`samples`、`findings`。每项探针包含固定 status 和白名单 data。Markdown 与尾部 JSON 由同一个已过滤模型生成；未知为 `unknown`，无样本/缺项为 `untested`。报告仅手动复制或分享，无自动上传。
+Schema v1 的根字段：`schema_version`、`checkedAt`、`probes`、`current`、`previous`、`samples`、`adapters`、`findings`。每项探针包含固定 status 和白名单 data。Markdown 与尾部 JSON 由同一个已过滤模型生成；未知为 `unknown`，无样本/缺项为 `untested`。报告仅手动复制或分享，无自动上传。
 
 **禁止输出**：URL、裸 IP、域名、凭据、Token、密码、文件/视频/目录名、原始异常消息或堆栈、设备名、IDFV、账号 ID、服务器 ID、任务 ID。异常只能输出 `missing_plugin|platform_exception|timeout|unexpected`；不调用异常 toString 后交给报告。详细本地 DiagnosticLog 与报告分离，分享默认只分享脱敏报告。
 
@@ -92,3 +92,32 @@ iOS 设备仅允许经格式校验的 systemVersion、utsname.machine、isPhysic
 - Android 专有入口隐藏，不出现 MissingPluginException；Android 实机与全部旧回归测试继续通过。
 
 信号命名：platform_capabilities.yaml 的 signals 使用点分显示名，报告 RuntimeEvent / ProbeId 使用下划线 wire 名；将点替换为下划线即可对应（playback.first_frame → playback_first_frame）。fs_list / auth_login 是 http_complete.data.api 的 API 分类，不是独立事件。服务器聚合最多 31 个分类，溢出汇总为 scheme/address=other，仅保留 count。samples 包含 playback/thumbnail 的 count 和 available/untested 状态。
+
+## Revision 2 原生边界与降级
+
+28 项能力、11 个唯一通道保持不变。只有 videoThumbnails / pictureInPicture / localFiles 在 iOS 升为 native；MethodChannel 通过 supportsPlatformChannel 开放三项，EventChannel 仍只允许 Android。Android 宿主模拟 iOS、iOS 宿主模拟 Android、Web 和其他宿主都不能调用错平台通道。supportsAndroidNativeFeatures 保持只表示 Android 原生功能，不开放代理、光盘、LAN 或 Android cache_storage。
+
+缩略图和 PiP 共用 MediaAssetFactory。公共/签名直链原样创建 AVURLAsset；默认 User-Agent/Accept-Language 不触发自定义加载器。额外鉴权头使用 AVAssetResourceLoaderDelegate + URLSession，每次最多 256 KiB，校验 Range / 206 Content-Range、currentOffset、总长度和 UTI，跨源跳转只保留传输默认头。忽略 Range 的大响应立即取消。需要鉴权的 HLS 明确返回 AUTH_HLS_UNSUPPORTED。禁用 AVURLAssetHTTPHeaderFieldsKey，因为它不是 Apple 公开支持的 HTTP 请求头接口。
+
+缩略图 key 为严格 SHA-256 格式，480×480 上限、JPEG 0.78、最多两个在途任务，12 秒超时，约 1 秒取帧并回退 0 秒。损坏缓存重建，账号身份包含 serverId / userId / serverUrl / token，只在内存中使用摘要，绝不进入报告。列表遵循服务器图 → 备选图 → 原生抽帧 → 图标；播放器封面保留已解码成功的服务器图。关闭预览停止本地缩略图请求和采样。
+
+PiP 交接经过 preparing / starting / active / restoring；AVPlayer 的可见宿主放在 Flutter 播放区域，iOS rect 为 UIKit points，Android 继续使用物理像素。进入前暂停 Fijk，交接锁覆盖通知栏控制、切集、解码器切换和旧位置流。只有系统 didStart 才报告 active；restore 使用最新原生位置和播放状态，closed 保存进度并暂停，后台退出则等回到前台恢复。旧路由/sourceGeneration 回调失效，退出页面释放 KVO、通知、定时器、播放器与目录授权。
+
+本地文件根仅为 Documents/Files（我的文件）、Documents/Downloads（下载）及用户显式选择的目录。不能浏览整个 Documents，不能访问其他 App 私有目录。外部授权使用 minimalBookmark，书签保存在 Application Support/xlist_local_roots.json，访问通过引用计数持有 security scope；读写使用 NSFileCoordinator。路径为 rootId+相对路径编码 URI，拒绝 ..、恶意符号链接和内置根目录删除/重命名。复制/移动默认拒绝覆盖，先写临时文件，逐块验证成功再提交，移动最后删除源。iOS 12 选择文件后复制导入 Files；iOS 13 起可授权目录。iPad 分享设置 popover 来源。
+
+本轮不启用 UIFileSharingEnabled / LSSupportsOpeningDocumentsInPlace：GetStorage 的 .gs / .bak 默认在 Documents 中，可能包含服务器凭据，直接开放整个目录会泄漏。未来只有先迁移敏感存储并做兼容回收，才能重新评估。文件管理和检查器采用 clean-room 实现，仅参考功能要求，不复制 WQ Files 或其他 GPL-3.0 源码；不含越狱/沙盒逃逸/私有 API。
+
+只读检查器按需读取：readRange 单次最多 64 KiB；文本首次最多 256 KiB，支持 BOM/UTF-8 边界和 Latin1 回退；Hex 每页 4 KiB、每行 16 字节；Plist 最大 2 MiB、16 层/2000 节点并限制字符串和 Data；SQLite 用 READONLY、query_only、兼容时 trusted_schema=OFF，只列普通表并验证表名，拒绝任意 SQL，每页最多 50 行/64 列，限制单元格、总响应和执行时间，WAL 无法安全打开时提示先由原应用关闭。
+
+新增探针 thumbnail_adapter / pip_support / local_files_adapter，仅检查适配器、缓存目录或硬件支持；单探针 1.2 秒/总体 5 秒，不联网、不解码、不弹窗、不扫描外部目录、不真正启动 PiP，模拟模式零原生调用。新增事件 thumbnail_cache_hit / thumbnail_generate_attempt / thumbnail_generated / thumbnail_unsupported / thumbnail_failed / thumbnail_cancelled；pip_attempt / pip_started / pip_restored / pip_closed / pip_failed / pip_unsupported；local_root_added / local_root_removed / local_access_failed / local_list_loaded / local_mkdir / local_rename / local_copy / local_move / local_delete / local_share；inspector_text / inspector_hex / inspector_plist / inspector_sqlite。adapters 概要只含这些固定事件名和整数。书签、文件内容/路径、SQL 表名/字段值、PiP id、缓存摘要、媒体 headers 都不进入报告、导出或持久化诊断。
+
+## Revision 2 首轮 Xcode / iPhone / iPad 验收
+
+- Xcode 16.4 严格 deployment Pods 构建：Swift 5 / target 12.0、所有五个 Swift sources 和 libsqlite3.tbd 链接、arm64 iPhoneOS、无锁文件变化。
+- 三项轻探针离线运行无弹窗/解码/网络；报告 JSON、Markdown、摘要持久化和重启历史核验没有敏感样本。
+- 缩略图：短视频/旋转视频/0 秒回退、公共及百分号签名 URL、Authorization/Referer/Cookie、正确/错误 Range、跨源跳转、忽略 Range 大响应、鉴权 HLS/MKV、损坏缓存、断网/超时/取消、滚动并发、关闭预览、账号切换。
+- iPhone/iPad PiP：支持性、可见宿主、播放/暂停状态与进度、纯音频/MKV/HLS 降级、准备超时、锁屏/前后台、系统恢复/关闭、后台关闭后前台恢复、通知栏拦截、无双声、退出/旧回调、宿主旋转和 iPad 分屏。
+- 文件：两个内置根、目录授权/取消/过期/重启、iOS 12 导入提示、路径穿越/符号链接拒绝、引用计数、媒体切集/退出释放、冲突不覆盖、跨根复制移动验证、删除确认、排序和多选逐项结果、iPad 分享与预览结束释放。
+- 检查器：UTF-8 截断/BOM/Latin1、超大文本/Hex 分页、XML/binary Plist/深层/大 Data 截断、SQLite 表名引号/分页/大单元格/损坏库/WAL/执行超时，均无编辑和原始 SQL 入口。
+
+本机静态检查不能证明 Swift 能编译或原生交互正确；上述项目必须在云端 Xcode 构建和 iPhone/iPad 真机分别记录结果。

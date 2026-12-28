@@ -1,3 +1,5 @@
+import 'package:xlist/common/platform_capabilities.dart';
+import 'runtime_diagnostics.dart';
 import 'package:xlist/common/capability_channel.dart';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -90,8 +92,9 @@ class LocalEntry {
     if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'epub']
             .contains(extension) ||
         mime == 'application/pdf') return LocalFileKind.document;
-    if (['zip', 'rar', '7z', 'tar', 'gz', 'xz'].contains(extension))
+    if (['zip', 'rar', '7z', 'tar', 'gz', 'xz'].contains(extension)) {
       return LocalFileKind.archive;
+    }
     return LocalFileKind.other;
   }
 
@@ -99,8 +102,9 @@ class LocalEntry {
     if (isDirectory) return '文件夹';
     if (size < 1024) return '$size B';
     if (size < 1024 * 1024) return '${(size / 1024).toStringAsFixed(1)} KB';
-    if (size < 1024 * 1024 * 1024)
+    if (size < 1024 * 1024 * 1024) {
       return '${(size / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
     return '${(size / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
   }
 }
@@ -110,25 +114,106 @@ class LocalFilesApi {
   static const channel = CapabilityMethodChannel('io.xlist/local_files');
   Future<LocalEntry?> chooseRoot() async {
     final row = await channel.invokeMapMethod<dynamic, dynamic>('chooseRoot');
+    if (row != null) {
+      RuntimeDiagnostics.instance.record(RuntimeEvent.local_root_added);
+    }
     return row == null ? null : LocalEntry.fromMap(row);
   }
 
   Future<List<LocalEntry>> entries([String? uri]) async {
-    final rows = await channel.invokeListMethod<dynamic>(
-            uri == null ? 'roots' : 'list',
-            uri == null ? null : {'uri': uri}) ??
-        [];
-    final entries = rows.map((row) => LocalEntry.fromMap(row as Map)).toList();
-    entries.sort((a, b) {
-      if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
-      final order = compareNatural(a.name.toLowerCase(), b.name.toLowerCase());
-      return order == 0 ? a.name.compareTo(b.name) : order;
-    });
-    return entries;
+    try {
+      final rows = await channel.invokeListMethod<dynamic>(
+              uri == null ? 'roots' : 'list',
+              uri == null ? null : {'uri': uri}) ??
+          [];
+      final entries =
+          rows.map((row) => LocalEntry.fromMap(row as Map)).toList();
+      entries.sort((a, b) {
+        if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
+        final order =
+            compareNatural(a.name.toLowerCase(), b.name.toLowerCase());
+        return order == 0 ? a.name.compareTo(b.name) : order;
+      });
+      RuntimeDiagnostics.instance.record(RuntimeEvent.local_list_loaded);
+      return entries;
+    } catch (_) {
+      RuntimeDiagnostics.instance.record(RuntimeEvent.local_access_failed);
+      rethrow;
+    }
   }
 
-  Future<void> removeRoot(LocalEntry entry) =>
-      channel.invokeMethod<void>('removeRoot', {'treeUri': entry.treeUri});
+  Future<void> removeRoot(LocalEntry entry) async {
+    await channel.invokeMethod<void>('removeRoot', {'treeUri': entry.treeUri});
+    RuntimeDiagnostics.instance.record(RuntimeEvent.local_root_removed);
+  }
+
+  bool get ios => supportsIosChannel(PlatformCapability.localFiles);
+  Future<T?> _ios<T>(String method, Map<String, Object?> args) async {
+    if (!ios) throw UnsupportedError('此功能仅适用于 iOS 本地文件');
+    try {
+      return await channel.invokeMethod<T>(method, args);
+    } catch (_) {
+      RuntimeDiagnostics.instance.record(RuntimeEvent.local_access_failed);
+      rethrow;
+    }
+  }
+
+  Future<LocalEntry?> importFile() async {
+    final row = await _ios<Map>('importFile', {});
+    return row == null ? null : LocalEntry.fromMap(row);
+  }
+
+  Future<void> _operation(String method, LocalEntry entry, RuntimeEvent event,
+      [Map<String, Object?> extra = const {}]) async {
+    await _ios<Object?>(method, {'uri': entry.uri, ...extra});
+    RuntimeDiagnostics.instance.record(event);
+  }
+
+  Future<void> mkdir(LocalEntry parent, String name) =>
+      _operation('mkdir', parent, RuntimeEvent.local_mkdir, {'name': name});
+  Future<void> rename(LocalEntry entry, String name) =>
+      _operation('rename', entry, RuntimeEvent.local_rename, {'name': name});
+  Future<void> copy(LocalEntry entry, LocalEntry destination) => _operation(
+      'copy',
+      entry,
+      RuntimeEvent.local_copy,
+      {'destinationUri': destination.uri});
+  Future<void> move(LocalEntry entry, LocalEntry destination) => _operation(
+      'move',
+      entry,
+      RuntimeEvent.local_move,
+      {'destinationUri': destination.uri});
+  Future<void> delete(LocalEntry entry) =>
+      _operation('delete', entry, RuntimeEvent.local_delete);
+  Future<void> share(LocalEntry entry) =>
+      _operation('share', entry, RuntimeEvent.local_share);
+  Future<LocalEntry> stat(LocalEntry entry) async =>
+      LocalEntry.fromMap((await _ios<Map>('stat', {'uri': entry.uri}))!);
+  Future<Map> readRange(LocalEntry entry,
+          {int offset = 0, int length = 4096}) async =>
+      (await _ios<Map>('readRange',
+          {'uri': entry.uri, 'offset': offset, 'length': length}))!;
+  Future<Map> plist(LocalEntry entry) async =>
+      (await _ios<Map>('plist', {'uri': entry.uri}))!;
+  Future<Map> sqliteTables(LocalEntry entry) async =>
+      (await _ios<Map>('sqliteTables', {'uri': entry.uri}))!;
+  Future<Map> sqliteRows(LocalEntry entry, String table,
+          {int offset = 0, int limit = 50}) async =>
+      (await _ios<Map>('sqliteRows', {
+        'uri': entry.uri,
+        'table': table,
+        'offset': offset,
+        'limit': limit
+      }))!;
+  Future<LocalMediaLease> acquireMedia(String uri) async {
+    final row = (await _ios<Map>('resolveMedia', {'uri': uri}))!;
+    return LocalMediaLease(row['url'] as String, row['accessToken'] as String,
+        (token) => releaseMedia(token));
+  }
+
+  Future<void> releaseMedia(String token) =>
+      _ios<void>('releaseMedia', {'accessToken': token});
+
   Future<void> open(LocalEntry entry) =>
       channel.invokeMethod<void>('open', {'uri': entry.uri});
   Future<Uint8List> image(LocalEntry entry,
@@ -144,5 +229,71 @@ class LocalFilesApi {
     return utf8
         .decode(bytes, allowMalformed: true)
         .replaceFirst(RegExp(r'^\uFEFF'), '');
+  }
+}
+
+/// A single owner releases once even when route disposal races source replacement.
+class LocalMediaLease {
+  LocalMediaLease(this.url, this.token, this._release);
+  final String url, token;
+  final Future<void> Function(String) _release;
+  Future<void>? _released;
+  Future<void> release() => _released ??= _release(token);
+}
+
+enum LocalSort { name, size, modified, type }
+
+List<LocalEntry> sortLocalEntries(Iterable<LocalEntry> entries, LocalSort sort,
+    {bool descending = false}) {
+  final result = entries.toList();
+  result.sort((a, b) {
+    if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
+    int order;
+    switch (sort) {
+      case LocalSort.name:
+        order = compareNatural(a.name.toLowerCase(), b.name.toLowerCase());
+        break;
+      case LocalSort.size:
+        order = a.size.compareTo(b.size);
+        break;
+      case LocalSort.modified:
+        order = a.modified.compareTo(b.modified);
+        break;
+      case LocalSort.type:
+        order = a.kind.index.compareTo(b.kind.index);
+        break;
+    }
+    final tie = order == 0 ? a.name.compareTo(b.name) : order;
+    return descending ? -tie : tie;
+  });
+  return result;
+}
+
+class LocalBatchResult {
+  const LocalBatchResult(this.succeeded, this.failed,
+      {this.partial = const []});
+  final List<LocalEntry> succeeded, failed, partial;
+  static Future<LocalBatchResult> run(Iterable<LocalEntry> entries,
+      Future<void> Function(LocalEntry) action) async {
+    final succeeded = <LocalEntry>[],
+        failed = <LocalEntry>[],
+        partial = <LocalEntry>[];
+    for (final entry in entries) {
+      try {
+        await action(entry);
+        succeeded.add(entry);
+      } on PlatformException catch (error) {
+        if (error.code == 'MOVE_PARTIAL_SOURCE_RETAINED') {
+          partial.add(entry);
+        } else {
+          failed.add(entry);
+        }
+      } catch (_) {
+        failed.add(entry);
+      }
+    }
+    return LocalBatchResult(List.unmodifiable(succeeded),
+        List.unmodifiable(failed),
+        partial: List.unmodifiable(partial));
   }
 }

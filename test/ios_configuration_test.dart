@@ -2,6 +2,33 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('iOS 12 API gate requires the matching lexical availability scope',
+      () async {
+    final result = await Process.run('python', [
+      '-c',
+      r'''
+import importlib.util
+spec = importlib.util.spec_from_file_location('check', 'scripts/verify-ios-config.py')
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+safe = 'if #available(iOS 13.0, *) { return response.value(forHTTPHeaderField: name) }'
+m.check_ios12_apis(safe, 'safe.swift')
+for bad in [
+    'return response.value(forHTTPHeaderField: name)',
+    safe + '\nresponse.value(forHTTPHeaderField: name)',
+    'if #available(iOS 13.0, *) {} else { response.value(forHTTPHeaderField: name) }',
+    'if #available(iOS 13.0, *) { AVURLAssetHTTPUserAgentKey }',
+    'UIApplication.shared.connectedScenes',
+]:
+    try: m.check_ios12_apis(bad, 'bad.swift')
+    except ValueError: pass
+    else: raise SystemExit('unguarded API was accepted: ' + bad)
+print('PASS')
+'''
+    ]);
+    expect(result.exitCode, 0, reason: '${result.stdout} ${result.stderr}');
+    expect(result.stdout, contains('PASS'));
+  });
   for (final entry in <String, String>{
     'codemagic.yaml':
         "lambda s: s.replace('cocoapods: 1.17.0', 'cocoapods: default')",

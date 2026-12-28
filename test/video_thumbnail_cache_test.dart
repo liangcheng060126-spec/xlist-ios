@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/services.dart';
@@ -20,6 +22,133 @@ void main() {
   });
   MediaRequest request() => MediaRequest.resolve('/video.mp4?sign=a%2Bb',
       serverUrl: 'https://alist.example', token: 'secret')!;
+
+  test(
+      'local consumers share work; only the last release cancels native generation',
+      () async {
+    final started = Completer<void>(), frame = Completer<String?>();
+    var cancels = 0, generates = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'cancel') {
+        cancels++;
+        if (!frame.isCompleted) frame.complete(null);
+        return null;
+      }
+      generates++;
+      started.complete();
+      return frame.future;
+    });
+    final cache = VideoThumbnailCache(channel: channel);
+    LocalThumbnailRequest consumer() => cache.requestLocal(
+        uri: 'xlist-local://files/movie',
+        name: 'movie.mp4',
+        size: 1,
+        modified: 1);
+    final first = consumer(), second = consumer();
+    await started.future;
+    first.cancel();
+    expect(cancels, 0);
+    second.cancel();
+    await Future.wait([first.future, second.future]);
+    expect(cancels, 1);
+    expect(generates, 1);
+    second.cancel();
+    expect(cancels, 1);
+  });
+
+  test(
+      'cancel before cache lookup finishes does not cancel a replacement generation',
+      () async {
+    final directoryGate = Completer<String>();
+    var generates = 0, cancels = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cacheDirectory') return directoryGate.future;
+      if (call.method == 'cancel') {
+        cancels++;
+        return null;
+      }
+      generates++;
+      return null;
+    });
+    final cache = VideoThumbnailCache(channel: channel);
+    LocalThumbnailRequest consumer() => cache.requestLocal(
+        uri: 'xlist-local://files/movie',
+        name: 'movie.mp4',
+        size: 1,
+        modified: 1);
+    final old = consumer();
+    old.cancel();
+    final replacement = consumer();
+    directoryGate.complete(directory.path);
+    await Future.wait([old.future, replacement.future]);
+    expect(generates, 1);
+    expect(cancels, 0);
+    replacement.cancel();
+  });
+
+  test('cancelled queued local work leaves capacity for the next request',
+      () async {
+    final started = Completer<void>(), frame = Completer<String?>();
+    final sources = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'cancel') {
+        if (!frame.isCompleted) frame.complete(null);
+        return null;
+      }
+      sources.add(call.arguments['url'] as String);
+      if (sources.length == 1) {
+        started.complete();
+        return frame.future;
+      }
+      return null;
+    });
+    final cache =
+        VideoThumbnailCache(channel: channel, concurrency: 1, maxPending: 2);
+    LocalThumbnailRequest consumer(String name) => cache.requestLocal(
+        uri: 'xlist-local://files/$name',
+        name: '$name.mp4',
+        size: 1,
+        modified: 1);
+    final first = consumer('first');
+    await started.future;
+    final cancelled = consumer('cancelled');
+    cancelled.cancel();
+    await cancelled.future;
+    final next = consumer('next');
+    frame.complete(null);
+    await Future.wait([first.future, next.future]);
+    expect(sources, ['xlist-local://files/first', 'xlist-local://files/next']);
+    first.cancel();
+    next.cancel();
+  });
+
+  test('iOS thumbnails preserve Baidu UA while omitting exact defaults',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final headers = <Map>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cacheDirectory') return directory.path;
+      headers.add(call.arguments['headers'] as Map);
+      return null;
+    });
+    try {
+      final cache = VideoThumbnailCache(channel: channel);
+      for (final host in ['cdn.example', 'a.baidupcs.com']) {
+        await cache.load(
+            host,
+            () async => MediaRequest.resolve('https://$host/video',
+                serverUrl: 'https://alist.example'));
+      }
+      expect(headers, [
+        {},
+        {'User-Agent': 'pan.baidu.com'}
+      ]);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
 
   test('shared directory cache is used before starting a video decoder',
       () async {
@@ -162,6 +291,67 @@ void main() {
         await cache.forLocal(
             uri: 'https://server/a.avi', name: 'a.avi', size: 1, modified: 0),
         isNull);
+    expect(calls, 2);
+  });
+  test('iOS regenerates a damaged cache without Android storage channel calls',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    var generations = 0, storage = 0;
+    messenger.setMockMethodCallHandler(VideoThumbnailCache.storageChannel,
+        (_) async {
+      storage++;
+      return null;
+    });
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cacheDirectory') return directory.path;
+      generations++;
+      final path = '${directory.path}/${call.arguments['key']}.jpg';
+      await File(path).writeAsBytes(generations == 1
+          ? [1, 2, 3]
+          : base64Decode(
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG1kAAAAASUVORK5CYII='));
+      return path;
+    });
+    try {
+      final cache = VideoThumbnailCache(channel: channel);
+      final first = await cache.forLocal(
+          uri: 'xlist-local://files/a.mp4',
+          name: 'a.mp4',
+          size: 1,
+          modified: 1);
+      expect(first, isNotNull);
+      await cache.forLocal(
+          uri: 'xlist-local://files/a.mp4',
+          name: 'a.mp4',
+          size: 1,
+          modified: 1);
+      expect(generations, 2);
+      expect(storage, 0);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(
+          VideoThumbnailCache.storageChannel, null);
+    }
+  });
+  test('queue saturation can be retried after an in-flight task completes',
+      () async {
+    final gate = Completer<void>(), started = Completer<void>();
+    var calls = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cacheDirectory') return directory.path;
+      calls++;
+      if (!started.isCompleted) started.complete();
+      await gate.future;
+      return null;
+    });
+    final cache =
+        VideoThumbnailCache(channel: channel, maxPending: 1, concurrency: 1);
+    final first = cache.load('first', () async => request());
+    await started.future;
+    expect(await cache.load('retry', () async => request()), isNull);
+    gate.complete();
+    await first;
+    await cache.load('retry', () async => request());
     expect(calls, 2);
   });
 }

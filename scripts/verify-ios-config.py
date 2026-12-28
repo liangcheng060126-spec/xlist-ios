@@ -19,7 +19,7 @@ def require(condition, message):
 def check():
     source = read('platform_capabilities.yaml')
     require(re.search(r'^schema_version: 1$', source, re.M), 'Capability schema must be 1')
-    require(re.search(r'^revision: 1$', source, re.M), 'Capability revision must be 1')
+    require(re.search(r'^revision: 2$', source, re.M), 'Capability revision must be 2')
     entries = [json.loads(line.strip()[2:]) for line in source.splitlines() if line.strip().startswith('- {')]
     dart = read('lib/common/platform_capabilities.dart')
     pattern = (r'PlatformCapability\.(\w+):\s*CapabilityStrategy\(\s*'
@@ -27,6 +27,8 @@ def check():
     matrix = {name: (android, ios, int(stage), re.findall(r"'([^']+)'", channels))
               for name, android, ios, stage, channels in re.findall(pattern, dart)}
     require(len(matrix) == len(entries) == 28, 'Expected 28 capabilities with unique IDs')
+    require('const capabilityRevision = 2;' in dart, 'Dart capability revision must be 2')
+    require({e['id'] for e in entries if e['ios'] == 'native' and e['channels']} == {'videoThumbnails', 'pictureInPicture', 'localFiles'}, 'Unexpected native iOS channel owner')
     channels = []
     for entry in entries:
         name = entry['id']
@@ -57,6 +59,8 @@ def check():
     plist = plistlib.loads((ROOT/'ios/Runner/Info.plist').read_bytes())
     for key in ['NSLocalNetworkUsageDescription', 'NSPhotoLibraryAddUsageDescription', 'NSPhotoLibraryUsageDescription', 'NSCameraUsageDescription']:
         require(isinstance(plist.get(key), str) and plist[key].strip(), f'Missing permission explanation: {key}')
+    require(not plist.get('UIFileSharingEnabled') and not plist.get('LSSupportsOpeningDocumentsInPlace'), 'Credential-bearing Documents must not be exposed')
+    check_swift()
     delegate = read('ios/Runner/AppDelegate.swift')
     require('@main' in delegate and 'FlutterDownloaderPlugin.setPluginRegistrantCallback' in delegate and 'FlutterDownloaderPlugin.register' in delegate, 'AppDelegate registration differs')
     shell = (ROOT/'scripts/verify-ios-pods.sh').read_bytes()
@@ -71,9 +75,87 @@ def check():
     require(all(x in codemagic for x in ['events: [push]', "pattern: 'release/*'", 'cancel_previous_builds: true', 'changeset:', "'platform_capabilities.yaml'", "'scripts/verify-ios-pods.sh'"]), 'Codemagic trigger/changeset incomplete')
     print('PASS: capability matrix, 11 channels, Pod checksum, iOS configuration and strict CI')
 
+def check_ios12_apis(text, name):
+    # Track lexical availability scopes, rather than accepting an unrelated guard
+    # elsewhere in a file. Strings/comments retain newlines for useful errors.
+    clean = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/',
+                   lambda match: '\n' * match[0].count('\n'), text, flags=re.S)
+    apis = [
+        (r'\.value\s*\(\s*forHTTPHeaderField\s*:', 13),
+        (r'\b(?:UIScene|UIWindowScene|UISceneSession)\b|\.(?:connectedScenes|windowScene|isModalInPresentation)\b', 13),
+        (r'\.withTintColor\s*\(|UIImage\s*\(\s*systemName\s*:', 13),
+        (r'\bAVURLAssetHTTPUserAgentKey\b', 16),
+        (r'\bUTType\b|forOpeningContentTypes\s*:', 14),
+        (r'\.read\s*\(\s*upToCount\s*:', 14), # introduced in 13.4: conservatively require 14
+        (r'\.readToEnd\s*\(\s*\)|\.write\s*\(\s*contentsOf\s*:', 14),
+        (r'\.seek\s*\(\s*toOffset\s*:', 13),
+        (r'UIColor\.(?:systemBackground|secondarySystemBackground|label|secondaryLabel)\b', 13),
+        (r'\.seekToEnd\s*\(\s*\)|\.offset\s*\(\s*\)', 13),
+    ]
+    scopes = [12]
+    position = 0
+    for token in re.finditer(r'#available\s*\(\s*iOS\s+(\d+)(?:\.\d+)*\s*,\s*\*\s*\)\s*\{|[{}]', clean):
+        segment = clean[position:token.start()]
+        for pattern, minimum in apis:
+            require(not re.search(pattern, segment) or max(scopes) >= minimum,
+                    f'Unguarded iOS {minimum}+ API in {name}: {pattern}')
+        if token[0].startswith('#available'):
+            scopes.append(max(scopes[-1], int(token[1])))
+        elif token[0] == '{':
+            scopes.append(scopes[-1])
+        elif len(scopes) > 1:
+            scopes.pop()
+        position = token.end()
+    for pattern, minimum in apis:
+        require(not re.search(pattern, clean[position:]) or max(scopes) >= minimum,
+                f'Unguarded iOS {minimum}+ API in {name}: {pattern}')
+
+def check_swift():
+    project = read('ios/Runner.xcodeproj/project.pbxproj')
+    objects = re.findall(r'^\t\t([A-F0-9]{24}) /\*.*?\*/ = \{', project, re.M)
+    require(len(objects) == len(set(objects)), 'Duplicate PBX object UUID')
+    def section(kind):
+        return project.split(f'/* Begin {kind} section */')[1].split(f'/* End {kind} section */')[0]
+    refs, builds = section('PBXFileReference'), section('PBXBuildFile')
+    groups, sources = section('PBXGroup'), section('PBXSourcesBuildPhase')
+    runner_group = re.search(r'97C146F01CF9000F007C117D /\* Runner \*/ = \{(.*?)\n\t\t\};', groups, re.S)[1]
+    runner_sources = re.search(r'97C146EA1CF9000F007C117D /\* Sources \*/ = \{(.*?)\n\t\t\};', sources, re.S)[1]
+    for file in sorted((ROOT/'ios/Runner').glob('*.swift')):
+        name = re.escape(file.name)
+        references = re.findall(r'([A-F0-9]{24}) /\* '+name+r' \*/ = \{isa = PBXFileReference;', refs)
+        require(len(references) == 1, f'Expected one file reference: {file.name}')
+        ref = references[0]
+        build_ids = re.findall(r'([A-F0-9]{24}) /\* '+name+r' in Sources \*/ = \{isa = PBXBuildFile; fileRef = '+ref, builds)
+        require(len(build_ids) == 1, f'Expected one build reference: {file.name}')
+        require(len(re.findall(ref+r' /\* '+name+r' \*/,', runner_group)) == 1, f'Runner group registration: {file.name}')
+        require(len(re.findall(build_ids[0]+r' /\* '+name+r' in Sources \*/,', runner_sources)) == 1, f'Runner sources registration: {file.name}')
+        text = file.read_text(encoding='utf-8-sig')
+        check_ios12_apis(text, file.name)
+        require(not re.search(r'\bFileHandle\s*\(|\.readData\s*\(', text), f'Exception-unsafe file reading: {file.name}')
+        require('AVURLAsset'+'HTTPHeaderFieldsKey' not in text, f'Unsupported header API: {file.name}')
+        # Lex strings/comments before balancing. Escaped quotes and Swift interpolation
+        # are inside strings, so their delimiters do not affect the outer grammar.
+        tokens = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', '', text, flags=re.S)
+        stack = []
+        pairs = {')':'(', ']':'[', '}':'{'}
+        for token in tokens:
+            if token in '([{': stack.append(token)
+            elif token in ')]}':
+                require(stack and stack.pop() == pairs[token], f'Unbalanced Swift delimiters: {file.name}')
+        require(not stack, f'Unclosed Swift delimiters: {file.name}')
+    frameworks = section('PBXFrameworksBuildPhase')
+    runner_frameworks = re.search(r'97C146EB1CF9000F007C117D /\* Frameworks \*/ = \{(.*?)\n\t\t\};', frameworks, re.S)[1]
+    sqlite = re.findall(r'([A-F0-9]{24}) /\* libsqlite3.tbd in Frameworks \*/ = \{isa = PBXBuildFile; fileRef = BBD6A7E12B82FC3B00625EEC', builds)
+    require(len(sqlite) == 1 and runner_frameworks.count(sqlite[0]) == 1, 'SQLite must be linked in Runner Frameworks')
+    targets = re.findall(r'IPHONEOS_DEPLOYMENT_TARGET = ([^;]+);', project)
+    require(targets and set(targets) == {'12.0'}, 'iOS target must stay 12.0')
+    plist = plistlib.loads((ROOT/'ios/Runner/Info.plist').read_bytes())
+    require(not plist.get('UIFileSharingEnabled') and not plist.get('LSSupportsOpeningDocumentsInPlace'), 'Documents sharing is deferred')
+    print('PASS: Swift/PBX registration, SQLite linking, iOS 12 API compatibility, safe I/O, privacy and delimiters')
+
 if __name__ == '__main__':
     try:
-        check()
+        check_swift() if '--swift-only' in sys.argv else check()
     except (ValueError, KeyError, json.JSONDecodeError) as error:
         print(f'FAIL: {error}', file=sys.stderr)
         sys.exit(1)

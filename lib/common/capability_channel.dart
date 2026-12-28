@@ -2,9 +2,12 @@ import 'package:flutter/services.dart';
 import 'platform_capabilities.dart';
 import 'package:xlist/services/runtime_diagnostics.dart';
 
-bool _allowed(String name) {
+bool _allowed(String name, {bool events = false}) {
   final capability = capabilityForChannel(name);
-  final allowed = capability != null && supportsAndroidChannel(capability);
+  final allowed = capability != null &&
+      (events
+          ? supportsAndroidChannel(capability)
+          : supportsPlatformChannel(capability));
   if (!allowed) {
     RuntimeDiagnostics.instance.record(capability != null &&
             capabilityPolicy(capability) == CapabilityPolicy.fallback
@@ -27,7 +30,8 @@ class CapabilityMethodChannel extends MethodChannel {
 class CapabilityEventChannel extends EventChannel {
   const CapabilityEventChannel(super.name);
   @override
-  Stream<dynamic> receiveBroadcastStream([dynamic arguments]) => _allowed(name)
-      ? super.receiveBroadcastStream(arguments)
-      : const Stream.empty();
+  Stream<dynamic> receiveBroadcastStream([dynamic arguments]) =>
+      _allowed(name, events: true)
+          ? super.receiveBroadcastStream(arguments)
+          : const Stream.empty();
 }

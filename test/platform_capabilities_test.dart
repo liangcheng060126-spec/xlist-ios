@@ -60,6 +60,34 @@ void main() {
     }
     expect(found, channels.toSet());
   });
+  test('host/profile cross product gates platform channels', () {
+    for (final host in TargetPlatform.values) {
+      debugDefaultTargetPlatformOverride = host;
+      final names = capabilityMatrix.entries
+          .where((e) => supportsPlatformChannel(e.key))
+          .expand((e) => e.value.channels)
+          .toSet();
+      final profile = resolveCapabilityProfile(host, requestedCapabilityProfile,
+          release: false);
+      final expected =
+          host == TargetPlatform.android && profile == CapabilityProfile.android
+              ? capabilityMatrix.values.expand((e) => e.channels).toSet()
+              : host == TargetPlatform.iOS && profile == CapabilityProfile.ios
+                  ? {
+                      'io.xlist/video_thumbnail',
+                      'io.xlist/picture_in_picture',
+                      'io.xlist/local_files'
+                    }
+                  : <String>{};
+      expect(names, expected, reason: '$host / $profile');
+      if (host != TargetPlatform.android ||
+          profile != CapabilityProfile.android) {
+        expect(supportsAndroidChannel(PlatformCapability.proxy), isFalse);
+        expect(
+            supportsAndroidChannel(PlatformCapability.cacheStorage), isFalse);
+      }
+    }
+  });
   test('release always uses host and never accepts a simulated override', () {
     expect(
         resolveCapabilityProfile(TargetPlatform.android, 'ios', release: true),
@@ -73,12 +101,17 @@ void main() {
     expect(resolveCapabilityProfile(TargetPlatform.iOS, 'auto', release: false),
         CapabilityProfile.ios);
   });
-  test('iOS profile performs zero Android MethodChannel or EventChannel calls',
+  test(
+      'iOS permits exactly three native MethodChannels; simulated profile permits none',
       () async {
     debugDefaultTargetPlatformOverride = requestedCapabilityProfile == 'ios'
         ? TargetPlatform.android
         : TargetPlatform.iOS;
-    expect(capabilityProfile, CapabilityProfile.ios);
+    expect(
+        capabilityProfile,
+        requestedCapabilityProfile == 'android'
+            ? CapabilityProfile.android
+            : CapabilityProfile.ios);
     if (requestedCapabilityProfile == 'ios') {
       expect(hostPlatform, TargetPlatform.android);
       expect(simulated, isTrue);
@@ -86,10 +119,12 @@ void main() {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     var calls = 0;
+    final called = <String>{};
     final channels = capabilityMatrix.values.expand((e) => e.channels);
     for (final name in channels) {
       messenger.setMockMethodCallHandler(MethodChannel(name), (_) async {
         calls++;
+        called.add(name);
         return null;
       });
       expect(await CapabilityMethodChannel(name).invokeMethod('probe'), isNull);
@@ -102,9 +137,19 @@ void main() {
           isEmpty);
       messenger.setMockMethodCallHandler(MethodChannel(name), null);
     }
-    expect(calls, 0);
+    expect(calls, simulated ? 0 : 9);
+    expect(
+        called,
+        simulated
+            ? <String>{}
+            : {
+                'io.xlist/video_thumbnail',
+                'io.xlist/picture_in_picture',
+                'io.xlist/local_files'
+              });
     expect(supportsAndroidChannel(PlatformCapability.proxy), isFalse);
-    expect(supportsCapability(PlatformCapability.discMedia), isFalse);
+    expect(supportsCapability(PlatformCapability.discMedia),
+        capabilityProfile == CapabilityProfile.android);
     expect(supportsCapability(PlatformCapability.videoPlayback), isTrue);
   });
 }

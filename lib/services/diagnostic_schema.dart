@@ -16,6 +16,9 @@ FailureKind classifyFailure(Object error) => error is MissingPluginException
             : FailureKind.unexpected;
 
 enum ProbeId {
+  thumbnail_adapter,
+  pip_support,
+  local_files_adapter,
   app_build,
   platform_identity,
   capabilities_snapshot,
@@ -35,6 +38,33 @@ enum ProbeId {
 enum ProbeStatus { passed, degraded, failed, unknown, untested }
 
 enum RuntimeEvent {
+  thumbnail_cache_hit,
+  thumbnail_generate_attempt,
+  thumbnail_generated,
+  thumbnail_unsupported,
+  thumbnail_failed,
+  thumbnail_cancelled,
+  pip_attempt,
+  pip_started,
+  pip_restored,
+  pip_closed,
+  pip_failed,
+  pip_unsupported,
+  local_root_added,
+  local_root_removed,
+  local_access_failed,
+  local_list_loaded,
+  local_mkdir,
+  local_rename,
+  local_copy,
+  local_move,
+  local_delete,
+  local_share,
+  inspector_text,
+  inspector_hex,
+  inspector_plist,
+  inspector_sqlite,
+
   app_ready,
   app_core_failed,
   global_exception,
