@@ -1,8 +1,8 @@
+import 'package:xlist/helper/diagnostic_share.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:xlist/services/lan_share_service.dart';
 
@@ -253,7 +253,7 @@ class _LanSharePageState extends State<LanSharePage>
                                           label: const Text('复制链接')),
                                       TextButton.icon(
                                           onPressed: () => _run(() async {
-                                                await Share.share(url,
+                                                await DiagnosticShare.share(url,
                                                     subject:
                                                         controller.title.value);
                                               }),

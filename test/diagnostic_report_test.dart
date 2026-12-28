@@ -1,0 +1,237 @@
+import 'dart:convert';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:xlist/services/diagnostic_report.dart';
+import 'package:xlist/services/runtime_diagnostics.dart';
+
+void main() {
+  test('Markdown embeds JSON from the identical whitelist model', () {
+    final report = DiagnosticReport(
+        probes: [ProbeResult(ProbeId.database_ready, ProbeStatus.passed)],
+        checkedAt: DateTime.utc(2026, 12, 28));
+    final json =
+        report.toMarkdown().split('```json\n').last.split('\n```').first;
+    expect(jsonDecode(json), report.toJson());
+    expect(report.status(ProbeId.device_info_ready), ProbeStatus.untested);
+    expect(((report.toJson()['samples'] as Map)['playback'] as Map)['status'],
+        'untested');
+    expect(((report.toJson()['samples'] as Map)['thumbnail'] as Map)['status'],
+        'untested');
+    expect(report.findings.any((f) => f.severity == FindingSeverity.pending),
+        isTrue);
+  });
+  test('deterministic findings include P0 P1 P2 P3 and pending', () {
+    final report = DiagnosticReport(probes: [
+      ProbeResult(ProbeId.database_ready, ProbeStatus.failed),
+      ProbeResult(ProbeId.storage_temporary, ProbeStatus.failed),
+      ProbeResult(ProbeId.download_init, ProbeStatus.degraded),
+    ], current: {
+      'counters': {
+        'app_core_failed': 1,
+        'playback_attempt': 5,
+        'playback_failed': 1,
+        'notification_init_fallback': 1,
+        'thumbnail_sample': 20,
+        'thumbnail_resolvable': 9,
+      }
+    });
+    expect(report.findings.map((f) => f.severity).toSet(),
+        FindingSeverity.values.toSet());
+    expect(report.findings.map((f) => f.code),
+        contains(FindingCode.playbackFailures));
+    expect(report.findings.map((f) => f.code),
+        contains(FindingCode.thumbnailCoverage));
+  });
+  test('ratio findings respect playback >=5 and thumbnail >=20', () {
+    for (final pair in [
+      [4, 19],
+      [0, 0]
+    ]) {
+      final report = DiagnosticReport(probes: [], current: {
+        'counters': {
+          'playback_attempt': pair[0],
+          'playback_failed': pair[0],
+          'thumbnail_sample': pair[1],
+          'thumbnail_resolvable': 0,
+        }
+      });
+      expect(report.findings.map((f) => f.code),
+          isNot(contains(FindingCode.playbackFailures)));
+      expect(report.findings.map((f) => f.code),
+          isNot(contains(FindingCode.thumbnailCoverage)));
+    }
+    final cancelled = DiagnosticReport(probes: [], current: {
+      'counters': {
+        'playback_attempt': 5,
+        'playback_failed': 1,
+        'playback_cancelled': 1,
+      }
+    });
+    expect(cancelled.findings.map((f) => f.code),
+        isNot(contains(FindingCode.playbackFailures)));
+  });
+  const attacks = [
+    '中文私人影片.mp4',
+    '192.168.17.29',
+    '2001:db8:abcd::42',
+    r'\\private-host\私人目录\secret.txt',
+    'file:///private/秘密文件.txt',
+    'content://media/private/8231',
+    'https://alice:pass123@private.example/path',
+    'https://private.example/movie?token=secret123&signature=abcXYZ',
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcml2YXRlIn0.signature',
+    'Exception(PlatformException(code, 嵌套异常内容, StackTrace /private/app/main.dart:42))',
+    'PRIVATE\nInjected: secret\r\nMore secrets',
+    'device-name-private',
+    'IDFV-A1B2C3',
+    'account-private-123',
+    'server-private-234',
+    'task-private-345',
+  ];
+  for (var i = 0; i < attacks.length; i++) {
+    test('privacy adversarial payload $i is rejected at every export boundary',
+        () {
+      final attack = attacks[i];
+      final injected = <String, Object?>{
+        for (final key in [
+          'version',
+          'build',
+          'gitRevision',
+          'buildChannel',
+          'systemVersion',
+          'machine',
+          'hostPlatform',
+          'capabilityProfile',
+          'deviceClass',
+          'mode',
+          'state',
+          'failure',
+          'status',
+          'api',
+          'stage',
+          'address',
+          'scheme',
+          'checkedAt'
+        ])
+          key: attack,
+        'url': attack,
+        'message': attack,
+        'stack': attack,
+        'deviceName': attack,
+        'events': [
+          {
+            'event': attack,
+            'data': {'status': attack, 'message': attack}
+          }
+        ],
+        'current': {
+          'previous': {
+            'data': {'failure': attack, 'url': attack}
+          }
+        },
+        'capabilities': {attack: attack},
+      };
+      final report = DiagnosticReport(probes: [
+        ProbeResult(ProbeId.app_build, ProbeStatus.failed, injected)
+      ], current: injected, previous: injected);
+      final text = report.toMarkdown();
+      expect(text, isNot(contains(attack)));
+      expect(jsonEncode(report.toJson()), isNot(contains(attack)));
+      for (final fragment in [
+        'private.example',
+        'alice',
+        'pass123',
+        'secret123',
+        '中文私人影片',
+        '私人目录',
+        '秘密文件',
+        '嵌套异常内容',
+        'PRIVATE',
+        'IDFV-A1B2C3',
+        '192.168.17.29',
+        '2001:db8:abcd::42',
+        'file://',
+        'content://',
+        'https://'
+      ]) {
+        expect(text, isNot(contains(fragment)));
+      }
+      expect(text, isNot(contains('"message"')));
+      expect(text, isNot(contains('"stack"')));
+    });
+  }
+  test('field types and enum domains reject identifiers and nested payloads',
+      () {
+    final injected = <String, Object?>{
+      'machine': 12345678,
+      'failure': 87654321,
+      'deviceClass': 'auth_login',
+      'address': {'gitRevision': 'abcdef123456'},
+      'status': [192, 168, 17, 29],
+      'isPhysicalDevice': 12345678,
+      'available': {'count': 98765432},
+      'port': 65536,
+      'httpStatus': 600,
+    };
+    expect(DiagnosticWhitelist.map(injected), isEmpty);
+    final report = DiagnosticReport(probes: [
+      ProbeResult(ProbeId.device_info_ready, ProbeStatus.failed, injected)
+    ], current: {
+      'events': [
+        {'event': 'app_ready', 'data': injected}
+      ]
+    }, previous: {
+      'errors': [injected],
+      'events': [
+        {'event': 'app_ready', 'data': injected}
+      ]
+    });
+    for (final text in [jsonEncode(report.toJson()), report.toMarkdown()]) {
+      for (final forbidden in [
+        '12345678',
+        '87654321',
+        'auth_login',
+        'abcdef123456',
+        '192',
+        '98765432',
+        '65536',
+        '600'
+      ]) {
+        expect(text, isNot(contains(forbidden)), reason: forbidden);
+      }
+    }
+  });
+  test('legal scalar types survive only their declared field', () {
+    expect(
+        DiagnosticWhitelist.map({
+          'port': 443,
+          'httpStatus': 204,
+          'deviceClass': 'iPad',
+          'failure': 'timeout',
+          'available': true,
+          'elapsed': 'lt250',
+          'count': 3
+        }),
+        {
+          'port': 443,
+          'httpStatus': 204,
+          'deviceClass': 'iPad',
+          'failure': 'timeout',
+          'available': true,
+          'elapsed': 'lt250',
+          'count': 3,
+        });
+    for (final key in [
+      'machine',
+      'failure',
+      'deviceClass',
+      'status',
+      'address',
+      'api'
+    ]) {
+      expect(DiagnosticWhitelist.value(key, true), isNull);
+      expect(DiagnosticWhitelist.value(key, 12345678), isNull);
+      expect(DiagnosticWhitelist.value(key, {'count': 1}), isNull);
+      expect(DiagnosticWhitelist.value(key, [192, 168, 17, 29]), isNull);
+    }
+  });
+}

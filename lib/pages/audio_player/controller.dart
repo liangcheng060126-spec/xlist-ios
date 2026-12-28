@@ -1,3 +1,4 @@
+import 'package:xlist/services/runtime_diagnostics.dart';
 import 'dart:async';
 
 import 'package:get/get.dart';
@@ -21,10 +22,48 @@ import 'package:xlist/helper/media_request.dart';
 import 'package:xlist/database/entity/index.dart';
 
 class AudioPlayerController extends GetxController
-    with GetSingleTickerProviderStateMixin {
+    with GetSingleTickerProviderStateMixin, WidgetsBindingObserver {
   final isPlaylist = false.obs; // 是否显示为播放列表
   final object = ObjectModel().obs; // 文件信息
   final sourceError = ''.obs;
+  final _runtime = RuntimeDiagnostics.instance;
+  PlaybackAttempt? _attempt;
+  PlaybackAttempt? _candidateAttempt;
+  int _sourceGeneration = 0;
+  PlaybackStage _diagnosticStage = PlaybackStage.source;
+  bool _acceptPlayerSignals = false;
+  void _beginAttempt() {
+    _runtime.playback(_candidateAttempt, RuntimeEvent.playback_cancelled);
+    _candidateAttempt = _runtime.beginPlayback();
+  }
+
+  void _commitAttempt() {
+    _acceptPlayerSignals = false;
+    ++_sourceGeneration;
+    _runtime.playback(_attempt, RuntimeEvent.playback_superseded);
+    _attempt = _candidateAttempt;
+    _candidateAttempt = null;
+    _diagnosticStage = PlaybackStage.source;
+  }
+
+  void _observePlayer(FijkValue value) {
+    if (!_acceptPlayerSignals) return;
+    if (value.exception.code != FijkException.ok) {
+      _runtime.playback(_attempt, RuntimeEvent.playback_failed,
+          stage: _diagnosticStage, error: value.exception);
+      return;
+    }
+    if (value.prepared) {
+      _runtime.playback(_attempt, RuntimeEvent.playback_prepared);
+      _diagnosticStage = PlaybackStage.render;
+    }
+    if (value.state == FijkState.started)
+      _runtime.playback(_attempt, RuntimeEvent.playback_started);
+    if (value.audioRenderStart) {
+      _runtime.playback(_attempt, RuntimeEvent.playback_first_frame);
+    }
+  }
+
   MediaRequest? _mediaRequest;
   bool _notificationsInitialized = false;
   String get _playerUrl => _mediaRequest?.url ?? object.value.rawUrl ?? '';
@@ -85,6 +124,7 @@ class AudioPlayerController extends GetxController
   @override
   void onInit() async {
     super.onInit();
+    WidgetsBinding.instance.addObserver(this);
 
     // TabController
     tabController = TabController(vsync: this, length: 2, initialIndex: 0);
@@ -116,6 +156,9 @@ class AudioPlayerController extends GetxController
       if (currentName.value.isNotEmpty) name = currentName.value;
       await _initializePlayback();
     } catch (error) {
+      _runtime.playback(
+          _candidateAttempt ?? _attempt, RuntimeEvent.playback_failed,
+          stage: _diagnosticStage, error: error);
       sourceError.value = 'toast_get_object_fail'.tr;
     } finally {
       if (!isClosed) isLoading.value = false;
@@ -123,6 +166,7 @@ class AudioPlayerController extends GetxController
   }
 
   Future<void> _initializePlayback() async {
+    _beginAttempt();
     isLoading.value = true;
     sourceError.value = '';
     try {
@@ -167,11 +211,18 @@ class AudioPlayerController extends GetxController
       await updateProgress();
 
       // 初始化播放器
+      _commitAttempt();
+      _diagnosticStage = PlaybackStage.options;
       await FijkHelper.setFijkOption(player,
           isAudioOnly: true, headers: httpHeaders);
       await player.setOption(FijkOption.playerCategory, 'seek-at-start',
           currentPos.value.inMilliseconds);
+      _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
+          stage: PlaybackStage.source);
+      _diagnosticStage = PlaybackStage.prepare;
+      _acceptPlayerSignals = true;
       await player.setDataSource(_playerUrl, autoPlay: true);
+      _observePlayer(player.value);
       if (player.value.exception.code != FijkException.ok) {
         throw player.value.exception;
       }
@@ -205,6 +256,9 @@ class AudioPlayerController extends GetxController
 
       // 绑定进度监听
     } catch (error) {
+      _runtime.playback(
+          _candidateAttempt ?? _attempt, RuntimeEvent.playback_failed,
+          stage: _diagnosticStage, error: error);
       sourceError.value = 'toast_get_object_fail'.tr;
     } finally {
       if (!isClosed) isLoading.value = false;
@@ -212,7 +266,10 @@ class AudioPlayerController extends GetxController
   }
 
   void _fijkValueListener() async {
+    final generation = _sourceGeneration;
+    if (isClosed) return;
     FijkValue value = player.value;
+    _observePlayer(value);
     if (value.exception.code != FijkException.ok) {
       sourceError.value = 'toast_get_object_fail'.tr;
       isLoading.value = false;
@@ -250,6 +307,7 @@ class AudioPlayerController extends GetxController
         ),
       );
 
+      if (isClosed || generation != _sourceGeneration) return;
       // 根据播放模式切换下一首
       switch (playMode.value) {
         case PlayMode.SINGLE_LOOP:
@@ -315,25 +373,47 @@ class AudioPlayerController extends GetxController
     sourceError.value = '';
     SmartDialog.showLoading();
     try {
+      _beginAttempt();
       final candidate = objects[index];
-      object.value = await _resolve(candidate);
-      _prepareRequest();
+      final resolved = await _resolve(candidate);
+      if (isClosed) return;
+      // Validate the candidate before publishing it to the active source.
+      final oldObject = object.value;
+      final oldRequest = _mediaRequest;
+      try {
+        object.value = resolved;
+        _prepareRequest();
+      } catch (_) {
+        object.value = oldObject;
+        _mediaRequest = oldRequest;
+        rethrow;
+      }
       currentIndex.value = index;
       currentName.value = candidate.name ?? name;
+      _commitAttempt();
       await player.reset();
       currentPos.value = Duration.zero;
       await updateProgress();
+      _diagnosticStage = PlaybackStage.options;
       await FijkHelper.setFijkOption(player,
           isAudioOnly: true, headers: httpHeaders);
       await player.setOption(FijkOption.playerCategory, 'seek-at-start',
           currentPos.value.inMilliseconds);
+      _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
+          stage: PlaybackStage.source);
+      _diagnosticStage = PlaybackStage.prepare;
+      _acceptPlayerSignals = true;
       await player.setDataSource(_playerUrl, autoPlay: true);
+      _observePlayer(player.value);
       if (player.value.exception.code != FijkException.ok) {
         throw player.value.exception;
       }
       if (!isLocalPlayback)
         await CommonUtils.addRecent(object.value, path, currentName.value);
     } catch (error) {
+      _runtime.playback(
+          _candidateAttempt ?? _attempt, RuntimeEvent.playback_failed,
+          stage: _diagnosticStage, error: error);
       sourceError.value = 'toast_get_object_fail'.tr;
     } finally {
       if (!isClosed) isLoading.value = false;
@@ -470,7 +550,20 @@ class AudioPlayerController extends GetxController
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed)
+      _runtime.record(RuntimeEvent.lifecycle_resumed);
+    if (state == AppLifecycleState.paused)
+      _runtime.record(RuntimeEvent.lifecycle_background);
+  }
+
+  @override
   void onClose() {
+    WidgetsBinding.instance.removeObserver(this);
+    ++_sourceGeneration;
+    _runtime.playback(_candidateAttempt, RuntimeEvent.playback_cancelled);
+    _runtime.playback(_attempt, RuntimeEvent.playback_cancelled);
+    _acceptPlayerSignals = false;
     super.onClose();
 
     _timer?.cancel();

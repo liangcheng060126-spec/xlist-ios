@@ -1,3 +1,4 @@
+import 'package:xlist/services/runtime_diagnostics.dart';
 import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/cupertino.dart';
@@ -30,6 +31,10 @@ class ObjectThumbnail extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final user = Get.find<UserStorage>();
+    final runtime = RuntimeDiagnostics.instance;
+    final memoryKey =
+        '${user.serverId.val}:$parentPath:${object.name}:${object.thumb}:$fallbackUrl';
+    if (enabled) runtime.thumbnail(memoryKey, RuntimeEvent.thumbnail_sample);
     final request = enabled
         ? MediaRequest.resolve(object.thumb,
             serverUrl: user.serverUrl.val,
@@ -49,7 +54,8 @@ class ObjectThumbnail extends StatelessWidget {
             account: '${user.serverId.val}:${user.id.val}',
             provider: object.provider)
         : null;
-    final videoFallback = supportsAndroidNativeFeatures &&
+    final videoFallback = supportsAndroidChannel(
+                PlatformCapability.videoThumbnails) &&
             enabled &&
             parentPath != null &&
             PreviewHelper.isVideo(object.name ?? '')
@@ -57,11 +63,18 @@ class ObjectThumbnail extends StatelessWidget {
             key: ValueKey(
                 '${VideoThumbnailCache.identityFor(parentPath!, object)}:${identityHashCode(object)}'),
             object: object,
+            memoryKey: memoryKey,
             path: parentPath!,
             size: size,
             fallback: fallback)
         : fallback;
-    if (request == null && fallbackRequest == null) return videoFallback;
+    if (enabled && (request != null || fallbackRequest != null))
+      runtime.thumbnail(memoryKey, RuntimeEvent.thumbnail_resolvable);
+    if (request == null && fallbackRequest == null) {
+      if (enabled && videoFallback is Icon)
+        runtime.thumbnail(memoryKey, RuntimeEvent.thumbnail_icon);
+      return videoFallback;
+    }
     final pixels = (size * MediaQuery.devicePixelRatioOf(context)).round();
     Widget image(MediaRequest source, Widget error) => CachedNetworkImage(
           key: ValueKey('${source.cacheKey}:${identityHashCode(object)}'),
@@ -71,9 +84,20 @@ class ObjectThumbnail extends StatelessWidget {
           memCacheWidth: pixels,
           memCacheHeight: pixels,
           fit: BoxFit.cover,
+          imageBuilder: (context, provider) {
+            runtime.thumbnail(memoryKey, RuntimeEvent.thumbnail_loaded);
+            return Image(image: provider, fit: BoxFit.cover);
+          },
           placeholder: (context, url) =>
               const Center(child: CupertinoActivityIndicator(radius: 8)),
-          errorWidget: (context, url, exception) => error,
+          errorWidget: (context, url, exception) {
+            runtime.thumbnail(
+                memoryKey,
+                error is Icon
+                    ? RuntimeEvent.thumbnail_icon
+                    : RuntimeEvent.thumbnail_backup);
+            return error;
+          },
         );
     final backup =
         fallbackRequest == null || fallbackRequest.url == request?.url
@@ -89,12 +113,14 @@ class ObjectThumbnail extends StatelessWidget {
 class _VideoFrameThumbnail extends StatefulWidget {
   final ObjectModel object;
   final String path;
+  final Object memoryKey;
   final double size;
   final Widget fallback;
   const _VideoFrameThumbnail(
       {super.key,
       required this.object,
       required this.path,
+      required this.memoryKey,
       required this.size,
       required this.fallback});
   @override
@@ -107,15 +133,31 @@ class _VideoFrameThumbnailState extends State<_VideoFrameThumbnail> {
   @override
   Widget build(BuildContext context) => FutureBuilder<String?>(
         future: _frame,
-        builder: (context, snapshot) => snapshot.data == null
-            ? widget.fallback
-            : Image.file(File(snapshot.data!),
-                width: widget.size,
-                height: widget.size,
-                fit: BoxFit.cover,
-                cacheWidth:
-                    (widget.size * MediaQuery.devicePixelRatioOf(context))
-                        .round(),
-                errorBuilder: (_, __, ___) => widget.fallback),
+        builder: (context, snapshot) {
+          if (snapshot.data == null) {
+            if (snapshot.connectionState == ConnectionState.done) {
+              RuntimeDiagnostics.instance
+                  .thumbnail(widget.memoryKey, RuntimeEvent.thumbnail_icon);
+            }
+            return widget.fallback;
+          }
+          RuntimeDiagnostics.instance
+              .thumbnail(widget.memoryKey, RuntimeEvent.thumbnail_resolvable);
+          return Image.file(File(snapshot.data!),
+              width: widget.size,
+              height: widget.size,
+              fit: BoxFit.cover,
+              cacheWidth: (widget.size * MediaQuery.devicePixelRatioOf(context))
+                  .round(), frameBuilder: (context, child, frame, synchronous) {
+            if (frame != null)
+              RuntimeDiagnostics.instance
+                  .thumbnail(widget.memoryKey, RuntimeEvent.thumbnail_loaded);
+            return child;
+          }, errorBuilder: (_, __, ___) {
+            RuntimeDiagnostics.instance
+                .thumbnail(widget.memoryKey, RuntimeEvent.thumbnail_icon);
+            return widget.fallback;
+          });
+        },
       );
 }

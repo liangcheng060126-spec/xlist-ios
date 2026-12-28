@@ -1,3 +1,5 @@
+import 'package:xlist/models/object.dart';
+import 'package:xlist/services/runtime_diagnostics.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -66,6 +68,9 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  setUp(() async {
+    await RuntimeDiagnostics.instance.clear();
+  });
   setUpAll(() async {
     final directory =
         await Directory.systemTemp.createTemp('xlist-local-playback-');
@@ -75,8 +80,19 @@ void main() {
     await GetStorage('PreferencesStorage', directory.path).initStorage;
     await GetStorage('UserStorage', directory.path).initStorage;
   });
-  for (final mode in ['video', 'audio', 'iso', 'partial_iso', 'folders']) {
-    final video = mode != 'audio',
+  for (final mode in [
+    'video',
+    'audio',
+    'iso',
+    'partial_iso',
+    'folders',
+    'video_race',
+    'audio_race',
+    'track_fail',
+    'track_race',
+    'decoder'
+  ]) {
+    final video = !mode.startsWith('audio'),
         iso = mode.contains('iso'),
         partial = mode == 'partial_iso';
     testWidgets(
@@ -96,6 +112,8 @@ void main() {
       Get.put<DatabaseService>(_Database(_Db(progress)));
       Get.put<PlayerNotificationService>(_Notifications());
       final id = video ? 98 : 99;
+      Completer<void>? trackGate;
+      String? trackFailure;
       final calls = <MethodCall>[];
       final pipCalls = <MethodCall>[];
       final discCalls = <MethodCall>[];
@@ -130,6 +148,29 @@ void main() {
           MethodChannel('befovy.com/fijkplayer/$id'), (call) async {
         calls.add(call);
         if (call.method == 'getTrackInfo') return <dynamic>[];
+        if (call.method == 'getSelectedTrack') return 0;
+        if (call.method == 'selectTrack') {
+          await trackGate?.future;
+          if (trackFailure == 'select')
+            throw PlatformException(code: 'track_failure');
+        }
+        if (call.method == 'seekTo' && trackFailure == 'seek')
+          throw PlatformException(code: 'seek_failure');
+        if (mode.startsWith('track') &&
+            (call.method == 'pause' || call.method == 'start')) {
+          await messenger.handlePlatformMessage(
+              'befovy.com/fijkplayer/event/$id',
+              const StandardMethodCodec().encodeSuccessEnvelope({
+                'event': 'state_change',
+                'old': call.method == 'pause'
+                    ? FijkState.started.index
+                    : FijkState.paused.index,
+                'new': call.method == 'pause'
+                    ? FijkState.paused.index
+                    : FijkState.started.index
+              }),
+              null);
+        }
         if (call.method == 'setDataSource') {
           await messenger.handlePlatformMessage(
               'befovy.com/fijkplayer/event/$id',
@@ -209,6 +250,10 @@ void main() {
       }
       if (partial) {
         expect(calls.where((c) => c.method == 'setDataSource'), isEmpty);
+        expect(
+            (RuntimeDiagnostics.instance.snapshot()['counters']
+                as Map)['playback_attempt'],
+            1);
         expect(find.text('播放可读取部分'), findsOneWidget);
         await tester.tap(find.text('播放可读取部分'));
         for (var i = 0; i < 12; i++) {
@@ -218,6 +263,10 @@ void main() {
         expect(controller.sourceError.value, isEmpty);
         expect(controller.sourceWarning.value, contains('末尾'));
         expect(controller.allowPartialIso, true);
+        expect(
+            (RuntimeDiagnostics.instance.snapshot()['counters']
+                as Map)['playback_attempt'],
+            2);
         expect(
             discCalls
                 .where((c) => c.method == 'open')
@@ -277,6 +326,14 @@ void main() {
         await frames();
         expect(controller.loadingFolder.value, isFalse);
         expect(controller.object.value.rawUrl, uri);
+        await event({'event': 'rendering_start', 'type': 'video'});
+        await frames();
+        expect(
+            (RuntimeDiagnostics.instance.snapshot()['counters']
+                as Map)['playback_first_frame'],
+            1,
+            reason:
+                'cancelled folder discovery must leave the old playback attempt alive');
         final completed = {
           'event': 'state_change',
           'old': FijkState.started.index,
@@ -340,6 +397,174 @@ void main() {
         await event({'event': 'prepared', 'duration': 12000});
         await frames();
         expect(controller.player.value.fullScreen, isFalse);
+      } else if (mode == 'video_race' || mode == 'audio_race') {
+        final bad = ObjectModel.fromJson({
+          'name': 'bad.mp4',
+          'type': video ? FileType.VIDEO : FileType.AUDIO,
+          'size': 1,
+          'raw_url': 'https://invalid.example/private'
+        });
+        if (video) {
+          final controller = Get.find<VideoPlayerController>();
+          controller.objects.add(bad);
+          await controller.changePlaylist(1);
+          expect(controller.object.value.rawUrl, uri);
+        } else {
+          final controller = Get.find<AudioPlayerController>();
+          controller.objects.add(bad);
+          await controller.changePlaylist(1);
+          expect(controller.object.value.rawUrl, uri);
+        }
+        await messenger.handlePlatformMessage(
+            'befovy.com/fijkplayer/event/$id',
+            const StandardMethodCodec().encodeSuccessEnvelope({
+              'event': 'rendering_start',
+              'type': video ? 'video' : 'audio'
+            }),
+            null);
+        await tester.pump();
+        final counts =
+            RuntimeDiagnostics.instance.snapshot()['counters'] as Map;
+        expect(counts['playback_attempt'], 2);
+        expect(counts['playback_failed'], 1);
+        expect(counts['playback_first_frame'], 1);
+        expect(counts['playback_superseded'] ?? 0, 0);
+        expect(calls.where((c) => c.method == 'setDataSource'), hasLength(1));
+      } else if (mode == 'decoder') {
+        final controller = Get.find<VideoPlayerController>();
+        Future<void> event(Map<String, Object> value) =>
+            messenger.handlePlatformMessage('befovy.com/fijkplayer/event/$id',
+                const StandardMethodCodec().encodeSuccessEnvelope(value), null);
+        int count(RuntimeEvent event) =>
+            (RuntimeDiagnostics.instance.snapshot()['counters']
+                as Map)[event.name] as int? ??
+            0;
+        final requested = count(RuntimeEvent.decoder_request);
+        controller.useHardwareDecode.value = true;
+        final normal = controller.toggleDecoder();
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await normal;
+        await event({'event': 'rendering_start', 'type': 'video'});
+        await tester.pump();
+        expect(count(RuntimeEvent.decoder_request), requested + 1,
+            reason:
+                'controller and FijkHelper must not both count the same decoder request');
+        expect(count(RuntimeEvent.decoder_software_recovery), 0);
+        final hardware = controller.toggleDecoder();
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await hardware;
+        // An active hardware attempt fails before the user requests software.
+        await messenger.handlePlatformMessage(
+            'befovy.com/fijkplayer/event/$id',
+            const StandardMethodCodec()
+                .encodeErrorEnvelope(code: '-1', message: 'decoder failure'),
+            null);
+        await tester.pump();
+        await event({
+          'event': 'state_change',
+          'old': FijkState.initialized.index,
+          'new': FijkState.error.index
+        });
+        await tester.pump();
+        final recovery = controller.toggleDecoder();
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await recovery;
+        await event({'event': 'rendering_start', 'type': 'video'});
+        await tester.pump();
+        expect(count(RuntimeEvent.decoder_request), requested + 3);
+        expect(count(RuntimeEvent.decoder_software_recovery), 1);
+      } else if (mode.startsWith('track')) {
+        final controller = Get.find<VideoPlayerController>();
+        Future<void> event(Map<String, Object> value) =>
+            messenger.handlePlatformMessage('befovy.com/fijkplayer/event/$id',
+                const StandardMethodCodec().encodeSuccessEnvelope(value), null);
+        await event({
+          'event': 'state_change',
+          'old': FijkState.initialized.index,
+          'new': FijkState.started.index
+        });
+        await tester.pump();
+        controller.currentPos.value = const Duration(seconds: 9);
+        Future<void> frames() async {
+          for (var i = 0; i < 10; i++) {
+            await tester.pump(const Duration(milliseconds: 80));
+          }
+        }
+
+        if (mode == 'track_fail') {
+          for (final failure in ['select', 'seek']) {
+            for (final subtitle in [false, true]) {
+              trackFailure = failure;
+              final before = calls.length;
+              final job = subtitle
+                  ? controller.changeSubtitle(value: 'internal::2')
+                  : controller.changeAudioTrack(value: '2');
+              await frames();
+              await job;
+              expect(controller.player.state, FijkState.started);
+              expect(
+                  calls.skip(before).any((c) => c.method == 'start'), isTrue);
+              expect(tester.takeException(), isNull);
+              await tester.pump(const Duration(seconds: 3));
+            }
+          }
+          trackFailure = null;
+          await event({
+            'event': 'state_change',
+            'old': FijkState.started.index,
+            'new': FijkState.paused.index
+          });
+          await tester.pump();
+          final before = calls.length;
+          final job = controller.changeSubtitle(value: 'internal::2');
+          await frames();
+          await job;
+          expect(calls.skip(before).any((c) => c.method == 'start'), isFalse,
+              reason:
+                  'switching a paused source must preserve its paused state');
+        } else {
+          for (final subtitle in [false, true]) {
+            await event({
+              'event': 'state_change',
+              'old': FijkState.initialized.index,
+              'new': FijkState.started.index
+            });
+            await tester.pump();
+            trackGate = Completer<void>();
+            final job = subtitle
+                ? controller.changeSubtitle(value: 'internal::2')
+                : controller.changeAudioTrack(value: '2');
+            await frames();
+            expect(calls.last.method, 'selectTrack');
+            controller.objects.add(ObjectModel.fromJson({
+              'name': 'next.mp4',
+              'type': FileType.VIDEO,
+              'size': 1,
+              'raw_url': 'content://provider/next${controller.objects.length}'
+            }));
+            final change =
+                controller.changePlaylist(controller.objects.length - 1);
+            await frames();
+            await change;
+            final afterSwitch = calls.length;
+            trackGate.complete();
+            await frames();
+            await job;
+            expect(
+                calls
+                    .skip(afterSwitch)
+                    .where((c) => c.method == 'seekTo' || c.method == 'start'),
+                isEmpty,
+                reason:
+                    'old selection completion must not seek/start the next source');
+          }
+        }
       } else if (video) {
         final controller = Get.find<VideoPlayerController>();
         final stateBefore = tester.state(find.byType(FijkView));
@@ -421,6 +646,7 @@ void main() {
             isEmpty,
             reason: 'partial EOF stops instead of restarting a loop');
       }
+      await tester.pump(const Duration(seconds: 3));
       Get.back();
       await tester.pumpAndSettle();
       await navigation;

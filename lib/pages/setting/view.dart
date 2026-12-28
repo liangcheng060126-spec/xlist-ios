@@ -114,12 +114,12 @@ class SettingPage extends GetView<SettingController> {
           title: '手势设置',
           icon: Icons.swipe_rounded,
           onTap: () => Get.to(() => const GestureSettingsPage())),
-      if (supportsAndroidNativeFeatures)
+      if (supportsAndroidChannel(PlatformCapability.cacheStorage))
         _buildListTile(
             title: '本地缩略图缓存',
             icon: Icons.storage_rounded,
             onTap: () => Get.to(() => const CacheStoragePage())),
-      if (supportsAndroidNativeFeatures)
+      if (supportsAndroidChannel(PlatformCapability.videoThumbnails))
         _buildListTile(
             title: '局域网目录缩略图缓存',
             icon: Icons.folder_copy_outlined,
@@ -195,7 +195,7 @@ class SettingPage extends GetView<SettingController> {
                       onTap: () => controller.changeTheme(),
                     ),
                     ...favorite,
-                    if (supportsAndroidNativeFeatures)
+                    if (supportsAndroidChannel(PlatformCapability.proxy))
                       Obx(() => _buildListTile(
                             title: '内置代理',
                             icon: Icons.vpn_key_outlined,
@@ -204,19 +204,19 @@ class SettingPage extends GetView<SettingController> {
                             onTap: () =>
                                 Get.to(() => const ProxySettingsPage()),
                           )),
-                    if (supportsAndroidNativeFeatures)
+                    if (supportsAndroidChannel(PlatformCapability.lanShare))
                       _buildListTile(
                         title: '局域网网页端',
                         icon: Icons.devices_rounded,
                         onTap: () => Get.to(() => const LanLibraryPage()),
                       ),
-                    if (supportsAndroidNativeFeatures)
+                    if (supportsAndroidChannel(PlatformCapability.lanShare))
                       _buildListTile(
                         title: '局域网分享',
                         icon: Icons.connected_tv_rounded,
                         onTap: () => Get.to(() => const LanSharePage()),
                       ),
-                    if (supportsAndroidNativeFeatures)
+                    if (supportsAndroidChannel(PlatformCapability.localFiles))
                       _buildListTile(
                         title: '本地文件',
                         icon: Icons.phone_android_rounded,

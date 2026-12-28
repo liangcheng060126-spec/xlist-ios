@@ -1,9 +1,10 @@
+import 'package:xlist/common/capability_channel.dart';
 import 'dart:async';
+import 'package:xlist/common/platform_capabilities.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
-import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -43,9 +44,9 @@ class DiagnosticLog {
         'pid': pid,
         'version': version
       });
-      if (directory == null && Platform.isAndroid) {
+      if (directory == null && supportsAndroidChannel(PlatformCapability.processDiagnostics)) {
         try {
-          final state = await const MethodChannel('io.xlist/diagnostics')
+          final state = await const CapabilityMethodChannel('io.xlist/diagnostics')
               .invokeMapMethod<String, dynamic>('processState')
               .timeout(const Duration(seconds: 2));
           if (state != null) {

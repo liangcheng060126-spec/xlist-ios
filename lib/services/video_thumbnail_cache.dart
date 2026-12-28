@@ -1,3 +1,4 @@
+import 'package:xlist/common/capability_channel.dart';
 import 'dart:async';
 import 'package:xlist/services/lan_thumbnail_store.dart';
 import 'dart:collection';
@@ -14,7 +15,7 @@ import 'package:xlist/common/platform_features.dart';
 
 /// Coalesce duplicate frames and bound decoder/network work while scrolling.
 class VideoThumbnailCache {
-  static const storageChannel = MethodChannel('io.xlist/cache_storage');
+  static const storageChannel = CapabilityMethodChannel('io.xlist/cache_storage');
   static final instance = VideoThumbnailCache();
   final MethodChannel channel;
   final int concurrency;
@@ -26,7 +27,7 @@ class VideoThumbnailCache {
   int _active = 0;
 
   VideoThumbnailCache(
-      {this.channel = const MethodChannel('io.xlist/video_thumbnail'),
+      {this.channel = const CapabilityMethodChannel('io.xlist/video_thumbnail'),
       this.concurrency = 2,
       this.maxPending = 24});
 
@@ -120,7 +121,7 @@ class VideoThumbnailCache {
   }
 
   Future<String?> forObject(String path, ObjectModel object) async {
-    if (!supportsAndroidNativeFeatures) return null;
+    if (!supportsAndroidChannel(PlatformCapability.videoThumbnails)) return null;
     final user = Get.find<UserStorage>();
     final server = user.serverUrl.val;
     final token = user.token.val;
@@ -161,7 +162,7 @@ class VideoThumbnailCache {
       required String name,
       required int size,
       required int modified}) async {
-    if (!supportsAndroidNativeFeatures) return null;
+    if (!supportsAndroidChannel(PlatformCapability.videoThumbnails)) return null;
     final value = Uri.tryParse(uri);
     if (value == null || !['file', 'content'].contains(value.scheme))
       return null;

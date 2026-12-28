@@ -43,11 +43,13 @@ class Global {
     await Get.put(BrowserService());
     await Get.putAsync(() => DioService().init());
     await Get.putAsync(() => DatabaseService().init());
-    await Get.putAsync(() => DownloadService().init());
+    await initializeDownloads();
     await Get.putAsync(() => DeviceInfoService().init());
     await Get.putAsync(() => PlayerNotificationService().init());
-    if (supportsAndroidNativeFeatures) {
+    if (supportsAndroidChannel(PlatformCapability.proxy)) {
       await Get.putAsync(() => ProxyService().init());
+    }
+    if (supportsAndroidChannel(PlatformCapability.lanShare)) {
       Get.put(LanShareService());
       Get.put(LanLibraryService());
     }
@@ -67,6 +69,10 @@ class Global {
           const SystemUiOverlayStyle(statusBarColor: Colors.transparent);
       SystemChrome.setSystemUIOverlayStyle(systemUiOverlayStyle);
     }
+  }
+  /// Optional plugin failures preserve a queryable service and keep startup moving.
+  static Future<void> initializeDownloads() async {
+    await Get.putAsync(() => DownloadService().init());
   }
 }
 

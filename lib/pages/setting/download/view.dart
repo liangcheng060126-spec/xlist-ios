@@ -1,3 +1,4 @@
+import 'package:xlist/helper/diagnostic_share.dart';
 import 'package:get/get.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
@@ -79,7 +80,7 @@ class DownloadPage extends GetView<DownloadController> {
                     motion: ScrollMotion(),
                     children: [
                       SlidableAction(
-                        onPressed: (context) => Share.shareXFiles(
+                        onPressed: (context) => DiagnosticShare.shareXFiles(
                             [XFile(controller.filePath(task, entity))],
                             sharePositionOrigin: sharePositionOrigin(context)),
                         backgroundColor: CupertinoColors.systemBlue,
@@ -95,8 +96,7 @@ class DownloadPage extends GetView<DownloadController> {
               children: [
                 task.status == DownloadTaskStatus.running
                     ? SlidableAction(
-                        onPressed: (context) =>
-                            FlutterDownloader.pause(taskId: task.taskId),
+                        onPressed: (context) => controller.pause(task.taskId),
                         backgroundColor: Colors.grey,
                         icon: CupertinoIcons.pause_circle,
                         foregroundColor: Colors.white,
@@ -237,11 +237,13 @@ class DownloadPage extends GetView<DownloadController> {
     return CupertinoPageScaffold(
       navigationBar: _buildNavigationBar(),
       backgroundColor: CommonUtils.backgroundColor,
-      child: Obx(
-        () => controller.isFirstLoading.isTrue
-            ? Center(child: CupertinoActivityIndicator())
-            : _buildCustomScrollView(),
-      ),
+      child: !controller.serviceAvailable
+          ? const Center(child: Text('下载服务暂不可用，请前往设置中的诊断日志运行自检。'))
+          : Obx(
+              () => controller.isFirstLoading.isTrue
+                  ? Center(child: CupertinoActivityIndicator())
+                  : _buildCustomScrollView(),
+            ),
     );
   }
 }

@@ -1,5 +1,6 @@
-import 'package:flutter/foundation.dart';
+import 'platform_capabilities.dart';
+export 'platform_capabilities.dart';
 
-/// Native channels implemented by the Android app, independent of the host OS.
+/// Compatibility forwarding for older grouped UI guards.
 bool get supportsAndroidNativeFeatures =>
-    !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    supportsAndroidChannel(PlatformCapability.localFiles);

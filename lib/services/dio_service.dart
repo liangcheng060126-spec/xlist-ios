@@ -1,3 +1,4 @@
+import 'runtime_diagnostics.dart';
 import 'dart:io';
 
 import 'package:dio/io.dart';
@@ -100,6 +101,14 @@ class DioInterceptors extends Interceptor {
 
   void _log(RequestOptions options, {int? status, num? code, String? error}) {
     final started = options.extra['diagnostic_started'];
+    const names = {'/api/auth/login': 'auth_login', '/api/me': 'me',
+      '/api/fs/list': 'fs_list', '/api/fs/get': 'fs_get', '/api/fs/dirs': 'fs_dirs'};
+    final elapsed = started is int ? DateTime.now().millisecondsSinceEpoch - started : 0;
+    RuntimeDiagnostics.instance.record(RuntimeEvent.http_complete, {
+      'api': names[options.uri.path] ?? 'other', 'httpStatus': status ?? 0,
+      'status': error == null ? 'success' : error.toLowerCase().contains('timeout') ? 'timeout' : 'failed',
+      'elapsed': elapsed < 250 ? 'lt250' : elapsed < 1000 ? 'lt1000' : elapsed < 5000 ? 'lt5000' : 'gte5000',
+    });
     final path = options.uri.path;
     // Only fixed API names, never hosts, queries, headers or request/response bodies.
     const apis = {

@@ -1,10 +1,10 @@
-import 'package:flutter/services.dart';
+import 'package:xlist/common/capability_channel.dart';
 import 'package:xlist/common/platform_features.dart';
 
 /// A DVD's original URI stays on the object for sharing and history. Only the
 /// existing native player receives this short-lived loopback movie view.
 class DiscPlaybackSession {
-  static const channel = MethodChannel('io.xlist/disc_media');
+  static const channel = CapabilityMethodChannel('io.xlist/disc_media');
   static bool handles(String name) => name.toLowerCase().endsWith('.iso');
   String? url, _session;
   int missingBytes = 0;
@@ -20,7 +20,7 @@ class DiscPlaybackSession {
       await _release();
       return;
     }
-    if (!supportsAndroidNativeFeatures) {
+    if (!supportsAndroidChannel(PlatformCapability.discMedia)) {
       throw UnsupportedError('DVD ISO 播放仅支持 Android');
     }
     final row = await channel.invokeMapMethod<String, dynamic>('open',
@@ -48,7 +48,7 @@ class DiscPlaybackSession {
   }
 
   Future<void> _close(String id) async {
-    if (!supportsAndroidNativeFeatures) return;
+    if (!supportsAndroidChannel(PlatformCapability.discMedia)) return;
     try {
       await channel.invokeMethod('close', {'session': id});
     } catch (_) {}

@@ -16,7 +16,8 @@ import 'package:xlist/storages/index.dart';
 import 'package:xlist/constants/common.dart';
 import 'package:xlist/repositorys/index.dart';
 import 'package:xlist/database/entity/index.dart';
-import 'package:flutter/foundation.dart';
+import 'package:xlist/common/platform_capabilities.dart';
+import 'package:xlist/services/runtime_diagnostics.dart';
 
 class DownloadHelper {
   static String passwordDirectoryKey(String path) {
@@ -29,6 +30,12 @@ class DownloadHelper {
   /// [name] 文件名
   /// [type] 文件类型
   static file(String path, String name, int type, int size) async {
+    if (type != FileType.IMAGE &&
+        (!Get.isRegistered<DownloadService>() || !DownloadService.to.available)) {
+      RuntimeDiagnostics.instance.record(RuntimeEvent.capability_blocked_attempt);
+      SmartDialog.showToast('下载服务暂不可用，请查看诊断日志');
+      return;
+    }
     bool isStorage = await checkPermissionStorage();
     if (!isStorage) {
       SmartDialog.showToast('toast_no_storage_permission'.tr);
@@ -73,6 +80,7 @@ class DownloadHelper {
         );
 
         SmartDialog.dismiss();
+        RuntimeDiagnostics.instance.record(RuntimeEvent.image_save, {'status': result['isSuccess'] == true ? 'success' : 'failed'});
         if (result['isSuccess'] == false) throw 'toast_save_image_fail'.tr;
         SmartDialog.showToast('toast_save_success'.tr);
         return;
@@ -88,6 +96,7 @@ class DownloadHelper {
       );
 
       // 添加到数据库
+      RuntimeDiagnostics.instance.record(RuntimeEvent.download_enqueued, {'status': taskId == null ? 'failed' : 'success'});
       if (taskId == null) throw StateError('Unable to enqueue download');
       await DatabaseService.to.database.downloadDao.insertDownload(
         DownloadEntity(
@@ -143,8 +152,7 @@ class DownloadHelper {
   /// 检查存储权限
   static Future<bool> checkPermissionStorage() async {
     // Downloads go to the application's sandbox; Photos has its own permission.
-    if (GetPlatform.isIOS ||
-        (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS)) return true;
+    if (capabilityProfile == CapabilityProfile.ios) return true;
     // Android 12 以上不需要申请存储权限
     if (GetPlatform.isAndroid &&
         DeviceInfoService.to.androidInfo.version.sdkInt >= 33) {

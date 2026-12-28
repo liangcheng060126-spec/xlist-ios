@@ -1,3 +1,4 @@
+import 'package:xlist/services/runtime_diagnostics.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -42,6 +43,44 @@ class VideoPlayerController extends SuperController {
   final serverId = Get.find<UserStorage>().serverId.val.obs;
   final isLoading = true.obs; // 是否正在加载
   final sourceError = ''.obs;
+  final _runtime = RuntimeDiagnostics.instance;
+  PlaybackAttempt? _attempt;
+  PlaybackAttempt? _candidateAttempt;
+  int _sourceGeneration = 0;
+  PlaybackStage _diagnosticStage = PlaybackStage.source;
+  bool _acceptPlayerSignals = false;
+  void _beginAttempt() {
+    _runtime.playback(_candidateAttempt, RuntimeEvent.playback_cancelled);
+    _candidateAttempt = _runtime.beginPlayback();
+  }
+
+  void _commitAttempt() {
+    _acceptPlayerSignals = false;
+    ++_sourceGeneration;
+    _runtime.playback(_attempt, RuntimeEvent.playback_superseded);
+    _attempt = _candidateAttempt;
+    _candidateAttempt = null;
+    _diagnosticStage = PlaybackStage.source;
+  }
+
+  void _observePlayer(FijkValue value) {
+    if (!_acceptPlayerSignals) return;
+    if (value.exception.code != FijkException.ok) {
+      _runtime.playback(_attempt, RuntimeEvent.playback_failed,
+          stage: _diagnosticStage, error: value.exception);
+      return;
+    }
+    if (value.prepared) {
+      _runtime.playback(_attempt, RuntimeEvent.playback_prepared);
+      _diagnosticStage = PlaybackStage.render;
+    }
+    if (value.state == FijkState.started)
+      _runtime.playback(_attempt, RuntimeEvent.playback_started);
+    if (value.videoRenderStart) {
+      _runtime.playback(_attempt, RuntimeEvent.playback_first_frame);
+    }
+  }
+
   final partialDiscAvailable = false.obs, sourceWarning = ''.obs;
   String? _partialDiscName;
   bool _initialOpened = false;
@@ -63,7 +102,7 @@ class VideoPlayerController extends SuperController {
   bool get allowPartialIso =>
       _partialDiscName != null && object.value.name == _partialDiscName;
   void _checkDiscPlatform(String sourceName) {
-    if (!supportsAndroidNativeFeatures &&
+    if (!supportsAndroidChannel(PlatformCapability.discMedia) &&
         DiscPlaybackSession.handles(sourceName)) {
       throw UnsupportedError('DVD ISO 播放仅支持 Android');
     }
@@ -83,7 +122,12 @@ class VideoPlayerController extends SuperController {
         : '';
   }
 
-  void _sourceFailure(Object error, String fallback) {
+  void _sourceFailure(Object error, String fallback,
+      {bool recordDiagnostic = true}) {
+    if (recordDiagnostic)
+      _runtime.playback(
+          _candidateAttempt ?? _attempt, RuntimeEvent.playback_failed,
+          stage: _diagnosticStage, error: error);
     partialDiscAvailable.value =
         error is PlatformException && error.code == 'DVD_ISO_INCOMPLETE';
     sourceError.value = error is UnsupportedError
@@ -102,6 +146,7 @@ class VideoPlayerController extends SuperController {
     isLoading.value = true;
     try {
       if (!_initialOpened) {
+        _beginAttempt();
         await _openInitialVideo();
       } else {
         await changePlaylist(_retryDiscIndex ?? currentIndex.value,
@@ -160,7 +205,8 @@ class VideoPlayerController extends SuperController {
       await player.setCover(CachedNetworkImageProvider(request.url,
           headers: request.headers, cacheKey: request.cacheKey));
     }
-    if (file.isNotEmpty || !supportsAndroidNativeFeatures) return;
+    if (file.isNotEmpty ||
+        !supportsAndroidChannel(PlatformCapability.videoThumbnails)) return;
     final generated = await VideoThumbnailCache.instance.forObject(path, item);
     if (generated == null ||
         isClosed ||
@@ -182,14 +228,25 @@ class VideoPlayerController extends SuperController {
     final playing = player.state == FijkState.started;
     SmartDialog.showLoading();
     try {
+      _beginAttempt();
       useHardwareDecode.toggle();
+      final recovery = !useHardwareDecode.value &&
+          _attempt?.seen.contains(RuntimeEvent.playback_failed) == true;
+      _candidateAttempt?.softwareRequested = recovery;
+      _commitAttempt();
       await player.reset();
+      _diagnosticStage = PlaybackStage.options;
       await FijkHelper.setFijkOption(player,
           headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
       await player.setOption(
           FijkOption.playerCategory, 'seek-at-start', position.inMilliseconds);
       unawaited(_loadCover());
+      _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
+          stage: PlaybackStage.source);
+      _diagnosticStage = PlaybackStage.prepare;
+      _acceptPlayerSignals = true;
       await player.setDataSource(_playerUrl, autoPlay: playing);
+      _observePlayer(player.value);
       if (player.value.exception.code != FijkException.ok) {
         throw player.value.exception;
       }
@@ -256,11 +313,17 @@ class VideoPlayerController extends SuperController {
         await _disc.suspend();
         return false;
       }
+      _diagnosticStage = PlaybackStage.options;
       await FijkHelper.setFijkOption(player,
           headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
       await player.setOption(FijkOption.playerCategory, 'seek-at-start',
           currentPos.value.inMilliseconds);
+      _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
+          stage: PlaybackStage.source);
+      _diagnosticStage = PlaybackStage.prepare;
+      _acceptPlayerSignals = true;
       await player.setDataSource(_playerUrl, autoPlay: false);
+      _observePlayer(player.value);
       if (player.value.exception.code != FijkException.ok) {
         throw player.value.exception;
       }
@@ -277,6 +340,8 @@ class VideoPlayerController extends SuperController {
   Future<void> _suspendVideo() async {
     if (isClosed || pictureInPicture.keepPlaying) return;
     _background = true;
+    _acceptPlayerSignals = false;
+    ++_sourceGeneration;
     cancelFolderChange();
     ++_generation;
     isAutoPaused.value = false;
@@ -363,6 +428,7 @@ class VideoPlayerController extends SuperController {
   }
 
   Future<void> _initializePlayback() async {
+    _beginAttempt();
     isLoading.value = true;
     sourceError.value = '';
     try {
@@ -441,6 +507,8 @@ class VideoPlayerController extends SuperController {
       if (isClosed) return;
 
       // 初始化播放器
+      _commitAttempt();
+      _diagnosticStage = PlaybackStage.options;
       await FijkHelper.setFijkOption(player,
           headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
       await player.setOption(FijkOption.playerCategory, 'seek-at-start',
@@ -449,7 +517,12 @@ class VideoPlayerController extends SuperController {
       player.addListener(_fijkValueListener);
       unawaited(_loadCover());
       if (!_background) {
+        _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
+            stage: PlaybackStage.source);
+        _diagnosticStage = PlaybackStage.prepare;
+        _acceptPlayerSignals = true;
         await player.setDataSource(_playerUrl, autoPlay: isAutoPlay);
+        _observePlayer(player.value);
         if (player.value.exception.code != FijkException.ok) {
           throw player.value.exception;
         }
@@ -531,9 +604,12 @@ class VideoPlayerController extends SuperController {
   /// todo 切到后台, 播放其他 app 声音源再暂停, 再切回来, 会自动播放, 但是声音消失了
   void _fijkValueListener() async {
     if (isClosed) return;
+    final sourceGeneration = _sourceGeneration;
     final value = player.value;
+    _observePlayer(value);
     if (value.exception.code != FijkException.ok) {
-      _sourceFailure(value.exception, 'toast_get_object_fail'.tr);
+      _sourceFailure(value.exception, 'toast_get_object_fail'.tr,
+          recordDiagnostic: false);
       isLoading.value = false;
       return;
     }
@@ -559,12 +635,19 @@ class VideoPlayerController extends SuperController {
       final trackSource = object.value;
       try {
         final trackInfo = await player.getTrackInfo();
-        if (isClosed || !identical(trackSource, object.value)) return;
+        if (isClosed ||
+            sourceGeneration != _sourceGeneration ||
+            !identical(trackSource, object.value)) return;
         final parsed = formatIjkTracks(trackInfo);
+        _runtime.record(
+            RuntimeEvent.track_loaded, {'count': parsed['audio']!.length});
         audioTracks.value = parsed['audio']!;
         timedTextTracks.value = parsed['subtitles']!;
       } catch (error, stack) {
+        if (isClosed || sourceGeneration != _sourceGeneration) return;
         DiagnosticLog.instance.error('video.track_info_failed', error, stack);
+        _runtime.failure(RuntimeEvent.track_loaded, error,
+            stage: PlaybackStage.track);
       }
     }
 
@@ -630,6 +713,8 @@ class VideoPlayerController extends SuperController {
 
   void cancelFolderChange() {
     if (!loadingFolder.value) return;
+    _runtime.playback(_candidateAttempt, RuntimeEvent.playback_cancelled);
+    _candidateAttempt = null;
     ++_generation;
     _switchGeneration = null;
     loadingFolder.value = false;
@@ -666,6 +751,7 @@ class VideoPlayerController extends SuperController {
     Timer? loadingDelay;
     VideoFolder? folder = retry ? _retryFolder : null;
     DiscPlaybackSession? pending;
+    PlaybackAttempt? switchAttempt;
     try {
       if (direction != null && (index < 0 || index >= objects.length)) {
         if (_folders == null) {
@@ -693,6 +779,8 @@ class VideoPlayerController extends SuperController {
         return false;
       }
       final candidate = videos[index];
+      _beginAttempt();
+      switchAttempt = _candidateAttempt;
       _checkDiscPlatform(candidate.name ?? '');
       final resolved = await _resolve(candidate, directory: folder?.path);
       if (cancelled()) return false;
@@ -707,6 +795,7 @@ class VideoPlayerController extends SuperController {
       if (cancelled()) return false;
       loadingDelay?.cancel();
       loadingFolder.value = false;
+      _commitAttempt();
       await player.reset();
       if (cancelled()) return false;
 
@@ -746,13 +835,19 @@ class VideoPlayerController extends SuperController {
       if (cancelled()) return false;
       thumbnail.value = resolved.thumb ?? '';
       unawaited(_loadCover());
+      _diagnosticStage = PlaybackStage.options;
       await FijkHelper.setFijkOption(player,
           headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
       if (cancelled()) return false;
       await player.setOption(FijkOption.playerCategory, 'seek-at-start',
           currentPos.value.inMilliseconds);
       if (cancelled()) return false;
+      _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
+          stage: PlaybackStage.source);
+      _diagnosticStage = PlaybackStage.prepare;
+      _acceptPlayerSignals = true;
       await player.setDataSource(_playerUrl, autoPlay: true);
+      _observePlayer(player.value);
       if (player.value.exception.code != FijkException.ok) {
         throw player.value.exception;
       }
@@ -773,16 +868,24 @@ class VideoPlayerController extends SuperController {
       return !cancelled();
     } catch (error) {
       if (cancelled()) return false;
+      _runtime.playback(switchAttempt, RuntimeEvent.playback_failed,
+          stage: identical(_attempt, switchAttempt)
+              ? _diagnosticStage
+              : PlaybackStage.source,
+          error: error);
       if (error is PlatformException && error.code == 'DVD_ISO_INCOMPLETE') {
         _retryDiscIndex = index;
         _retryFolder = folder;
-        _sourceFailure(error, '无法打开此视频，请重试');
+        _sourceFailure(error, '无法打开此视频，请重试', recordDiagnostic: false);
       } else {
-        _sourceFailure(error, '视频切换失败，请重试');
+        _sourceFailure(error, '视频切换失败，请重试', recordDiagnostic: false);
         SmartDialog.showToast(sourceError.value);
       }
       return false;
     } finally {
+      if (identical(_candidateAttempt, switchAttempt)) _candidateAttempt = null;
+      if (cancelled())
+        _runtime.playback(switchAttempt, RuntimeEvent.playback_cancelled);
       loadingDelay?.cancel();
       if (_switchGeneration == generation) {
         _switchGeneration = null;
@@ -792,8 +895,68 @@ class VideoPlayerController extends SuperController {
     }
   }
 
+  bool _selectingTrack = false;
+  Future<bool> _selectNativeTrack(
+      String value, int type, int generation, PlaybackAttempt? attempt) async {
+    if (_selectingTrack) return false;
+    bool current() =>
+        !isClosed &&
+        !_background &&
+        generation == _sourceGeneration &&
+        identical(attempt, _attempt);
+    if (!current()) return false;
+    _selectingTrack = true;
+    final playing = player.state == FijkState.started;
+    final position = currentPos.value.inMilliseconds;
+    final subtitle = type == IjkPlayerTrackType.TIMEDTEXT;
+    final event =
+        subtitle ? RuntimeEvent.subtitle_selected : RuntimeEvent.track_selected;
+    try {
+      final selected = await player.getSelectedTrack(type);
+      if (!current()) return false;
+      final index = int.parse(value);
+      if (selected != index) {
+        await player.pause();
+        if (!current()) return false;
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        if (!current()) return false;
+        await player.selectTrack(index);
+        if (!current()) return false;
+        await player.seekTo(position);
+        if (!current()) return false;
+        if (playing) await player.start();
+        if (!current()) return false;
+      }
+      _runtime.record(event);
+      SmartDialog.showToast('toast_switch_success'.tr);
+      return true;
+    } catch (error) {
+      if (current()) {
+        _runtime.failure(event, error,
+            stage: subtitle ? PlaybackStage.subtitle : PlaybackStage.track);
+        try {
+          if (playing) {
+            await player.start();
+          } else {
+            await player.pause();
+          }
+        } catch (restoreError) {
+          if (current())
+            _runtime.failure(event, restoreError,
+                stage: PlaybackStage.lifecycle);
+        }
+        if (current()) SmartDialog.showToast('切换失败，请重试');
+      }
+      return false;
+    } finally {
+      _selectingTrack = false;
+    }
+  }
+
   /// 切换音轨
-  void changeAudioTrack({String? value}) async {
+  Future<void> changeAudioTrack({String? value}) async {
+    final generation = _sourceGeneration;
+    final attempt = _attempt;
     if (value == null) {
       value = await showModalActionSheet(
         context: Get.overlayContext!,
@@ -811,19 +974,8 @@ class VideoPlayerController extends SuperController {
     }
 
     if (value != null) {
-      final track = await player.getSelectedTrack(IjkPlayerTrackType.AUDIO);
-      if (track == int.parse(value)) {
-        SmartDialog.showToast('toast_current_audio_track'.tr);
-        return;
-      }
-
-      player.pause();
-      Future.delayed(Duration(milliseconds: 500), () {
-        player.selectTrack(int.parse(value!));
-        player.seekTo(currentPos.value.inMilliseconds);
-        player.start();
-        SmartDialog.showToast('toast_switch_success'.tr);
-      });
+      await _selectNativeTrack(
+          value, IjkPlayerTrackType.AUDIO, generation, attempt);
     }
   }
 
@@ -839,7 +991,9 @@ class VideoPlayerController extends SuperController {
   }
 
   /// 切换字幕
-  void changeSubtitle({String? value}) async {
+  Future<void> changeSubtitle({String? value}) async {
+    final generation = _sourceGeneration;
+    final attempt = _attempt;
     if (value == null) {
       value = await showModalActionSheet(
         context: Get.overlayContext!,
@@ -864,11 +1018,12 @@ class VideoPlayerController extends SuperController {
         cancelLabel: 'cancel'.tr,
       );
     }
-    if (value == null) return;
+    if (value == null || isClosed || generation != _sourceGeneration) return;
 
     // 关闭字幕
     if (value == 'close') {
       showTimedText.value = false;
+      _runtime.record(RuntimeEvent.subtitle_selected, {'status': 'disabled'});
       subtitles.value = [];
       subtitles.refresh();
       SmartDialog.showToast('toast_subtitle_closed'.tr);
@@ -877,30 +1032,17 @@ class VideoPlayerController extends SuperController {
 
     // 切换内置字幕
     if (value.startsWith('internal::')) {
-      final _value = value.replaceAll('internal::', '');
-      final track = await player.getSelectedTrack(IjkPlayerTrackType.TIMEDTEXT);
-      if (track == int.parse(_value)) {
-        if (showTimedText.value) {
-          SmartDialog.showToast('toast_current_subtitle'.tr);
-        }
-
-        if (!showTimedText.value) {
-          SmartDialog.showToast('toast_switch_success'.tr);
-        }
-
-        showTimedText.value = true; // 显示字幕
-        return;
+      final changed = await _selectNativeTrack(
+          value.substring('internal::'.length),
+          IjkPlayerTrackType.TIMEDTEXT,
+          generation,
+          attempt);
+      if (changed &&
+          !isClosed &&
+          generation == _sourceGeneration &&
+          identical(attempt, _attempt)) {
+        showTimedText.value = true;
       }
-
-      player.pause();
-      Future.delayed(Duration(milliseconds: 500), () async {
-        await player.selectTrack(int.parse(_value));
-        await player.seekTo(currentPos.value.inMilliseconds);
-        await player.start();
-
-        showTimedText.value = true; // 显示字幕
-        SmartDialog.showToast('toast_switch_success'.tr);
-      });
       return;
     }
 
@@ -957,6 +1099,8 @@ class VideoPlayerController extends SuperController {
 
       showTimedText.value = false;
       subtitles.value = data.subtitles;
+      _runtime
+          .record(RuntimeEvent.subtitle_loaded, {'count': subtitles.length});
       subtitles.refresh();
 
       SmartDialog.dismiss();
@@ -1039,12 +1183,14 @@ class VideoPlayerController extends SuperController {
 
   @override
   void onPaused() {
+    _runtime.record(RuntimeEvent.lifecycle_background);
     _resumeTimer?.cancel();
     unawaited(_suspendVideo());
   }
 
   @override
   void onResumed() {
+    _runtime.record(RuntimeEvent.lifecycle_resumed);
     _resumeTimer?.cancel();
     _background = false;
     pictureInPicture.consumeReturn();
@@ -1063,6 +1209,10 @@ class VideoPlayerController extends SuperController {
 
   @override
   void onClose() {
+    ++_sourceGeneration;
+    _runtime.playback(_candidateAttempt, RuntimeEvent.playback_cancelled);
+    _runtime.playback(_attempt, RuntimeEvent.playback_cancelled);
+    _acceptPlayerSignals = false;
     super.onClose();
     unawaited(_disc.dispose());
 

@@ -6,9 +6,27 @@ workflows:
     environment:
       flutter: 3.24.5
       xcode: 16.4
-      cocoapods: default
+      cocoapods: 1.17.0
       vars:
         COCOAPODS_DISABLE_STATS: "true"
+    triggering:
+      events: [push]
+      branch_patterns:
+        - {pattern: 'main', include: true}
+        - {pattern: 'release/*', include: true}
+      cancel_previous_builds: true
+    when:
+      changeset:
+        includes:
+          - 'lib/**'
+          - 'packages/**'
+          - 'ios/**'
+          - 'assets/**'
+          - 'pubspec.yaml'
+          - 'pubspec.lock'
+          - 'platform_capabilities.yaml'
+          - 'scripts/verify-ios-pods.sh'
+          - 'codemagic.yaml'
     scripts:
       - name: Report toolchain versions
         script: |
@@ -26,53 +44,15 @@ workflows:
           flutter pub get --enforce-lockfile
 
       - name: Install and validate CocoaPods
-        script: |
-          #!/usr/bin/env bash
-          set -euo pipefail
-          cd "$CM_BUILD_DIR/ios"
-          if [[ -f Podfile.lock ]] && grep -Eq '^  - OrderedSet \(5\.' Podfile.lock; then
-            pod update OrderedSet --repo-update
-          fi
-          pod install
-          if grep -Eq '^  - (DKImagePickerController|DKPhotoGallery|SwiftyGif)(/| \()' Podfile.lock; then
-            echo "ERROR: Legacy media picker dependencies are still enabled."
-            exit 1
-          fi
-          if grep -R -n -E -- '-l"?stdc\+\+"?([[:space:]]|$)' 'Pods/Target Support Files'; then
-            echo "ERROR: CocoaPods still links the removed libstdc++."
-            exit 1
-          fi
-          if grep -n -E 'stdc\+\+' 'Pods/Pods.xcodeproj/project.pbxproj'; then
-            echo "ERROR: CocoaPods project still references the removed libstdc++."
-            exit 1
-          fi
-          python3 - <<'PY'
-          from pathlib import Path
-          import plistlib
-          import subprocess
-
-          frameworks = list(Path('Pods/XIJKPlayer').rglob('*.framework'))
-          if not frameworks:
-              raise SystemExit('XIJKPlayer vendored framework not found')
-          device_frameworks = []
-          for framework in frameworks:
-              info = framework / 'Info.plist'
-              metadata = plistlib.loads(info.read_bytes()) if info.exists() else {}
-              executable = framework / metadata.get('CFBundleExecutable', framework.stem)
-              archs = subprocess.check_output(['xcrun', 'lipo', '-archs', str(executable)], text=True).split()
-              print(f'{executable}: {archs}')
-              if 'arm64' in archs and 'simulator' not in str(framework).lower():
-                  device_frameworks.append(framework)
-          if not device_frameworks:
-              raise SystemExit('XIJKPlayer does not contain a device arm64 binary')
-          PY
+        script: bash scripts/verify-ios-pods.sh
 
       - name: Build unsigned device application
         script: |
           #!/usr/bin/env bash
           set -euo pipefail
           cd "$CM_BUILD_DIR"
-          flutter build ios --release --no-codesign --no-pub
+          flutter build ios --release --no-codesign --no-pub --dart-define=APP_GIT_REVISION="$(git rev-parse --short HEAD)" --dart-define=APP_BUILD_CHANNEL=codemagic
+          bash scripts/verify-ios-pods.sh --post-build
 
       - name: Validate and package unsigned IPA
         script: |

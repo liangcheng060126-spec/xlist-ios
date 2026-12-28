@@ -1,3 +1,5 @@
+import 'package:xlist/common/platform_capabilities.dart';
+import 'package:xlist/common/capability_channel.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/services.dart';
@@ -7,8 +9,8 @@ import 'package:xlist/models/vmess_node.dart';
 import 'diagnostic_log.dart';
 
 class ProxyService extends GetxService with WidgetsBindingObserver {
-  static const channel = MethodChannel('io.xlist/proxy');
-  static const events = EventChannel('io.xlist/proxy_events');
+  static const channel = CapabilityMethodChannel('io.xlist/proxy');
+  static const events = CapabilityEventChannel('io.xlist/proxy_events');
   static ProxyService get to => Get.find<ProxyService>();
   final nodes = <VmessNode>[].obs;
   final selectedId = ''.obs, stage = 'idle'.obs, error = ''.obs;
@@ -25,6 +27,11 @@ class ProxyService extends GetxService with WidgetsBindingObserver {
       busy.value || ['starting', 'stopping'].contains(stage.value);
 
   Future<ProxyService> init() async {
+    if (!supportsAndroidChannel(PlatformCapability.proxy)) {
+      available.value = false;
+      loading.value = false;
+      return this;
+    }
     WidgetsBinding.instance.addObserver(this);
     _subscription = events.receiveBroadcastStream().listen((value) {
       if (value is Map) _state(value);

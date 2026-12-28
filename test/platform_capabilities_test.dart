@@ -1,0 +1,110 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:xlist/common/capability_channel.dart';
+import 'package:xlist/common/platform_capabilities.dart';
+import 'package:xlist/services/runtime_diagnostics.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  tearDown(() async {
+    debugDefaultTargetPlatformOverride = null;
+    await RuntimeDiagnostics.instance.clear();
+  });
+  test('YAML and compile-time matrix exactly match all 28 capabilities', () {
+    final rows = File('platform_capabilities.yaml')
+        .readAsLinesSync()
+        .where((line) => line.trim().startsWith('- {'))
+        .map((line) => jsonDecode(line.trim().substring(2)) as Map)
+        .toList();
+    expect(rows.length, 28);
+    expect(capabilityMatrix.length, rows.length);
+    for (final row in rows) {
+      final cap = PlatformCapability.values.byName(row['id'] as String);
+      final entry = capabilityMatrix[cap]!;
+      expect(entry.android.name, row['android'], reason: cap.name);
+      expect(entry.ios.name, row['ios'], reason: cap.name);
+      expect(entry.stage, row['stage']);
+      expect(entry.channels, row['channels']);
+      for (final key in [
+        'implementation',
+        'fallback',
+        'validation',
+        'signals'
+      ]) {
+        expect(row[key], isNotEmpty);
+      }
+    }
+  });
+  test('all 11 application channels have one owner and guarded constructors',
+      () {
+    final channels = capabilityMatrix.values.expand((e) => e.channels).toList();
+    expect(channels.length, 11);
+    expect(channels.toSet().length, 11);
+    final found = <String>{};
+    final pattern = RegExp(
+        r'''(?:MethodChannel|EventChannel)\(\s*['"](io\.xlist/[^'"]+)''');
+    for (final file in Directory('lib')
+        .listSync(recursive: true)
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.dart'))) {
+      final text = file.readAsStringSync();
+      found.addAll(pattern.allMatches(text).map((m) => m[1]!));
+      expect(
+          RegExp(r'''(?<!Capability)(?:MethodChannel|EventChannel)\(\s*['"]io\.xlist/''')
+              .hasMatch(text),
+          isFalse,
+          reason: file.path);
+    }
+    expect(found, channels.toSet());
+  });
+  test('release always uses host and never accepts a simulated override', () {
+    expect(
+        resolveCapabilityProfile(TargetPlatform.android, 'ios', release: true),
+        CapabilityProfile.android);
+    expect(
+        resolveCapabilityProfile(TargetPlatform.iOS, 'android', release: true),
+        CapabilityProfile.ios);
+    expect(
+        resolveCapabilityProfile(TargetPlatform.android, 'ios', release: false),
+        CapabilityProfile.ios);
+    expect(resolveCapabilityProfile(TargetPlatform.iOS, 'auto', release: false),
+        CapabilityProfile.ios);
+  });
+  test('iOS profile performs zero Android MethodChannel or EventChannel calls',
+      () async {
+    debugDefaultTargetPlatformOverride = requestedCapabilityProfile == 'ios'
+        ? TargetPlatform.android
+        : TargetPlatform.iOS;
+    expect(capabilityProfile, CapabilityProfile.ios);
+    if (requestedCapabilityProfile == 'ios') {
+      expect(hostPlatform, TargetPlatform.android);
+      expect(simulated, isTrue);
+    }
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var calls = 0;
+    final channels = capabilityMatrix.values.expand((e) => e.channels);
+    for (final name in channels) {
+      messenger.setMockMethodCallHandler(MethodChannel(name), (_) async {
+        calls++;
+        return null;
+      });
+      expect(await CapabilityMethodChannel(name).invokeMethod('probe'), isNull);
+      expect(
+          await CapabilityMethodChannel(name).invokeMapMethod('probe'), isNull);
+      expect(await CapabilityMethodChannel(name).invokeListMethod('probe'),
+          isNull);
+      expect(
+          await CapabilityEventChannel(name).receiveBroadcastStream().toList(),
+          isEmpty);
+      messenger.setMockMethodCallHandler(MethodChannel(name), null);
+    }
+    expect(calls, 0);
+    expect(supportsAndroidChannel(PlatformCapability.proxy), isFalse);
+    expect(supportsCapability(PlatformCapability.discMedia), isFalse);
+    expect(supportsCapability(PlatformCapability.videoPlayback), isTrue);
+  });
+}

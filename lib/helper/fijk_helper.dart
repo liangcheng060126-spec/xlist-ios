@@ -1,3 +1,4 @@
+import 'package:xlist/services/runtime_diagnostics.dart';
 import 'package:get/get.dart';
 import 'package:fijkplayer/fijkplayer.dart';
 
@@ -18,14 +19,15 @@ class FijkHelper {
   }) async {
     final hardware =
         hardwareDecode ?? Get.find<PreferencesStorage>().isHardwareDecode.val;
+    RuntimeDiagnostics.instance.record(RuntimeEvent.decoder_request, {'decoder': hardware ? 'hardware' : 'software'});
     // Finish every native option before prepareAsync / setDataSource can start.
     final options = <String, dynamic>{
       'framedrop': 5,
-      if (supportsAndroidNativeFeatures) ...{
+      if (!kIsWeb && hostPlatform == TargetPlatform.android) ...{
         'mediacodec': hardware ? 1 : 0,
         'mediacodec-hevc': hardware ? 1 : 0,
       },
-      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS)
+      if (!kIsWeb && hostPlatform == TargetPlatform.iOS)
         'videotoolbox': hardware ? 1 : 0,
       'enable-accurate-seek': 1,
       'soundtouch': 1,

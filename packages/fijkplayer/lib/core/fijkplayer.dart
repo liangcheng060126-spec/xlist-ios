@@ -448,7 +448,12 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
     } else {
       FijkLog.i("$this invoke seekTo msec:$msec");
       _seeking = true;
-      _channel.invokeMethod("seekTo", <String, dynamic>{"msec": msec});
+      try {
+        await _channel.invokeMethod("seekTo", <String, dynamic>{"msec": msec});
+      } catch (_) {
+        _seeking = false;
+        rethrow;
+      }
     }
   }
 
@@ -524,7 +529,8 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
           track, "track must be not null and greater than 0"));
     } else {
       FijkLog.i("$this invoke selectTrack $track");
-      _channel.invokeMethod("selectTrack", <String, dynamic>{"track": track});
+      await _channel
+          .invokeMethod("selectTrack", <String, dynamic>{"track": track});
     }
   }
 

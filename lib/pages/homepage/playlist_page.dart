@@ -56,7 +56,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
       if (mounted && generation == _generation) {
         setState(() => _rows = rows
             .where((row) =>
-                supportsAndroidNativeFeatures ||
+                supportsAndroidChannel(PlatformCapability.discMedia) ||
                 !(row['name'] as String? ?? '').toLowerCase().endsWith('.iso'))
             .toList());
       }
@@ -70,7 +70,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
   }
 
   Future<void> _open(Map<String, Object?> row) async {
-    if (!supportsAndroidNativeFeatures &&
+    if (!supportsAndroidChannel(PlatformCapability.discMedia) &&
         (row['name'] as String? ?? '').toLowerCase().endsWith('.iso')) return;
     final type = row['type'] as int;
     final path = row['path'] as String;

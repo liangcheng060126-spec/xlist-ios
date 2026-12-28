@@ -1,5 +1,5 @@
+import 'package:xlist/common/capability_channel.dart';
 import 'dart:convert';
-import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'diagnostic_log.dart';
 import 'package:xlist/storages/preferences_storage.dart';
@@ -31,7 +31,7 @@ class LanShareSource {
 }
 
 class LanShareService extends GetxService {
-  static const channel = MethodChannel('io.xlist/lan_share');
+  static const channel = CapabilityMethodChannel('io.xlist/lan_share');
   static LanShareService get to => Get.find<LanShareService>();
   final running = false.obs, busy = false.obs;
   final folder = false.obs;

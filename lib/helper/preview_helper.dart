@@ -21,7 +21,7 @@ class PreviewHelper {
     final videoSupportTypes =
         Get.find<PreferencesStorage>().videoSupportTypes.val;
     final ext = p.extension(name).replaceAll('.', '').toLowerCase();
-    if (ext == 'iso') return supportsAndroidNativeFeatures;
+    if (ext == 'iso') return supportsAndroidChannel(PlatformCapability.discMedia);
     return videoSupportTypes.contains(ext);
   }
 

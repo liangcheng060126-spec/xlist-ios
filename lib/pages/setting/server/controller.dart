@@ -1,3 +1,6 @@
+import 'package:xlist/helper/diagnostic_share.dart';
+import 'package:xlist/common/platform_capabilities.dart';
+import 'package:xlist/common/capability_channel.dart';
 import 'package:sqflite/sqflite.dart' as sql;
 import 'dart:convert';
 import 'dart:io';
@@ -97,8 +100,8 @@ class ServerController extends GetxController {
         ServerBackup.decode(text);
         final fileName =
             'xlist-servers-${DateTime.now().millisecondsSinceEpoch}.json';
-        if (Platform.isAndroid) {
-          final saved = await const MethodChannel('io.xlist/server_backup')
+        if (supportsAndroidChannel(PlatformCapability.serverBackup)) {
+          final saved = await const CapabilityMethodChannel('io.xlist/server_backup')
               .invokeMethod<bool>(
                   'saveJson', {'content': text, 'fileName': fileName});
           if (saved == true) SmartDialog.showToast('JSON 配置已保存（含密码）');
@@ -107,7 +110,7 @@ class ServerController extends GetxController {
         final directory = await getTemporaryDirectory();
         final file = File('${directory.path}/$fileName');
         await file.writeAsString(text, flush: true);
-        await Share.shareXFiles(
+        await DiagnosticShare.shareXFiles(
             [XFile(file.path, mimeType: 'application/json')],
             subject: 'Xlist 服务器配置',
             sharePositionOrigin: sharePositionOrigin(Get.context));

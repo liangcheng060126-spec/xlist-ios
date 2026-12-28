@@ -1,6 +1,7 @@
+import 'package:xlist/common/capability_channel.dart';
 import 'dart:async';
 import 'dart:convert';
-import 'package:flutter/foundation.dart';
+import 'package:xlist/common/platform_capabilities.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -8,7 +9,7 @@ import 'diagnostic_log.dart';
 
 /// A video route owns its PiP callbacks; stale routes cannot control a new player.
 class PictureInPictureSession {
-  static const channel = MethodChannel('io.xlist/picture_in_picture');
+  static const channel = CapabilityMethodChannel('io.xlist/picture_in_picture');
   static PictureInPictureSession? _owner;
   static int _serial = 0;
   final String id = '${DateTime.now().microsecondsSinceEpoch}:${_serial++}';
@@ -23,7 +24,7 @@ class PictureInPictureSession {
   bool get keepPlaying => presenting.value || _entering;
 
   Future<void> attach() async {
-    if (defaultTargetPlatform != TargetPlatform.android) return;
+    if (!supportsAndroidChannel(PlatformCapability.pictureInPicture)) return;
     _owner = this;
     channel.setMethodCallHandler(_receive);
     try {

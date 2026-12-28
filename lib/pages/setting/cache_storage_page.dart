@@ -1,3 +1,5 @@
+import 'package:xlist/common/platform_capabilities.dart';
+import 'package:xlist/common/capability_channel.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
@@ -9,7 +11,7 @@ class CacheStoragePage extends StatefulWidget {
 }
 
 class _CacheStoragePageState extends State<CacheStoragePage> {
-  static const channel = MethodChannel('io.xlist/cache_storage');
+  static const channel = CapabilityMethodChannel('io.xlist/cache_storage');
   bool custom = false, busy = false;
   String directory = '', error = '';
   List<Map<String, dynamic>> entries = [];
@@ -20,6 +22,7 @@ class _CacheStoragePageState extends State<CacheStoragePage> {
   }
 
   Future<void> refresh() async {
+    if (!supportsAndroidChannel(PlatformCapability.cacheStorage)) return;
     try {
       final status = await channel.invokeMapMethod<String, dynamic>('status');
       final list = await channel.invokeListMethod<dynamic>('list') ?? [];
@@ -38,6 +41,7 @@ class _CacheStoragePageState extends State<CacheStoragePage> {
   }
 
   Future<void> action(String method) async {
+    if (!supportsAndroidChannel(PlatformCapability.cacheStorage)) return;
     if (busy) return;
     setState(() => busy = true);
     try {

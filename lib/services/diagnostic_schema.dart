@@ -1,0 +1,302 @@
+// Wire values intentionally use stable snake_case names.
+// ignore_for_file: constant_identifier_names
+import 'dart:async';
+import 'package:flutter/services.dart';
+
+enum InitializationState { notStarted, initializing, ready, failed }
+
+enum FailureKind { missing_plugin, platform_exception, timeout, unexpected }
+
+FailureKind classifyFailure(Object error) => error is MissingPluginException
+    ? FailureKind.missing_plugin
+    : error is PlatformException
+        ? FailureKind.platform_exception
+        : error is TimeoutException
+            ? FailureKind.timeout
+            : FailureKind.unexpected;
+
+enum ProbeId {
+  app_build,
+  platform_identity,
+  capabilities_snapshot,
+  storage_support,
+  storage_documents,
+  storage_temporary,
+  diagnostics_storage,
+  database_ready,
+  device_info_ready,
+  audio_service_mode,
+  download_init,
+  servers_summary,
+  session_previous,
+  session_current,
+}
+
+enum ProbeStatus { passed, degraded, failed, unknown, untested }
+
+enum RuntimeEvent {
+  app_ready,
+  app_core_failed,
+  global_exception,
+  notification_init_native,
+  notification_init_fallback,
+  download_init,
+  download_enqueued,
+  download_completed,
+  download_failed,
+  playback_attempt,
+  playback_sample,
+  playback_source_ready,
+  playback_prepared,
+  playback_started,
+  playback_first_frame,
+  playback_failed,
+  playback_cancelled,
+  playback_superseded,
+  decoder_request,
+  decoder_software_recovery,
+  track_loaded,
+  track_selected,
+  subtitle_loaded,
+  subtitle_selected,
+  lifecycle_background,
+  lifecycle_resumed,
+  thumbnail_sample,
+  thumbnail_resolvable,
+  thumbnail_loaded,
+  thumbnail_backup,
+  thumbnail_icon,
+  http_complete,
+  image_save,
+  share_result,
+  capability_blocked_attempt,
+  capability_fallback_used,
+}
+
+enum PlaybackStage {
+  source,
+  options,
+  prepare,
+  render,
+  track,
+  subtitle,
+  lifecycle
+}
+
+/// Export boundary: unknown keys and arbitrary text are discarded, never redacted.
+/// Extending a field requires an explicit schema and privacy test change.
+class DiagnosticWhitelist {
+  static const capabilityNames = <String>{
+    'remoteBrowse',
+    'authentication',
+    'database',
+    'preferences',
+    'videoPlayback',
+    'audioPlayback',
+    'hardwareDecoder',
+    'audioTracks',
+    'subtitles',
+    'backgroundAudio',
+    'downloads',
+    'imageSave',
+    'systemShare',
+    'filePicker',
+    'serverBackup',
+    'serverThumbnails',
+    'videoThumbnails',
+    'cacheStorage',
+    'readerDisplay',
+    'proxy',
+    'discMedia',
+    'pictureInPicture',
+    'localFiles',
+    'processDiagnostics',
+    'lanShare',
+    'storage',
+    'deviceInfo',
+    'runtimeDiagnostics'
+  };
+  static final _vocabulary = <String, Set<String>>{
+    'hostPlatform': {
+      'android',
+      'iOS',
+      'ios',
+      'web',
+      'linux',
+      'windows',
+      'macOS',
+      'fuchsia',
+      'unknown'
+    },
+    'capabilityProfile': {'android', 'ios', 'unknown'},
+    'buildChannel': {'codemagic', 'github-actions', 'local', 'unknown'},
+    'deviceClass': {'iPhone', 'iPad', 'simulator', 'unknown'},
+    'state': {...InitializationState.values.map((e) => e.name)},
+    'portState': {...InitializationState.values.map((e) => e.name)},
+    'callback': {...InitializationState.values.map((e) => e.name)},
+    'plugin': {...InitializationState.values.map((e) => e.name)},
+    'failure': {...FailureKind.values.map((e) => e.name), 'other', 'unknown'},
+    'mode': {'nativeAudioService', 'dartFallback', 'uninitialized', 'unknown'},
+    'scheme': {'http', 'https', 'invalid', 'other'},
+    'address': {
+      'private',
+      'public',
+      'loopback',
+      'linkLocal',
+      'hostname',
+      'invalid',
+      'other'
+    },
+    'status': {
+      ...ProbeStatus.values.map((e) => e.name),
+      'success',
+      'error',
+      'timeout',
+      'dismissed',
+      'unavailable',
+      'completed',
+      'cancelled',
+      'superseded',
+      'disabled',
+      'available',
+      'unknown'
+    },
+    'stage': {...PlaybackStage.values.map((e) => e.name), 'other'},
+    'api': {'auth_login', 'me', 'fs_list', 'fs_get', 'fs_dirs', 'other'},
+    'elapsed': {'lt250', 'lt1000', 'lt5000', 'gte5000'},
+    'decoder': {'hardware', 'software'},
+    'persistence': {'success', 'failed', 'timeout', 'unavailable', 'unknown'},
+  };
+  static const _bools = {
+    'release',
+    'simulated',
+    'isPhysicalDevice',
+    'hasBasePath',
+    'available',
+    'writable',
+    'readable',
+    'deleted'
+  };
+  static final _counts = {
+    'schema_version',
+    'revision',
+    'count',
+    'passed',
+    'degraded',
+    'failed',
+    'unknown',
+    'untested'
+  };
+  static const _summaryKeys = {'counters', 'errors', 'events', 'http'};
+  static final _dataKeys = {
+    ..._vocabulary.keys,
+    ..._bools,
+    ..._counts,
+    'version',
+    'systemVersion',
+    'build',
+    'gitRevision',
+    'machine',
+    'checkedAt',
+    'port',
+    'httpStatus',
+    'capabilities',
+    'servers',
+    'current',
+    'previous',
+  };
+  static Map<String, Object?> _object(Map input, Set<String> keys, int depth) {
+    final result = <String, Object?>{};
+    for (final entry in input.entries) {
+      if (entry.key is! String || !keys.contains(entry.key)) continue;
+      final safe = value(entry.key as String, entry.value, depth + 1);
+      if (safe != null) result[entry.key as String] = safe;
+    }
+    return result;
+  }
+
+  static Object? value(String key, Object? input, [int depth = 0]) {
+    if (depth > 8) return null;
+    if (key == 'data' && input is Map) return _object(input, _dataKeys, depth);
+    if ((key == 'current' || key == 'previous') && input is Map)
+      return _object(input, _summaryKeys, depth);
+    if (key == 'probes' && input is Map) {
+      return <String, Object?>{
+        for (final id in ProbeId.values)
+          if (input[id.name] is Map)
+            id.name:
+                _object(input[id.name] as Map, {'status', 'data'}, depth + 1),
+      };
+    }
+    if (key == 'counters' && input is Map) {
+      return <String, int>{
+        for (final event in RuntimeEvent.values)
+          if (input[event.name] is int &&
+              (input[event.name] as int) >= 0 &&
+              (input[event.name] as int) <= 1000000000)
+            event.name: input[event.name] as int,
+      };
+    }
+    if (key == 'capabilities' && input is Map) {
+      return <String, String>{
+        for (final name in capabilityNames)
+          if ({'shared', 'native', 'fallback', 'disabled'}
+              .contains(input[name]))
+            name: input[name] as String,
+      };
+    }
+    final rowKeys = <String, Set<String>>{
+      'errors': {'stage', 'failure', 'count'},
+      'events': {'event', 'data'},
+      'http': {'api', 'httpStatus', 'status', 'elapsed', 'count'},
+      'servers': {'scheme', 'address', 'port', 'hasBasePath', 'count'},
+    };
+    if (rowKeys.containsKey(key) && input is List) {
+      return input
+          .whereType<Map>()
+          .take(key == 'events' ? 64 : 32)
+          .map((row) => _object(row, rowKeys[key]!, depth + 1))
+          .toList();
+    }
+    if (_bools.contains(key) && input is bool) return input;
+    if (input is int) {
+      if (key == 'port') return input >= 1 && input <= 65535 ? input : null;
+      if (key == 'httpStatus')
+        return input >= 100 && input <= 599 ? input : null;
+      if (_counts.contains(key))
+        return input >= 0 && input <= 1000000000 ? input : null;
+      return null;
+    }
+    if (input is! String) return null;
+    if (_vocabulary.containsKey(key))
+      return _vocabulary[key]!.contains(input) ? input : null;
+    if (key == 'event')
+      return RuntimeEvent.values.any((e) => e.name == input) ? input : null;
+    final patterns = <String, String>{
+      'gitRevision': r'^[a-f0-9]{7,40}$',
+      'version': r'^\d{1,3}(\.\d{1,3}){1,2}$',
+      'systemVersion': r'^\d{1,3}(\.\d{1,3}){1,2}$',
+      'build': r'^\d{1,8}$',
+      'machine': r'^(iPhone|iPad)\d{1,3},\d{1,3}$|^(arm64|x86_64|i386)$',
+      'checkedAt': r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3,6}Z$',
+    };
+    return patterns.containsKey(key) &&
+            (input == 'unknown' || RegExp(patterns[key]!).hasMatch(input))
+        ? input
+        : null;
+  }
+
+  static Map<String, Object?> map(Map input) => _object(
+      input,
+      {..._dataKeys, ..._summaryKeys, 'probes', 'schema_version', 'checkedAt'},
+      0);
+}
+
+class ProbeResult {
+  ProbeResult(this.id, this.status, [Map<String, Object?> data = const {}])
+      : data = Map.unmodifiable(DiagnosticWhitelist.map(data));
+  final ProbeId id;
+  final ProbeStatus status;
+  final Map<String, Object?> data;
+  Map<String, Object?> toJson() => {'status': status.name, 'data': data};
+}

@@ -1,3 +1,4 @@
+import 'package:xlist/common/capability_channel.dart';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:collection/collection.dart' show compareNatural;
@@ -106,7 +107,7 @@ class LocalEntry {
 
 class LocalFilesApi {
   const LocalFilesApi();
-  static const channel = MethodChannel('io.xlist/local_files');
+  static const channel = CapabilityMethodChannel('io.xlist/local_files');
   Future<LocalEntry?> chooseRoot() async {
     final row = await channel.invokeMapMethod<dynamic, dynamic>('chooseRoot');
     return row == null ? null : LocalEntry.fromMap(row);

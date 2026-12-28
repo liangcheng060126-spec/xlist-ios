@@ -1,11 +1,13 @@
-param(
-    [ValidateSet('doctor', 'deps', 'test', 'verify-playback', 'analyze', 'devices', 'run', 'apk', 'install-root', 'logs')]
+﻿param(
+    [ValidateSet('doctor', 'deps', 'test', 'verify-ios', 'verify-playback', 'analyze', 'devices', 'run', 'apk', 'install-root', 'logs')]
     [string]$Action = 'doctor',
     [string]$Device,
     [string]$NodePath = 'node.exe',
     [string]$ApkPath,
     [ValidateSet('arm64', 'universal')]
-    [string]$ApkArchitecture = 'arm64'
+    [string]$ApkArchitecture = 'arm64',
+    [ValidateSet('auto', 'android', 'ios')]
+    [string]$CapabilityProfile = 'auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,12 +22,45 @@ $env:FLUTTER_STORAGE_BASE_URL = 'https://storage.flutter-io.cn'
 if (!$env:ANDROID_HOME) {
     $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
 }
+function Assert-UnguardedDevice {
+    param([string]$Adb, [string]$Serial)
+    $guardFile = Join-Path $PSScriptRoot 'guarded-devices.local.txt'
+    $guardedSerials = @()
+    if (Test-Path -LiteralPath $guardFile) { $guardedSerials = [IO.File]::ReadAllLines($guardFile) }
+    if ($guardedSerials -contains $Serial) { throw 'Use adb_usb_guard safe_install.py on this protected phone.' }
+    $model = & $Adb -s $Serial shell getprop ro.product.model
+    if ($LASTEXITCODE -ne 0 -or !$model) { throw 'Cannot identify selected phone safely.' }
+    if ("$model".Trim() -eq 'V2547DA') { throw 'Use adb_usb_guard safe_install.py on this protected phone.' }
+}
 Push-Location $projectRoot
 try {
     switch ($Action) {
         doctor  { & $flutter doctor -v }
         deps    { & $flutter pub get --enforce-lockfile }
         test    { & $flutter test --no-pub }
+        'verify-ios' {
+            $versionJson = & $flutter --version --machine
+            if ($LASTEXITCODE -ne 0) { throw 'Flutter version check failed' }
+            $versions = ($versionJson -join "`n") | ConvertFrom-Json
+            if ($versions.frameworkVersion -ne '3.24.5' -or $versions.dartSdkVersion -notlike '3.5.4*') {
+                throw 'Expected local Flutter 3.24.5 / Dart 3.5.4'
+            }
+            Write-Output 'Flutter 3.24.5 / Dart 3.5.4 verified'
+            & $flutter pub get --enforce-lockfile
+            if ($LASTEXITCODE -ne 0) { throw 'Locked package installation failed' }
+            & python (Join-Path $PSScriptRoot 'verify-ios-config.py')
+            if ($LASTEXITCODE -ne 0) { throw 'iOS configuration verification failed' }
+            # Existing repository warnings/info remain visible; errors fail the gate.
+            & $flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings
+            if ($LASTEXITCODE -ne 0) { throw 'Flutter analyzer errors' }
+            & $flutter test --no-pub
+            if ($LASTEXITCODE -ne 0) { throw 'iOS and Android regression tests failed' }
+            & $flutter test --no-pub --dart-define=CAPABILITY_PROFILE=ios test/platform_capabilities_test.dart
+            if ($LASTEXITCODE -ne 0) { throw 'Simulated iOS channel isolation failed' }
+            Write-Output 'LOCAL PASS / 本机已通过: locked dependencies, matrix/config checks, analyzer (0 errors), full regressions and simulated iOS guards.'
+            Write-Output 'CLOUD PENDING / 待云端验证: deployment CocoaPods, device arm64 framework, unsigned iOS application and IPA.'
+            Write-Output 'DEVICE PENDING / 待真机验收: iPhone/iPad playback, background audio, downloads, Photos, share sheet and safe report.'
+        }
         'verify-playback' {
             $node = (Get-Command $NodePath -CommandType Application -ErrorAction Stop).Source
             & $flutter test --no-pub --reporter expanded --timeout 35s `
@@ -48,14 +83,30 @@ try {
         devices { & $flutter devices }
         logs { & (Join-Path $PSScriptRoot 'collect-logs.ps1') -Device $Device }
         run {
-            if ($Device) { & $flutter run -d $Device }
-            else { & $flutter run }
+            $adb = Join-Path $env:ANDROID_HOME 'platform-tools\adb.exe'
+            if (Test-Path -LiteralPath $adb) {
+                $connected = & $adb devices
+                if ($LASTEXITCODE -ne 0) { throw 'Unable to verify protected devices before flutter run.' }
+                $serials = @($connected | ForEach-Object {
+                    if ($_ -match '^(\S+)\s+(device|offline|unauthorized)\b') { $Matches[1] }
+                })
+                foreach ($serial in $serials) {
+                    # A missing explicit selection could route Flutter to any phone.
+                    if ($Device -in @('windows', 'chrome', 'edge', 'web-server')) { continue }
+                    if ($Device -and $serials -contains $Device -and $Device -ne $serial) { continue }
+                    Assert-UnguardedDevice -Adb $adb -Serial $serial
+                }
+            } elseif (!$Device -or $Device -notin @('windows', 'chrome', 'edge', 'web-server')) {
+                throw 'ADB unavailable: cannot verify the selected phone before flutter run.'
+            }
+            if ($Device) { & $flutter run -d $Device "--dart-define=CAPABILITY_PROFILE=$CapabilityProfile" }
+            else { & $flutter run "--dart-define=CAPABILITY_PROFILE=$CapabilityProfile" }
         }
         apk {
             $apkPlatforms = if ($ApkArchitecture -eq 'universal') {
                 'android-arm,android-arm64,android-x64'
             } else { 'android-arm64' }
-            & $flutter build apk --release --no-pub --target-platform $apkPlatforms --tree-shake-icons
+            & $flutter build apk --release --no-pub --target-platform $apkPlatforms --tree-shake-icons "--dart-define=CAPABILITY_PROFILE=$CapabilityProfile"
         }
         install-root {
             $adb = Join-Path $env:ANDROID_HOME 'platform-tools\adb.exe'
@@ -64,14 +115,7 @@ try {
             $serial = & $adb @selector get-serialno
             if ($LASTEXITCODE -ne 0 -or !$serial -or $serial -eq 'unknown') { throw 'Select one connected device.' }
             $selector = @('-s', $serial)
-            $model = & $adb @selector shell getprop ro.product.model
-            if ($LASTEXITCODE -ne 0 -or !$model) { throw 'Cannot identify selected device.' }
-            # Device-specific exceptions stay on the developer's machine.
-            $guardFile = Join-Path $PSScriptRoot 'guarded-devices.local.txt'
-            $guarded = (Test-Path -LiteralPath $guardFile) -and ([IO.File]::ReadAllLines($guardFile) -contains $serial)
-            if ($guarded -or $model -eq 'V2547DA') {
-                throw 'Use the adb_usb_guard safe_install.py helper on this phone.'
-            }
+            Assert-UnguardedDevice -Adb $adb -Serial $serial
             if ($ApkPath) {
                 $apk = (Resolve-Path -LiteralPath $ApkPath).Path
                 if (![IO.File]::Exists($apk) -or [IO.Path]::GetExtension($apk) -ne '.apk') { throw 'Expected a release APK file.' }

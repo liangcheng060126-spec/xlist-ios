@@ -1,10 +1,11 @@
-import 'package:flutter/foundation.dart';
+import 'package:xlist/common/capability_channel.dart';
+import 'package:xlist/common/platform_capabilities.dart';
 import 'package:flutter/services.dart';
 import 'diagnostic_log.dart';
 
 /// A lease keeps overlapping reader routes from restoring each other's display.
 class ReaderDisplaySession {
-  static const channel = MethodChannel('io.xlist/reader_display');
+  static const channel = CapabilityMethodChannel('io.xlist/reader_display');
   static int _next = 0;
   final String _id = '${DateTime.now().microsecondsSinceEpoch}:${_next++}';
   bool _open = false;
@@ -25,7 +26,7 @@ class ReaderDisplaySession {
   }
 
   Future<void> _send(String method) async {
-    if (defaultTargetPlatform != TargetPlatform.android) return;
+    if (!supportsAndroidChannel(PlatformCapability.readerDisplay)) return;
     try {
       await channel.invokeMethod<void>(method, {'id': _id});
     } on MissingPluginException {

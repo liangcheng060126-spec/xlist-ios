@@ -9,10 +9,20 @@ import 'package:xlist/constants/index.dart';
 import 'package:xlist/pages/audio_player/index.dart';
 import 'package:xlist/pages/video_player/index.dart';
 import 'package:xlist/services/diagnostic_log.dart';
+import 'runtime_diagnostics.dart';
+
+enum NotificationRuntimeMode {
+  uninitialized,
+  nativeAudioService,
+  dartFallback,
+  failed
+}
 
 // PlayerNotificationService https://pub.dev/packages/audio_service
 class PlayerNotificationService extends GetxService {
   static PlayerNotificationService get to => Get.find();
+  NotificationRuntimeMode runtimeMode = NotificationRuntimeMode.uninitialized;
+  FailureKind? failure;
 
   late PlayerNotificationHandler _audioHandler;
   PlayerNotificationHandler get audioHandler => _audioHandler;
@@ -20,7 +30,23 @@ class PlayerNotificationService extends GetxService {
   // Init
   Future<PlayerNotificationService> init() async {
     try {
-      _audioHandler = await AudioService.init(
+      _audioHandler =
+          await createNativeHandler().timeout(const Duration(seconds: 3));
+      runtimeMode = NotificationRuntimeMode.nativeAudioService;
+      failure = null;
+      RuntimeDiagnostics.instance.record(RuntimeEvent.notification_init_native);
+    } catch (error, stack) {
+      DiagnosticLog.instance.error('notification.init_failed', error, stack);
+      _audioHandler = PlayerNotificationHandler();
+      failure = classifyFailure(error);
+      runtimeMode = NotificationRuntimeMode.dartFallback;
+      RuntimeDiagnostics.instance.record(
+          RuntimeEvent.notification_init_fallback, {'failure': failure!.name});
+    }
+    return this;
+  }
+
+  Future<PlayerNotificationHandler> createNativeHandler() => AudioService.init(
         builder: () => PlayerNotificationHandler(),
         config: AudioServiceConfig(
           androidNotificationChannelId: 'io.xlist.channel.audio',
@@ -30,12 +56,6 @@ class PlayerNotificationService extends GetxService {
           fastForwardInterval: const Duration(seconds: 15),
         ),
       );
-    } catch (error, stack) {
-      DiagnosticLog.instance.error('notification.init_failed', error, stack);
-      _audioHandler = PlayerNotificationHandler();
-    }
-    return this;
-  }
 }
 
 class PlayerNotificationHandler extends BaseAudioHandler

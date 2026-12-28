@@ -1,3 +1,4 @@
+import 'package:xlist/helper/diagnostic_share.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:get/get.dart';
@@ -28,6 +29,7 @@ class DownloadController extends GetxController with WidgetsBindingObserver {
   final _versions = <String, int>{};
   Timer? _timer;
   StreamSubscription<DownloadUpdate>? _subscription;
+  bool get serviceAvailable => Get.isRegistered<DownloadService>() && DownloadService.to.available;
   bool _sampling = false;
   bool _foreground = true;
   int _ticks = 0;
@@ -40,6 +42,7 @@ class DownloadController extends GetxController with WidgetsBindingObserver {
     super.onInit();
 
     WidgetsBinding.instance.addObserver(this);
+    if (!serviceAvailable) { isFirstLoading.value = false; return; }
     _subscription = DownloadService.to.updates.listen((event) {
       if (!isClosed)
         updateDownloadStatus(
@@ -52,7 +55,12 @@ class DownloadController extends GetxController with WidgetsBindingObserver {
     }
   }
 
+  Future<void> pause(String taskId) async {
+    if (serviceAvailable) await FlutterDownloader.pause(taskId: taskId);
+  }
+
   void _startSampling() {
+    if (!serviceAvailable) return;
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1),
         (_) => sample(refreshTasks: ++_ticks % 3 == 0));
@@ -83,7 +91,7 @@ class DownloadController extends GetxController with WidgetsBindingObserver {
           totalBytes: entity.size);
 
   Future<void> sample({bool refreshTasks = false}) async {
-    if (_sampling || isClosed || !_foreground) return;
+    if (!serviceAvailable || _sampling || isClosed || !_foreground) return;
     _sampling = true;
     try {
       if (refreshTasks) {
@@ -194,6 +202,7 @@ class DownloadController extends GetxController with WidgetsBindingObserver {
   /// [task] 任务
   /// [entity] 下载实体
   void open(DownloadTask task, DownloadEntity entity) async {
+    if (!serviceAvailable) return;
     if (task.status != DownloadTaskStatus.complete) {
       SmartDialog.showToast('toast_download_unfinished'.tr);
       return;
@@ -235,7 +244,7 @@ class DownloadController extends GetxController with WidgetsBindingObserver {
 
     // 打开文件
     if (!await FlutterDownloader.open(taskId: task.taskId)) {
-      await Share.shareXFiles([XFile(filePath(task, entity))],
+      await DiagnosticShare.shareXFiles([XFile(filePath(task, entity))],
           sharePositionOrigin: sharePositionOrigin(Get.context));
     }
   }
@@ -244,6 +253,7 @@ class DownloadController extends GetxController with WidgetsBindingObserver {
   /// [id] 下载 id
   /// [taskId] 任务 id
   Future<void> resume(int id, String taskId) async {
+    if (!serviceAvailable) return;
     // Keep metadata before awaiting native resume: periodic reconciliation can
     // temporarily remove the old task ID once native has replaced it.
     final task = tasks.firstWhereOrNull((t) => t.taskId == taskId);
@@ -298,6 +308,7 @@ class DownloadController extends GetxController with WidgetsBindingObserver {
   /// [id] 下载 id
   /// [taskId] 任务 id
   void delete(int id, String taskId) async {
+    if (!serviceAvailable) return;
     final ok = await showOkCancelAlertDialog(
       context: Get.context!,
       title: 'dialog_prompt_title'.tr,

@@ -116,7 +116,7 @@ class _MoreBottomSheetState extends State<MoreBottomSheet> {
           children: [
             _buildTitle(),
             SizedBox(height: 30.h),
-            if (supportsAndroidNativeFeatures && FolderOrder.isFolder(object))
+            if (supportsAndroidChannel(PlatformCapability.lanShare) && FolderOrder.isFolder(object))
               _buildListItem(
                 title: '局域网分享文件夹',
                 icon: CupertinoIcons.wifi,

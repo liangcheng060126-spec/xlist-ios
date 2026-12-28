@@ -59,7 +59,7 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
     }
     items.add(PullDownMenuItem(
         title: '手势设置', onTap: () => Get.to(() => const GestureSettingsPage())));
-    if (supportsAndroidNativeFeatures) {
+    if (supportsAndroidChannel(PlatformCapability.lanShare)) {
       items.add(PullDownMenuItem(
         title: '局域网分享本集',
         onTap: _share,

@@ -1,0 +1,94 @@
+# Xlist Android→iOS 映射与渐进适配大纲
+
+更新：2026-12-28。本文区分已实施的 Stage 0 基础设施与尚待云构建、真机验收的原生能力。Android 现有行为及回归测试是适配基线，不能以适配为由删除测试或跳过守卫。
+
+## 架构契约
+
+共享 Flutter/GetX 页面、仓库、Floor/SQLite、Dio 和设置存储；平台差异通过 `platform_capabilities.yaml`、`lib/common/platform_capabilities.dart` 及通道适配边界表达。能力决定入口和降级路径，真实宿主决定播放器原生参数。每个 Android 专有能力都有 UI 入口、服务注册、通道调用前三层防护。`CapabilityMethodChannel` / `CapabilityEventChannel` 是最后一道防护，所有 `io.xlist/*` 通道必须使用它们。
+
+`hostPlatform` 表示 Flutter 宿主平台，`capabilityProfile` 表示生效的能力集合，`simulated` 表示二者是否不同。`CAPABILITY_PROFILE=auto|android|ios` 只在 debug/profile/测试构建中生效；release 无条件按真实宿主选择。测试中的 Flutter 平台覆盖仅用于验证守卫。Android 上模拟 iOS 用于检查功能隐藏和降级，不代表已验证 iOS 插件或沙盒行为。MediaCodec/VideoToolbox 始终按宿主选择，不能按模拟 profile 选择。
+
+### 能力映射表
+
+根目录 YAML 的 `schema_version: 1` 与 `revision: 1` 是当前契约；28 行能力逐项登记 Android/iOS 策略、Stage、通道归属、实现、降级、验证和运行期信号。每行采用标准 YAML 支持的内联 JSON mapping，便于无额外 Python 依赖校验。Dart 常量矩阵必须逐项一致；增加能力或通道必须同时修改映射、实现、验证脚本和测试。`shared` 为共享实现，`native` 为插件/宿主实现，`fallback` 为显式降级，`disabled` 为暂不开放。
+
+| Android 专有通道 | 能力 | iOS Stage 0 策略 |
+| --- | --- | --- |
+| `io.xlist/cache_storage` | cacheStorage | disabled：应用沙盒缓存 |
+| `io.xlist/video_thumbnail` | videoThumbnails | disabled：服务器图或图标 |
+| `io.xlist/reader_display` | readerDisplay | fallback：Flutter 阅读布局 |
+| `io.xlist/proxy` / `io.xlist/proxy_events` | proxy | disabled：直接连接 |
+| `io.xlist/disc_media` | discMedia | disabled：普通媒体可用，拒绝 ISO |
+| `io.xlist/picture_in_picture` | pictureInPicture | disabled：应用内播放 |
+| `io.xlist/local_files` | localFiles | disabled：系统选择器/沙盒 |
+| `io.xlist/diagnostics` | processDiagnostics | fallback：共享运行期摘要 |
+| `io.xlist/lan_share` | lanShare | disabled：系统分享 |
+| `io.xlist/server_backup` | serverBackup | fallback：临时配置文件和系统分享 |
+
+## 工具链基线与构建约束
+
+- 本机 Flutter 固定 `E:\GPT\tools\flutter\bin\flutter.bat`，Flutter **3.24.5**、Dart **3.5.4**。不升级 Flutter、插件或 lockfile 来回避验证失败。
+- iOS deployment target **12.0**；CI 优先 Xcode **16.4**；GitHub 手动 runner 保留选择，缺少 16.4 时必须验证实际 Xcode ≥16。CocoaPods 锁文件记录版本 **1.17.0**。
+- 已回收验证过的 Podfile.lock，原始 SHA-256 为 `74fcf740d6ec2c90f0a3c22f5940d820f979431a5f09c8b776518937351b21bd`。固定 OrderedSet **6.0.3**、XIJKPlayer **0.7.18**；禁止 DKImagePickerController、DKPhotoGallery、SwiftyGif。
+- 两套 iOS CI 共享 `bash scripts/verify-ios-pods.sh`：`pod install --deployment`，Manifest/lock 对比，Git diff，移除 stdc++ 残留，并检查实际 arm64 二进制的 iPhoneOS 平台 load commands。不能以存在 arm64 架构代替真机平台验证，arm64 模拟器也存在。
+- Flutter 构建后必须调用 `bash scripts/verify-ios-pods.sh --post-build`，防止 Podfile、Podfile.lock、pubspec.lock 被静默重写。构建注入短 Git revision 与 `codemagic|github-actions` 来源。
+- Codemagic 自动响应 `main` 与 `release/*` push，按明确 changeset 过滤并取消旧构建；GitHub `workflow_dispatch` 是手动备用。本仓库（`xlist-ios`）专用于苹果端开发与云端编译（保留 `android/` 供 Windows+Android 模拟调试），纯安卓发行版独立维护于 `xlist-refactored`。Stage 0 只配置流水线，本机通过不能替代云端产物检查。
+- 不在阿里云运行服务器安装构建工具或编译；保留服务、运行依赖、账号数据和回滚产物。
+
+## Stage 0～4 路线图
+
+| 阶段 | 已实施或规划 | 验收出口 |
+| --- | --- | --- |
+| Stage 0 映射与可观测性 | 已实施：28 项矩阵、11 通道登记、严格 CI、本地预检、初始化状态、白名单自检报告及设置页入口 | 本地测试通过；云端严格安装和 iPhone 自检待实际运行 |
+| Stage 1 核心媒体 | 规划验收/补适配：远程浏览登录、普通视频/音频、硬解/软解、音轨、字幕、图片与漫画 | 真机真实首帧、切换/重试无串台、iPad 布局；不能只看 prepared/started |
+| Stage 2 系统服务 | 规划验收/补适配：后台音频、通知控制、下载、相册、系统分享与文件选择 | 前后台/锁屏、下载回调、拒绝权限和取消分享均有明确结果 |
+| Stage 3 平台文件与显示 | 规划：iOS 缩略图生成、文件访问授权、缓存管理、PiP 和原生阅读体验 | 平台授权、沙盒和生命周期适配，按能力逐项开放 |
+| Stage 4 高成本平台能力 | 规划：代理/VPN、LAN 服务、光盘媒体替代方案 | 先评估系统限制、entitlement 与实现成本，再做独立设计；默认保持 disabled |
+
+插件已存在或 iOS 代码能编译不等于能力验收通过；每项迁移按 native/fallback/disabled 明确表达。
+
+## 初始化与自检
+
+`DeviceInfoService`：notStarted → initializing → ready/failed；仅公开标准失败分类及 iOS 安全摘要。`PlayerNotificationService`：区分 uninitialized/nativeAudioService/dartFallback/failed，分别记录 notification.init.native/fallback。`DownloadService` 分插件、端口、回调三个阶段记录状态；失败关闭端口并保留服务对象，Global.init 继续启动，下载入口显示不可用。核心数据库等必要步骤失败时运行无 GetX 依赖的最小启动失败页面，可复制标准分类摘要。
+
+首帧后约 2 秒，仅在前台自动执行一次本地自检；自动与手动共用进行中的 Future。每探针约 1.2 秒超时，总预算 5 秒，探针并行进行有限本地 I/O。自检不进行网络请求、DNS、权限申请或插件重新初始化，切入后台不发布新结果。
+
+14 项探针：app.build、platform.identity、capabilities.snapshot、storage.support/documents/temporary、diagnostics.storage、database.ready、device_info.ready、audio_service.mode、download.init、servers.summary、session.previous/current。存储探针用随机微型文件写/读/删；数据库检查只读 `SELECT 1`，服务器摘要仅执行 `SELECT url FROM server` 后在内存分类。没有把路径或查询结果原文交给报告。
+
+## 自检报告 Schema 与隐私契约
+
+Schema v1 的根字段：`schema_version`、`checkedAt`、`probes`、`current`、`previous`、`samples`、`findings`。每项探针包含固定 status 和白名单 data。Markdown 与尾部 JSON 由同一个已过滤模型生成；未知为 `unknown`，无样本/缺项为 `untested`。报告仅手动复制或分享，无自动上传。
+
+**禁止输出**：URL、裸 IP、域名、凭据、Token、密码、文件/视频/目录名、原始异常消息或堆栈、设备名、IDFV、账号 ID、服务器 ID、任务 ID。异常只能输出 `missing_plugin|platform_exception|timeout|unexpected`；不调用异常 toString 后交给报告。详细本地 DiagnosticLog 与报告分离，分享默认只分享脱敏报告。
+
+iOS 设备仅允许经格式校验的 systemVersion、utsname.machine、isPhysicalDevice 与 iPhone/iPad/unknown 类别。构建版本、build、Git revision 按独立格式校验，构建来源采用固定枚举。服务器仅允许协议 `http|https|invalid|other`、端口整数、地址类型 `private|public|loopback|linkLocal|hostname|invalid|other`、hasBasePath 和计数；不使用 DNS，IPv4 映射 IPv6 也需正确分类。
+
+运行聚合器与 DiagnosticLog 单向隔离，最多 32 组错误、64 条最近事件；缩略图去重键和播放尝试仅留内存且有界。会话摘要为 diagnostics/session-summary.json，临时文件写入后替换，保存当前与上一会话。清空先推进 generation，串行等待写入/自检完成，清除摘要与临时报告，防止旧异步任务复活。新的业务活动仍会重新记录。
+
+确定性 findings：P0 核心启动/数据库失败，P1 存储失败、播放有效尝试 ≥5 且失败率 ≥20%，P2 通知 Dart 回退/下载未就绪，P3 缩略图样本 ≥20 且可解析率 <50%；unknown/untested 生成待验证项。取消和被替换播放不计为失败。prepared、started 和真实 videoRenderStart/audioRenderStart 首帧各自计数，不混为“播放成功”。
+
+## 每次迭代闭环
+
+1. 更新映射与 Stage，先定义当前平台策略和降级。
+2. 在 UI、注册和通道边界实现守卫；播放器宿主参数独立判断。
+3. 只加固定词汇埋点，新增报告字段先写隐私负向测试。
+4. 运行 `.\dev.cmd verify-ios`：校验 SDK、强制 lock、静态配置、analyze 0 error、全量测试，以及 CAPABILITY_PROFILE=ios 零 Android 通道调用。
+5. 运行固定 Flutter 的 `test --no-pub`、`.\dev.cmd verify-playback` 和 `analyze --no-pub`。仓库原有 warning/info 明示保留，禁止新增 warning；verify-ios 用 no-fatal-infos/no-fatal-warnings 只放行已有非 error 项，不能隐藏输出。
+6. 复核工作区后再统一提交/推送；云端验证严格依赖、arm64 真机产物和校验和，再执行真机清单，把报告 findings 对应回映射。
+
+开发命令：`.\dev.cmd run -Device <serial> -CapabilityProfile ios` 用于未受保护 Android 设备 debug 模拟；release APK 即便传入该 define 也始终使用宿主策略。受保护 vivo V2547DA/本机 guarded-devices.local.txt 禁止普通 flutter run 安装，使用用户指定 adb_usb_guard safe_install.py；断线不代表失去 root，不得改走普通安装。
+
+## iPhone / iPad 真机验收清单
+
+- 首次启动、无服务器/已有服务器、数据库迁移正常；下载/通知插件异常时仍可打开诊断页，核心失败可复制脱敏摘要。
+- 前台首帧后产生一轮自检，离线、无权限情况下没有网络/DNS/弹窗；重复点击重新检查复用 Future。
+- HTTP/HTTPS、私网/公网/hostname/basePath 服务器只显示类别；报告全篇核对不存在地址、账号或内容名。
+- 视频/音频首帧真实产生，硬解和软解切换可恢复；切集、取消、退出和重试统计不串台；音轨选择等待原生完成，字幕加载与选择正常。
+- 前后台、锁屏、其他应用抢音频焦点及恢复；通知原生模式不能被 Dart 回退冒充。
+- 下载初始化、端口、回调状态明确；下载失败不挡浏览；暂停、恢复、完成、删除及系统打开正常。
+- 保存图片的同意/拒绝结果；iPhone 分享成功/取消/不可用；iPad 分享锚点有效。
+- 主按钮运行并复制 Markdown+JSON，导出独立 Xlist-SelfCheck-version-build.md；详细日志只能本地预览。
+- 清空时与正在运行的自检/写入竞争，确认旧摘要与报告不复活；杀进程重启可读上一会话脱敏统计。
+- Android 专有入口隐藏，不出现 MissingPluginException；Android 实机与全部旧回归测试继续通过。
+
+信号命名：platform_capabilities.yaml 的 signals 使用点分显示名，报告 RuntimeEvent / ProbeId 使用下划线 wire 名；将点替换为下划线即可对应（playback.first_frame → playback_first_frame）。fs_list / auth_login 是 http_complete.data.api 的 API 分类，不是独立事件。服务器聚合最多 31 个分类，溢出汇总为 scheme/address=other，仅保留 count。samples 包含 playback/thumbnail 的 count 和 available/untested 状态。
