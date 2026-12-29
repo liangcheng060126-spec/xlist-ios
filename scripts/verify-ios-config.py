@@ -19,7 +19,7 @@ def require(condition, message):
 def check():
     source = read('platform_capabilities.yaml')
     require(re.search(r'^schema_version: 1$', source, re.M), 'Capability schema must be 1')
-    require(re.search(r'^revision: 4$', source, re.M), 'Capability revision must be 4')
+    require(re.search(r'^revision: 5$', source, re.M), 'Capability revision must be 5')
     entries = [json.loads(line.strip()[2:]) for line in source.splitlines() if line.strip().startswith('- {')]
     dart = read('lib/common/platform_capabilities.dart')
     pattern = (r'PlatformCapability\.(\w+):\s*CapabilityStrategy\(\s*'
@@ -27,7 +27,7 @@ def check():
     matrix = {name: (android, ios, int(stage), re.findall(r"'([^']+)'", channels))
               for name, android, ios, stage, channels in re.findall(pattern, dart)}
     require(len(matrix) == len(entries) == 28, 'Expected 28 capabilities with unique IDs')
-    require('const capabilityRevision = 4;' in dart, 'Dart capability revision must be 4')
+    require('const capabilityRevision = 5;' in dart, 'Dart capability revision must be 5')
     require({e['id'] for e in entries if e['ios'] == 'native' and e['channels']} == {'videoThumbnails', 'pictureInPicture', 'localFiles'}, 'Unexpected native iOS channel owner')
     channels = []
     for entry in entries:
@@ -95,6 +95,8 @@ def check_ios12_apis(text, name):
         (r'\.canStartPictureInPictureAutomaticallyFromInline\b', (14, 2)),
         (r'\bAVPictureInPictureSampleBufferPlaybackDelegate\b|AVPictureInPictureController\.ContentSource\b', (15, 0)),
         (r'\.sampleBufferRenderer\b', (17, 0)),
+        (r'\bAVSampleBufferDisplayLayerReadyForDisplayDidChange(?:Notification)?\b', (17, 4)),
+        (r'\.loadVideoPerformanceMetrics\b', (17, 4)),
     ]
     scopes = [(12, 0)]
     pending_attr = None

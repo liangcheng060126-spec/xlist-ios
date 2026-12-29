@@ -57,6 +57,8 @@ class VideoPlayerController extends SuperController {
   void _commitAttempt() {
     _acceptPlayerSignals = false;
     _pendingSampleCompletion = null;
+    _pipCompletedSource = null;
+    _completed = false;
     ++_sourceGeneration;
     _runtime.playback(_attempt, RuntimeEvent.playback_superseded);
     _attempt = _candidateAttempt;
@@ -647,6 +649,8 @@ class VideoPlayerController extends SuperController {
           durationMs: player.value.duration.inMilliseconds,
           speed: player.value.speed,
           url: mediaUrl,
+          // Default driver headers are stripped; custom auth/Referer/UA keeps
+          // the conservative SampleBuffer route instead of native-first probing.
           headers: DriverHelper.nativeHeaders(_playerHeaders),
           positionMs: currentPos.value.inMilliseconds,
           playing: player.state == FijkState.started,
@@ -931,7 +935,9 @@ class VideoPlayerController extends SuperController {
       isLoading.value = false;
       return;
     }
-    if (value.state != FijkState.completed) _completed = false;
+    if (value.state == FijkState.started) _pipCompletedSource = null;
+    if (value.state != FijkState.completed &&
+        _pipCompletedSource != sourceGeneration) _completed = false;
     unawaited(pictureInPicture.update(
         ready: value.prepared,
         playing: value.state == FijkState.started,
@@ -976,6 +982,7 @@ class VideoPlayerController extends SuperController {
   }
 
   Future<int>? _pendingSampleCompletion;
+  int? _pipCompletedSource;
 
   Future<void> _finishPlayback(int sourceGeneration,
       {bool sample = false}) async {
@@ -994,6 +1001,7 @@ class VideoPlayerController extends SuperController {
     }
     currentPos.value = Duration.zero;
     if (sample) {
+      _pipCompletedSource = sourceGeneration;
       // Save the zero position immediately. Only playback needs the foreground.
       _pendingSampleCompletion = _saveProgress().then((_) => sourceGeneration);
       await _consumeSampleCompletion();
@@ -1032,6 +1040,12 @@ class VideoPlayerController extends SuperController {
       if (!_cancelled(generation)) await player.start();
     } else if (playMode.val == PlayMode.LIST_LOOP && showPlaylist.value) {
       await switchByGesture(1, automatic: true);
+    } else if (playMode.val == PlayMode.PLAY_PAUSE &&
+        _pipCompletedSource == _sourceGeneration &&
+        player.state != FijkState.completed) {
+      // AVPlayer completed while Fijk remained paused at the handoff position.
+      // Keep completion latched until a real start and reset its next position.
+      await player.seekTo(0);
     }
   }
 

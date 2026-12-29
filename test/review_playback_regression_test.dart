@@ -22,6 +22,7 @@ import 'package:xlist/services/device_info_service.dart';
 import 'package:xlist/services/local_files.dart';
 import 'package:xlist/services/picture_in_picture.dart';
 import 'package:xlist/services/player_notification_service.dart';
+import 'package:xlist/services/runtime_diagnostics.dart';
 import 'package:xlist/storages/preferences_storage.dart';
 import 'package:xlist/storages/user_storage.dart';
 
@@ -95,6 +96,14 @@ void main() {
     'pip_background',
     'pip_rebuild',
     'pip_double_background',
+    'av_completed_foreground',
+    'av_completed_foreground_stop',
+    'av_completed_background_stop',
+    'av_completed_single',
+    'av_completed_list',
+    'av_fallback_background',
+    'av_fallback_throw',
+    'av_fallback_timeout',
     'sample_restore',
     'sample_closed',
     'sample_completed_stop',
@@ -102,6 +111,9 @@ void main() {
     'sample_completed_list',
     'sample_completed_foreground',
     'sample_PIP_RENDER_FAILED',
+    'sample_PIP_DISPLAY_TIMEOUT',
+    'sample_PIP_DISPLAY_STALLED',
+    'sample_PIP_CLOCK_STALLED',
     'sample_PIP_FRAME_TIMEOUT',
     'sample_PIP_DECODE_FAILED',
     'sample_PIP_SOURCE_STALLED',
@@ -132,11 +144,15 @@ void main() {
         const id = 790;
         const first = 'xlist-local://external/one';
         const second = 'xlist-local://external/two';
-        const firstFile = 'file:///external/one';
-        const secondFile = 'file:///external/two';
+        final firstFile =
+            'file:///external/one${scenario.startsWith('av_') ? '.mp4' : ''}';
+        final secondFile =
+            'file:///external/two${scenario.startsWith('av_') ? '.mp4' : ''}';
         final acquired = <String>[], released = <String>[];
         final calls = <MethodCall>[], pipCalls = <MethodCall>[];
         Completer<void>? acquireGate;
+        final startGate = Completer<void>();
+        var resumeAttempted = false;
         var failSource =
             scenario == 'audio_source_failure' || scenario == 'video_reacquire';
         Future<void> playerEvent(Map<String, dynamic> value) async {
@@ -172,6 +188,22 @@ void main() {
         messenger.setMockMethodCallHandler(PictureInPictureSession.channel,
             (call) async {
           pipCalls.add(call);
+          if (scenario.startsWith('av_')) {
+            if (call.method == 'supported') {
+              return {'supported': true, 'sampleBuffer': true};
+            }
+            if (call.method == 'enter') {
+              if (scenario.startsWith('av_fallback_')) {
+                if (scenario == 'av_fallback_background') {
+                  Get.find<VideoPlayerController>().onPaused();
+                }
+                throw PlatformException(
+                    code: 'PIP_USE_SAMPLEBUFFER',
+                    details: {'reason': 'decoder_failed'});
+              }
+              return call.arguments['engine'];
+            }
+          }
           if (scenario.startsWith('sample_')) {
             if (call.method == 'supported') {
               return {'supported': true, 'sampleBuffer': true};
@@ -193,6 +225,15 @@ void main() {
         messenger.setMockMethodCallHandler(
             const MethodChannel('befovy.com/fijkplayer/$id'), (call) async {
           calls.add(call);
+          if (call.method == 'start' &&
+              scenario.startsWith('av_fallback_') &&
+              !resumeAttempted) {
+            resumeAttempted = true;
+            if (scenario == 'av_fallback_throw') {
+              throw PlatformException(code: 'resume_failed');
+            }
+            if (scenario == 'av_fallback_timeout') await startGate.future;
+          }
           if (call.method == 'getTrackInfo') return <dynamic>[];
           if (call.method == 'setDataSource') {
             if (failSource)
@@ -220,12 +261,14 @@ void main() {
           if (progress.insertGate?.isCompleted == false)
             progress.insertGate!.complete();
           if (acquireGate?.isCompleted == false) acquireGate!.complete();
+          if (!startGate.isCompleted) startGate.complete();
           await tester.pumpWidget(const SizedBox());
           Get.reset();
           await tester.pump();
           messenger.setMockMethodCallHandler(LocalFilesApi.channel, null);
           messenger.setMockMethodCallHandler(
               PictureInPictureSession.channel, null);
+          await RuntimeDiagnostics.instance.clear();
           debugDefaultTargetPlatformOverride = null;
         });
         await tester.pumpWidget(GetMaterialApp(
@@ -388,6 +431,154 @@ void main() {
                 reason:
                     'the stable URI must be re-resolved after a failed grant');
             expect(controller.progressPath, first);
+          } else if (scenario.startsWith('av_')) {
+            await playerEvent({'event': 'prepared', 'duration': 30000});
+            await playerEvent({
+              'event': 'state_change',
+              'old': FijkState.initialized.index,
+              'new': FijkState.started.index
+            });
+            await playerEvent({'event': 'rendering_start', 'type': 'video'});
+            await playerEvent({'event': 'pos', 'pos': 9000});
+            await frames();
+            final before = calls.length;
+            final entering = controller
+                .enterPictureInPicture(const Rect.fromLTWH(0, 0, 300, 200));
+            await frames();
+            final args = pipCalls
+                .singleWhere((call) => call.method == 'enter')
+                .arguments as Map;
+            expect(args['engine'], 'avPlayer');
+            expect(args['allowFallback'], true);
+            expect(args['positionMs'], 9000);
+            expect(args['playing'], true);
+            Iterable<MethodCall> sinceEntry(String method) =>
+                calls.skip(before).where((call) => call.method == method);
+            Future<void> event(String method) async {
+              await messenger.handlePlatformMessage(
+                  PictureInPictureSession.channel.name,
+                  const StandardMethodCodec()
+                      .encodeMethodCall(MethodCall(method, {
+                    for (final key in [
+                      'id',
+                      'sourceGeneration',
+                      'engine',
+                      'attempt'
+                    ])
+                      key: args[key],
+                    'active': true,
+                    'positionMs': 30000,
+                    'playing': false,
+                    'diagnostics': {'checkpoint': 'end'},
+                  })),
+                  null);
+              await frames();
+            }
+
+            if (scenario.startsWith('av_fallback_')) {
+              if (scenario == 'av_fallback_timeout') {
+                expect(controller.player.state, FijkState.paused);
+                await tester.pump(const Duration(seconds: 10));
+                await frames();
+                expect(controller.pictureInPicture.busy, true);
+                expect(pipCalls.where((call) => call.method == 'enter'),
+                    hasLength(1));
+                startGate.complete();
+                await frames();
+              } else if (scenario == 'av_fallback_background') {
+                // beforeStart returned false without issuing native start.
+                expect(sinceEntry('start'), isEmpty);
+                expect(controller.pictureInPicture.busy, true);
+                expect(progress.savedPosition, 9000);
+                expect(controller.currentPos.value.inMilliseconds, 9000);
+                expect(controller.player.state, FijkState.paused);
+                expect(controller.videoSuspended.value, false);
+                controller.onResumed();
+                await frames();
+              }
+              await entering;
+              expect(pipCalls.where((call) => call.method == 'enter'),
+                  hasLength(1));
+              expect(controller.pictureInPicture.busy, false);
+              expect(controller.pictureInPicture.failureReported, true);
+              expect(controller.player.state, FijkState.started);
+              expect(controller.currentPos.value.inMilliseconds, 9000);
+              expect(controller.videoSuspended.value, false);
+              expect(sinceEntry('seekTo').single.arguments['msec'], 9000);
+              expect(sinceEntry('reset'), isEmpty);
+              expect(acquired, [first]);
+              expect(released, isEmpty);
+              // Let the one failure notice expire before disposing the route.
+              await tester.pump(const Duration(seconds: 3));
+            } else {
+              await entering;
+              final foreground = scenario.contains('foreground');
+              final single = scenario.endsWith('_single');
+              final stop = scenario.endsWith('_stop');
+              controller.playMode.val = single
+                  ? PlayMode.SINGLE_LOOP
+                  : stop
+                      ? PlayMode.PLAY_PAUSE
+                      : PlayMode.LIST_LOOP;
+              await event('state');
+              expect(controller.pictureInPicture.nativeOwnsPlayback, true);
+              expect(controller.player.state, FijkState.paused);
+              if (!foreground) controller.onPaused();
+              await event('completed');
+              await event('completed');
+              await event('closed');
+              expect(controller.pictureInPicture.busy, false);
+              expect(controller.pictureInPicture.nativeOwnsPlayback, false);
+              final ends =
+                  (RuntimeDiagnostics.instance.snapshot()['events'] as List)
+                      .where((row) => row['event'] == 'pip_end');
+              expect(ends, hasLength(1));
+              expect(ends.single['data']['engine'], 'avPlayer');
+              expect(ends.single['data']['reason'], 'completed');
+              expect(progress.savedPosition, 0);
+              expect(sinceEntry('pause'), hasLength(1));
+              if (!foreground) {
+                controller.onPaused();
+                await frames();
+                expect(controller.currentIndex.value, 0);
+                expect(controller.currentPos.value, Duration.zero);
+                expect(sinceEntry('reset'), isEmpty);
+                expect(sinceEntry('seekTo'), isEmpty);
+                expect(sinceEntry('start'), isEmpty);
+                expect(await Wakelock.enabled, false);
+                controller.onResumed();
+                controller.onResumed();
+                await frames();
+              }
+              if (stop) {
+                expect(controller.player.state, FijkState.paused);
+                expect(sinceEntry('seekTo').single.arguments['msec'], 0);
+                expect(sinceEntry('start'), isEmpty);
+                expect(controller.currentPos.value, Duration.zero);
+                // Late Fijk updates must not resurrect the old handoff position.
+                await playerEvent(
+                    {'event': 'size_changed', 'width': 640, 'height': 360});
+                await playerEvent({'event': 'pos', 'pos': 9000});
+                await frames();
+                expect(controller.currentPos.value, Duration.zero);
+                await controller
+                    .enterPictureInPicture(const Rect.fromLTWH(0, 0, 300, 200));
+                expect(pipCalls.where((call) => call.method == 'enter'),
+                    hasLength(2));
+                expect(controller.pictureInPicture.busy, true);
+              } else if (single) {
+                expect(sinceEntry('seekTo').single.arguments['msec'], 0);
+                expect(sinceEntry('start'), hasLength(1));
+                expect(controller.player.state, FijkState.started);
+                expect(acquired, [first]);
+              } else {
+                expect(controller.currentIndex.value, 1);
+                expect(acquired, [first, second]);
+                expect(released, ['lease-1']);
+                expect(sinceEntry('setDataSource').single.arguments['url'],
+                    secondFile);
+              }
+            }
           } else if (scenario.startsWith('sample_')) {
             await playerEvent({'event': 'prepared', 'duration': 30000});
             await playerEvent({

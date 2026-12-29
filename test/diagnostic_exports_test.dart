@@ -5,6 +5,72 @@ import 'package:xlist/services/diagnostic_exports.dart';
 import 'package:xlist/services/diagnostic_report.dart';
 
 void main() {
+  test('Revision 5 export admits bucketed health and strips raw diagnostics',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('export-privacy-r5-');
+    final service = DiagnosticExports(directory: () async => dir);
+    try {
+      final report = DiagnosticReport(probes: [], current: {
+        'events': [
+          for (final entry in const {
+            'pip_display_ready': 'display_ready',
+            'pip_health': 'healthy',
+            'pip_recovery': 'clock_stalled',
+            'pip_end': 'restore',
+          }.entries)
+            {
+              'event': entry.key,
+              'data': {
+                'engine': 'sampleBuffer',
+                'reason': entry.value,
+                'clockState': 'advancing',
+                'displayReady': 'yes',
+                'checkpoint': 'bg_3s',
+                'recoveryCount': '2',
+                'pixelFormat': '420v',
+                'surface': 'iosurface',
+                'effectiveRate': 'normal',
+                'fallbackReason': 'decoder_failed',
+                'positionMs': 928374,
+                'url': 'https://10.0.2.1/private-video.mp4?token=private-token',
+                'path': '/private/movie.mkv',
+                'NSError': 'raw exception',
+                'headers': {'Authorization': 'Bearer private-token'},
+              }
+            }
+        ],
+      });
+      final file = await service.export(report, generation: service.generation);
+      expect(file, isNotNull);
+      final output = await file!.readAsString();
+      for (final value in [
+        'pip_display_ready',
+        'pip_health',
+        'pip_recovery',
+        'pip_end',
+        'bg_3s',
+        'iosurface',
+        'decoder_failed'
+      ]) {
+        expect(output, contains(value));
+      }
+      for (final value in [
+        'https://',
+        '10.0.2.1',
+        'private-video.mp4',
+        'private-token',
+        '/private/',
+        'raw exception',
+        '928374',
+        'Authorization'
+      ]) {
+        expect(output, isNot(contains(value)));
+      }
+    } finally {
+      await service.clear();
+      await dir.delete(recursive: true);
+    }
+  });
   test('Revision 2 export excludes bookmarks SQL sessions headers and paths',
       () async {
     final dir = await Directory.systemTemp.createTemp('export-privacy-r2-');

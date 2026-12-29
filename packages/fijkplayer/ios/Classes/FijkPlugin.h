@@ -54,6 +54,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)seekToMs:(int64_t)position completion:(void (^)(void))completion
     NS_SWIFT_NAME(seek(toMs:completion:));
 @property(atomic, readonly) double lastSourceFrame;
+@property(atomic, readonly) int64_t sourceFrameCount;
 - (void)suppressTexture:(BOOL)suppress NS_SWIFT_NAME(suppressTexture(_:));
 - (void)requestCurrentFrame;
 - (void)cancel;

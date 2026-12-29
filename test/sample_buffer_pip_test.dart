@@ -19,16 +19,25 @@ void main() {
   final controls = <String>[];
   late int generation;
   late bool sampleAvailable;
+  late bool fijkPlaying, playRequested;
+  late Future<void> Function() resumeFijk;
   late Future<Object> Function(Map) respond;
 
   setUp(() {
     generation = 7;
     sampleAvailable = true;
+    fijkPlaying = true;
+    playRequested = false;
     entries.clear();
     restores.clear();
     sampleEnds.clear();
     notices.clear();
     controls.clear();
+    resumeFijk = () async {
+      controls.add('play');
+      playRequested = true;
+      fijkPlaying = true;
+    };
     respond = (args) async => args['engine'] as String;
     messenger.setMockMethodCallHandler(PictureInPictureSession.channel,
         (call) async {
@@ -43,13 +52,19 @@ void main() {
       return null;
     });
     pip = PictureInPictureSession(
-      play: () async => controls.add('play'),
-      pause: () async => controls.add('pause'),
+      play: () => resumeFijk(),
+      pause: () async {
+        controls.add('pause');
+        playRequested = false;
+        fijkPlaying = false;
+      },
       generation: () => generation,
       currentPositionMs: () => 7123,
-      isPlaying: () => true,
-      restore: (ms, playing, reason) async =>
-          restores.add([ms, playing, reason]),
+      isPlaying: () => fijkPlaying,
+      restore: (ms, playing, reason) async {
+        restores.add([ms, playing, reason]);
+        fijkPlaying = playing;
+      },
       sampleEnded: (ms, playing, reason) async {
         if (reason == 'completed') expectSync(pip.busy, false);
         sampleEnds.add([ms, playing, reason]);
@@ -113,6 +128,476 @@ void main() {
           .where((row) => row['event'] == event.name)
           .map((row) => row['data'] as Map)
           .toList();
+
+  Future<void> enterSource(String? url,
+          {Map<String, String> headers = const {}, bool playing = true}) =>
+      pip.enter(
+          source: const Rect.fromLTWH(0, 0, 320, 180),
+          playerId: 42,
+          url: url,
+          headers: headers,
+          playing: playing,
+          positionMs: 5000);
+
+  for (final suffix in ['mp4', 'MOV', 'm4v', 'M3U8']) {
+    testPip('native-first $suffix resumes Fijk before one sample fallback',
+        (tester) async {
+      await prepare(tester);
+      final url = 'https://media.example/movie.$suffix?token=private';
+      respond = (args) async {
+        if (args['engine'] == 'avPlayer') {
+          expectSync(controls, ['pause']);
+          expectSync(args['canFallbackToSample'], true);
+          expectSync(args['allowFallback'], true);
+          throw PlatformException(code: 'PIP_USE_SAMPLEBUFFER', details: {
+            'reason': 'decoder_failed',
+            'url': url,
+            'attempt': 77123,
+          });
+        }
+        expectSync(controls, ['pause', 'play']);
+        expectSync(args['canFallbackToSample'], false);
+        expectSync(args['allowFallback'], false);
+        return 'sampleBuffer';
+      };
+      await enterSource(url);
+      expect(entries.map((a) => a['engine']), ['avPlayer', 'sampleBuffer']);
+      expect(entries.last['attempt'], (entries.first['attempt'] as int) + 1);
+      expect(results(RuntimeEvent.pip_started).single['fallbackReason'],
+          'decoder_failed');
+      expect(results(RuntimeEvent.pip_failed), isEmpty);
+      expect(notices, isEmpty);
+      expect(pip.failureReported, false);
+      await event(tester, 'restore');
+      controls.clear();
+      respond = (args) async => args['engine'] as String;
+      await enterSource(url);
+      expect(entries.last['engine'], 'sampleBuffer');
+      expect(controls, isEmpty);
+      await event(tester, 'restore');
+      await enterSource('$url&changed=1');
+      expect(entries.last['engine'], 'avPlayer');
+    });
+  }
+
+  for (final url in [
+    null,
+    '',
+    'https://media.example/movie',
+    'ftp://media.example/movie.mp4',
+    'https://media.example/a.mp4/movie',
+    'https://media.example/movie.mkv',
+    'https://media.example/movie.flv',
+    'https://media.example/movie.avi',
+    'https://media.example/movie.webm'
+  ]) {
+    testPip('conservative route for $url', (tester) async {
+      await prepare(tester);
+      await enterSource(url);
+      expect(entries.single['engine'], 'sampleBuffer');
+      expect(entries.single['canFallbackToSample'], false);
+      expect(controls, isEmpty);
+    });
+  }
+
+  for (final scheme in ['http', 'https', 'file', 'xlist-local']) {
+    testPip('compatible $scheme MP4 prefers native playback', (tester) async {
+      await prepare(tester);
+      await enterSource('$scheme:///movie.mp4');
+      expect(entries.single['engine'], 'avPlayer');
+      expect(controls, ['pause']);
+    });
+  }
+
+  for (final header in ['Authorization', 'Referer', 'User-Agent']) {
+    testPip('custom $header keeps the sample route', (tester) async {
+      await prepare(tester);
+      await enterSource('https://media.example/movie.mp4',
+          headers: {header: 'private'});
+      expect(entries.single['engine'], 'sampleBuffer');
+      expect(controls, isEmpty);
+    });
+  }
+
+  testPip('paused native fallback never starts Fijk audio', (tester) async {
+    await prepare(tester);
+    respond = (args) async {
+      if (args['engine'] == 'avPlayer') {
+        throw PlatformException(
+            code: 'PIP_USE_SAMPLEBUFFER',
+            details: {'reason': 'decoder_failed'});
+      }
+      return 'sampleBuffer';
+    };
+    await enterSource('file:///movie.mp4', playing: false);
+    expect(controls, ['pause']);
+    expect(entries.map((args) => args['allowFallback']), [true, false]);
+    expect(entries.last['engine'], 'sampleBuffer');
+    expect(entries.last['playing'], false);
+    expect(fijkPlaying, false);
+    expect(restores, isEmpty);
+  });
+
+  testPip('paused fallback failure releases ownership without starting Fijk',
+      (tester) async {
+    await prepare(tester);
+    respond = (args) async => throw PlatformException(
+        code: args['engine'] == 'avPlayer'
+            ? 'PIP_USE_SAMPLEBUFFER'
+            : 'PIP_START_FAILED');
+    await expectLater(enterSource('file:///movie.mp4', playing: false),
+        throwsA(isA<PlatformException>()));
+    expect(entries.map((args) => args['engine']), ['avPlayer', 'sampleBuffer']);
+    expect(entries.map((args) => args['allowFallback']), [true, false]);
+    expect(controls, ['pause']);
+    expect(fijkPlaying, false);
+    expect(pip.busy, false);
+    expect(restores, isEmpty);
+    expect(sampleEnds, isEmpty);
+  });
+
+  for (final failure in ['throws', 'timeout', 'background']) {
+    testPip('native fallback $failure restores Fijk without a sample request',
+        (tester) async {
+      await prepare(tester);
+      final gate = Completer<void>();
+      resumeFijk = () async {
+        controls.add('play');
+        playRequested = true;
+        if (failure == 'throws') throw StateError('resume failed');
+        if (failure == 'timeout') {
+          await gate.future;
+          if (playRequested) fijkPlaying = true;
+        }
+        // Like beforeStart() returning false, background completes silently.
+      };
+      respond = (_) async => throw PlatformException(
+          code: 'PIP_USE_SAMPLEBUFFER', details: {'reason': 'decoder_failed'});
+      final result = expectLater(
+          enterSource('https://media.example/movie.mp4'),
+          throwsA(failure == 'timeout'
+              ? isA<TimeoutException>()
+              : failure == 'throws'
+                  ? isA<StateError>()
+                  : isA<PlatformException>()));
+      await tester.pump();
+      if (failure == 'timeout') {
+        await tester.pump(const Duration(seconds: 10));
+      }
+      await result;
+      expect(entries, hasLength(1));
+      expect(entries.single['engine'], 'avPlayer');
+      expect(controls, ['pause', 'play', 'pause']);
+      expect(playRequested, false);
+      expect(restores, [
+        [5000, true, failure == 'timeout' ? 'TIMEOUT' : 'PIP_START_FAILED']
+      ]);
+      expect(fijkPlaying, true);
+      expect(sampleEnds, isEmpty);
+      expect(pip.busy, false);
+      expect(pip.failureReported, true);
+      expect(notices, hasLength(1));
+      expect(results(RuntimeEvent.pip_started), isEmpty);
+      // A later user pause wins over the timed-out start's completion.
+      fijkPlaying = false;
+      gate.complete();
+      await tester.pump();
+      expect(fijkPlaying, false);
+      expect(restores, hasLength(1));
+      expect(entries, hasLength(1));
+      resumeFijk = () async {
+        controls.add('play');
+        fijkPlaying = true;
+      };
+      respond = (args) async => args['engine'] as String;
+      await enterSource('https://media.example/movie.mp4');
+      expect(entries.last['engine'], 'sampleBuffer');
+    });
+  }
+
+  for (final reason in ['INVALID_ARGS', 'BUSY']) {
+    testPip('$reason is reported as start_failed', (tester) async {
+      await prepare(tester);
+      respond = (_) async => throw PlatformException(code: reason);
+      await expectLater(enter(), throwsA(isA<PlatformException>()));
+      expect(results(RuntimeEvent.pip_failed).single['reason'], 'start_failed');
+      expect(notices, [reason]);
+      expect(pip.busy, false);
+    });
+  }
+
+  testPip('AVPlayer completion releases ownership and records its engine once',
+      (tester) async {
+    await prepare(tester);
+    await enterSource('file:///movie.mp4');
+    final original = entries.single;
+    await event(tester, 'completed', overrides: {
+      'diagnostics': {'checkpoint': 'end', 'appState': 'background'}
+    });
+    await event(tester, 'completed', request: original);
+    await event(tester, 'closed', request: original);
+    expect(sampleEnds, [
+      [9400, false, 'completed']
+    ]);
+    expect(restores, isEmpty);
+    expect(pip.busy, false);
+    expect(pip.keepPlaying, false);
+    expect(pip.nativeOwnsPlayback, false);
+    expect(results(RuntimeEvent.pip_end), [
+      {
+        'engine': 'avPlayer',
+        'reason': 'completed',
+        'checkpoint': 'end',
+        'appState': 'background'
+      }
+    ]);
+    expect(results(RuntimeEvent.pip_failed), isEmpty);
+    expect(notices, isEmpty);
+    await enterSource('file:///movie.mp4');
+    expect(entries, hasLength(2));
+    expect(pip.busy, true);
+    await event(tester, 'completed', request: original);
+    expect(pip.busy, true);
+    expect(sampleEnds, hasLength(1));
+  });
+
+  testPip('native and sample fallback share the original deadline',
+      (tester) async {
+    await prepare(tester);
+    final native = Completer<Object>();
+    final sample = Completer<Object>();
+    respond =
+        (args) => args['engine'] == 'avPlayer' ? native.future : sample.future;
+    final failure = expectLater(enterSource('https://media.example/movie.mp4'),
+        throwsA(isA<TimeoutException>()));
+    await tester.pump(const Duration(seconds: 6));
+    native.completeError(PlatformException(
+        code: 'PIP_USE_SAMPLEBUFFER', details: {'reason': 'decoder_failed'}));
+    await tester.pump();
+    expect(entries, hasLength(2));
+    expect(controls, ['pause', 'play']);
+    expect(entries.last['remainingMs'] as int,
+        lessThanOrEqualTo(entries.first['remainingMs'] as int));
+    await tester.pump(const Duration(seconds: 4));
+    await failure;
+    sample.complete('sampleBuffer');
+    await tester.pump();
+    expect(pip.busy, false);
+    expect(notices, ['TIMEOUT']);
+    expect(results(RuntimeEvent.pip_started), isEmpty);
+    expect(results(RuntimeEvent.pip_failed).single['fallbackReason'],
+        'decoder_failed');
+  });
+
+  testPip('AVPlayer didStart remains authoritative over a late fallback error',
+      (tester) async {
+    await prepare(tester);
+    final native = Completer<Object>();
+    respond = (_) => native.future;
+    final entering = enterSource('https://media.example/movie.mp4');
+    await tester.pump();
+    await event(tester, 'state');
+    await entering;
+    native.completeError(PlatformException(code: 'PIP_USE_SAMPLEBUFFER'));
+    await tester.pump();
+    expect(entries, hasLength(1));
+    expect(controls, ['pause']);
+    expect(pip.nativeOwnsPlayback, true);
+    expect(results(RuntimeEvent.pip_failed), isEmpty);
+    expect(notices, isEmpty);
+  });
+
+  testPip('sample fallback requires both capability and an existing player',
+      (tester) async {
+    sampleAvailable = false;
+    await prepare(tester);
+    respond =
+        (_) async => throw PlatformException(code: 'PIP_USE_SAMPLEBUFFER');
+    await expectLater(
+        enterSource('file:///movie.mp4'), throwsA(isA<PlatformException>()));
+    expect(entries.single['canFallbackToSample'], false);
+    expect(controls, ['pause']);
+    sampleAvailable = true;
+    await pip.attach();
+    await expectLater(
+        pip.enter(
+            source: const Rect.fromLTWH(0, 0, 320, 180),
+            url: 'file:///other.mp4'),
+        throwsA(isA<PlatformException>()));
+    expect(entries, hasLength(2));
+    expect(entries.last['canFallbackToSample'], false);
+    expect(controls, ['pause', 'pause']);
+  });
+
+  for (final nativeFirst in [false, true]) {
+    testPip('symmetric fallback cannot bounce twice: $nativeFirst',
+        (tester) async {
+      await prepare(tester);
+      respond = (args) async => throw PlatformException(
+          code: args['engine'] == 'avPlayer'
+              ? 'PIP_USE_SAMPLEBUFFER'
+              : 'PIP_USE_AVPLAYER');
+      await expectLater(
+          enterSource(nativeFirst
+              ? 'https://media.example/movie.mp4'
+              : 'https://media.example/movie.mkv'),
+          throwsA(isA<PlatformException>()));
+      expect(entries, hasLength(2));
+      expect(entries.last['canFallbackToSample'], false);
+      expect(notices, hasLength(1));
+      expect(results(RuntimeEvent.pip_failed), hasLength(1));
+    });
+  }
+
+  testPip('display timeout falls back once with a sanitized reason',
+      (tester) async {
+    await prepare(tester);
+    respond = (args) async {
+      if (args['engine'] == 'sampleBuffer') {
+        throw PlatformException(
+            code: 'PIP_USE_AVPLAYER', details: {'reason': 'display_timeout'});
+      }
+      return 'avPlayer';
+    };
+    await enter();
+    expect(entries.map((a) => a['engine']), ['sampleBuffer', 'avPlayer']);
+    expect(results(RuntimeEvent.pip_started).single['fallbackReason'],
+        'display_timeout');
+    expect(results(RuntimeEvent.pip_failed), isEmpty);
+    expect(notices, isEmpty);
+  });
+
+  for (final pair in const {
+    'PIP_DISPLAY_TIMEOUT': 'display_timeout',
+    'PIP_DISPLAY_STALLED': 'display_stalled',
+    'PIP_CLOCK_STALLED': 'clock_stalled',
+  }.entries) {
+    testPip('${pair.key} without fallback reports once and restores',
+        (tester) async {
+      await prepare(tester);
+      await enter();
+      await event(tester, 'error', overrides: {'reason': pair.key});
+      expect(results(RuntimeEvent.pip_failed).single['reason'], pair.value);
+      expect(notices, [pair.key]);
+      expect(
+          PictureInPictureSession.reasonText(pair.key), contains('已恢复应用内播放'));
+    });
+  }
+
+  testPip('diagnostic callbacks require full identity and a known event',
+      (tester) async {
+    await prepare(tester);
+    await enter();
+    const fields = {
+      'reason': 'healthy',
+      'displayReady': 'yes',
+      'clockState': 'advancing',
+      'renderer': 'layer',
+      'sourceDelta': 'high',
+      'url': 'https://10.0.0.1/private.mp4?token=secret',
+      'path': '/private/movie.mkv',
+      'token': 'secret',
+      'positionMs': 918273,
+    };
+    for (final invalid in <Map<String, Object>>[
+      {'id': 'stale'},
+      {'sourceGeneration': 6},
+      {'attempt': 0},
+      {'engine': 'avPlayer'},
+      {'event': 'pip_failed'},
+    ]) {
+      await event(tester, 'diagnostic', overrides: {
+        'event': 'pip_health',
+        'diagnostics': fields,
+        ...invalid,
+      });
+    }
+    expect(results(RuntimeEvent.pip_health), isEmpty);
+    for (final missing in ['sourceGeneration', 'attempt', 'engine']) {
+      final args = Map<Object?, Object?>.from(entries.last)
+        ..remove(missing)
+        ..['event'] = 'pip_health'
+        ..['diagnostics'] = fields;
+      await messenger.handlePlatformMessage(
+          PictureInPictureSession.channel.name,
+          const StandardMethodCodec()
+              .encodeMethodCall(MethodCall('diagnostic', args)),
+          null);
+      await tester.pump();
+    }
+    expect(results(RuntimeEvent.pip_health), isEmpty);
+    generation++;
+    await event(tester, 'diagnostic', overrides: {
+      'event': 'pip_health',
+      'diagnostics': fields,
+    });
+    expect(results(RuntimeEvent.pip_health), isEmpty);
+    generation--;
+    for (final pair in const {
+      'pip_display_ready': 'display_ready',
+      'pip_health': 'healthy',
+      'pip_recovery': 'clock_stalled',
+    }.entries) {
+      await event(tester, 'diagnostic', overrides: {
+        'event': pair.key,
+        'diagnostics': {...fields, 'reason': pair.value},
+      });
+      final row = results(RuntimeEvent.values.byName(pair.key)).single;
+      expect(row, {
+        'engine': 'sampleBuffer',
+        'reason': pair.value,
+        'displayReady': 'yes',
+        'clockState': 'advancing',
+        'renderer': 'layer',
+        'sourceDelta': 'high'
+      });
+    }
+    await event(tester, 'restore', overrides: {'diagnostics': fields});
+    expect(results(RuntimeEvent.pip_end).single['reason'], 'restore');
+    await event(tester, 'diagnostic', overrides: {
+      'event': 'pip_health',
+      'diagnostics': fields,
+    });
+    expect(results(RuntimeEvent.pip_health), hasLength(1));
+    generation++;
+    await event(tester, 'diagnostic', overrides: {
+      'event': 'pip_health',
+      'diagnostics': fields,
+    });
+    expect(results(RuntimeEvent.pip_health), hasLength(1));
+  });
+
+  for (final ending in ['closed', 'restore', 'completed']) {
+    testPip('$ending adds pip_end without changing old counters',
+        (tester) async {
+      await prepare(tester);
+      await enter();
+      await event(tester, ending, overrides: {
+        'diagnostics': {
+          'checkpoint': 'end',
+          'recoveryCount': '1',
+          'playerId': 918273,
+        }
+      });
+      expect(results(RuntimeEvent.pip_end), [
+        {
+          'engine': 'sampleBuffer',
+          'reason': ending,
+          'checkpoint': 'end',
+          'recoveryCount': '1'
+        }
+      ]);
+      expect(results(RuntimeEvent.pip_failed), isEmpty);
+      expect(results(RuntimeEvent.pip_closed),
+          ending == 'closed' ? [{}] : isEmpty);
+      expect(results(RuntimeEvent.pip_restored),
+          ending == 'restore' ? [{}] : isEmpty);
+      await event(tester, ending, overrides: {
+        'diagnostics': {'checkpoint': 'end'}
+      });
+      expect(results(RuntimeEvent.pip_end), hasLength(1));
+    });
+  }
 
   testPip('valid bounds submit the snapshot request before a frame',
       (tester) async {
@@ -409,6 +894,7 @@ void main() {
     await tester.pump();
     await entering;
     expect(entries.map((args) => args['engine']), ['sampleBuffer', 'avPlayer']);
+    expect(entries.map((args) => args['allowFallback']), [true, false]);
     expect(entries.last['positionMs'], 7123);
     expect(entries.last['attempt'], isNot(entries.first['attempt']));
     await event(tester, 'error', request: entries.first);

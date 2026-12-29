@@ -15,44 +15,127 @@ private final class PipHostView: UIView {
     }
 }
 
-// The renderer is captured on main. The decoder coalesces pending frames
-// until completion, including the legacy main-thread enqueue.
+@available(iOS 15.0, *)
+private final class SamplePipHostView: UIView {
+    override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+    var displayLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
+}
+
+private func frameBucket(_ count: Int64) -> String {
+    switch count {
+    case 0: return "zero"
+    case 1...5: return "low"
+    case 6...30: return "medium"
+    case 31...: return "high"
+    default: return "unknown"
+    }
+}
+
+@available(iOS 15.0, *)
+private struct PipPixelStats {
+    var alpha = "unavailable"
+    var luma = "unavailable"
+
+    init(_ frame: CVPixelBuffer) {
+        let type = CVPixelBufferGetPixelFormatType(frame)
+        let packed = type == kCVPixelFormatType_32BGRA
+        guard packed || type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+              packed || CVPixelBufferGetPlaneCount(frame) > 0,
+              CVPixelBufferLockBaseAddress(frame, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+        let base = packed ? CVPixelBufferGetBaseAddress(frame) : CVPixelBufferGetBaseAddressOfPlane(frame, 0)
+        let width = packed ? CVPixelBufferGetWidth(frame) : CVPixelBufferGetWidthOfPlane(frame, 0)
+        let height = packed ? CVPixelBufferGetHeight(frame) : CVPixelBufferGetHeightOfPlane(frame, 0)
+        let stride = packed ? CVPixelBufferGetBytesPerRow(frame) : CVPixelBufferGetBytesPerRowOfPlane(frame, 0)
+        let bytes = packed ? 4 : 1
+        guard let data = base?.assumingMemoryBound(to: UInt8.self),
+              width > 0, height > 0, width <= stride / bytes else { return }
+        var opaque = true
+        var transparent = true
+        var dark = true
+        for row in 0..<5 {
+            let y = row * (height - 1) / 4
+            for column in 0..<5 {
+                let x = column * (width - 1) / 4
+                let pixel = data.advanced(by: y * stride + x * bytes)
+                if packed {
+                    opaque = opaque && pixel[3] >= 250
+                    transparent = transparent && pixel[3] <= 5
+                    let brightness = 0.299 * Double(pixel[2]) + 0.587 * Double(pixel[1]) + 0.114 * Double(pixel[0])
+                    dark = dark && brightness <= 16
+                } else {
+                    dark = dark && pixel[0] <= 20
+                }
+            }
+        }
+        if packed { alpha = opaque ? "opaque" : (transparent ? "zero" : "mixed") }
+        luma = dark ? "nearBlack" : "nonBlack"
+    }
+
+    static func format(_ frame: CVPixelBuffer) -> String {
+        switch CVPixelBufferGetPixelFormatType(frame) {
+        case kCVPixelFormatType_32BGRA: return "bgra"
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: return "420v"
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: return "420f"
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: return "x420"
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: return "xf20"
+        default: return "other"
+        }
+    }
+}
+
+// The decoder coalesces pending frames until completion, including the
+// legacy main-thread enqueue. Publish the renderer before opening the gate.
 @available(iOS 15.0, *)
 private final class PipFramePump: NSObject, FijkPipFrameConsumer {
     struct State {
         var generation = 0
+        var armed = false
         var rotation = 0
         var target = CGSize(width: 864, height: 864)
         var playing = false
         var seeking = false
         var cancelled = false
+        var fallbackPosition: Int64 = 0
+        var lastPts = CMTime.invalid
+        var firstPts = "unknown"
+        var firstFrameKind = "none"
         var framePath = "unknown"
+        var pixelFormat = "unknown"
+        var surface = "unknown"
+        var dropReason = "none"
         var lastEnqueuedFrame: CFTimeInterval = 0
         var lastSnapshot: CFTimeInterval = 0
         var lastLive: CFTimeInterval = 0
         var healthySince: CFTimeInterval = 0
+        var enqueueCount: Int64 = 0
+        var snapshotCount: Int64 = 0
         var conversionFailures = 0
         var faultPosted = false
+        var firstPixels: PipPixelStats?
     }
 
     let deliveryQueue = DispatchQueue(label: "io.xlist.pip.frames", qos: .userInitiated)
     private let lock = NSLock()
     private var state = State()
-    private let renderer: AVQueuedSampleBufferRendering
+    private var latestImage: CVPixelBuffer?
+    private var renderer: AVQueuedSampleBufferRendering?
     private let clock: CMTimebase
-    private let firstFrame: () -> Void
-    private let fault: () -> Void
-    // Only the delivery queue touches these objects.
+    private let firstFrame: (Int) -> Void
+    private let fault: (Int) -> Void
+    private let playbackChanged: () -> Void
+    // Only the serial delivery queue touches these objects.
     private let converter = PipFrameConverter()
     private var format: CMVideoFormatDescription?
     private var formatGeneration = -1
 
-    init(renderer: AVQueuedSampleBufferRendering, clock: CMTimebase,
-         firstFrame: @escaping () -> Void, fault: @escaping () -> Void) {
-        self.renderer = renderer
+    init(clock: CMTimebase, firstFrame: @escaping (Int) -> Void,
+         fault: @escaping (Int) -> Void, playbackChanged: @escaping () -> Void) {
         self.clock = clock
         self.firstFrame = firstFrame
         self.fault = fault
+        self.playbackChanged = playbackChanged
         super.init()
     }
 
@@ -62,139 +145,235 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
         return state
     }
 
+    func diagnosticPixels() -> PipPixelStats? {
+        lock.lock()
+        let image = latestImage
+        lock.unlock()
+        return image.map { PipPixelStats($0) }
+    }
+
+    func bind(_ renderer: AVQueuedSampleBufferRendering) {
+        self.renderer = renderer
+    }
+
+    func arm() {
+        lock.lock()
+        state.armed = renderer != nil && !state.cancelled && !state.seeking
+        lock.unlock()
+    }
+
+    func updatePosition(_ position: Int64) {
+        lock.lock()
+        state.fallbackPosition = position
+        lock.unlock()
+    }
+
     func updatePipRotation(_ rotation: Int, playing: Bool, seeking: Bool) {
         lock.lock()
-        defer { lock.unlock() }
-        if state.rotation != rotation || state.seeking != seeking {
-            state.generation += 1
-        }
+        let changed = state.rotation != rotation || state.seeking != seeking || state.playing != playing
+        if state.rotation != rotation || state.seeking != seeking { state.armed = false }
         if !playing || seeking { state.healthySince = 0 }
         state.rotation = rotation
         state.playing = playing
         state.seeking = seeking
+        lock.unlock()
+        if changed {
+            if Thread.isMainThread { playbackChanged() }
+            else { DispatchQueue.main.async(execute: playbackChanged) }
+        }
     }
 
     func resize(_ target: CGSize) {
         lock.lock()
-        defer { lock.unlock() }
-        if state.target != target {
-            state.target = target
-            state.generation += 1
-        }
+        state.target = target
+        lock.unlock()
     }
 
     func invalidatePipFrames() {
         lock.lock()
         state.cancelled = true
+        state.armed = false
         state.generation += 1
+        latestImage = nil
         lock.unlock()
     }
 
-    // Serialize flush with enqueue. The next decode always observes the format
-    // reset, including when an older conversion is still running.
+    // Serialize flush with enqueue. Keep the next generation gated until
+    // the playback adapter anchors the clock and installs its observers.
     func flush() {
         lock.lock()
+        state.armed = false
         state.generation += 1
+        state.lastEnqueuedFrame = 0
+        state.lastSnapshot = 0
+        state.lastLive = 0
         state.healthySince = 0
+        state.lastPts = .invalid
+        state.firstPts = "unknown"
+        state.firstFrameKind = "none"
+        state.firstPixels = nil
+        state.framePath = "unknown"
+        state.pixelFormat = "unknown"
+        state.surface = "unknown"
         state.faultPosted = false
-        renderer.flush()
+        state.conversionFailures = 0
+        state.dropReason = "none"
+        latestImage = nil
         lock.unlock()
+        renderer?.flush()
+    }
+
+    var status: AVQueuedSampleBufferRenderingStatus {
+        if #available(iOS 17.0, *), let video = renderer as? AVSampleBufferVideoRenderer {
+            return video.status
+        }
+        return (renderer as? AVSampleBufferDisplayLayer)?.status ?? .unknown
     }
 
     var requiresFlush: Bool {
         if #available(iOS 17.0, *), let video = renderer as? AVSampleBufferVideoRenderer {
-            return video.requiresFlushToResumeDecoding || video.status == .failed
+            return video.requiresFlushToResumeDecoding
         }
-        guard let layer = renderer as? AVSampleBufferDisplayLayer else { return false }
-        return layer.requiresFlushToResumeDecoding || layer.status == .failed
+        return (renderer as? AVSampleBufferDisplayLayer)?.requiresFlushToResumeDecoding ?? false
     }
 
-    private func postFault(_ generation: Int) {
+    private func drop(_ reason: String, generation: Int) {
         lock.lock()
         defer { lock.unlock() }
-        guard generation == state.generation, !state.cancelled, !state.faultPosted else { return }
-        state.faultPosted = true
-        DispatchQueue.main.async(execute: fault)
+        guard generation == state.generation, !state.cancelled else { return }
+        state.dropReason = reason
+        if reason == "conversion" || reason == "poolBusy" {
+            state.conversionFailures = reason == "conversion" ? state.conversionFailures + 1 : 0
+            state.healthySince = 0
+        }
+    }
+
+    private func accepts(_ input: State) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !state.cancelled else { return false }
+        guard state.armed else {
+            state.dropReason = state.seeking ? "seeking" : "gated"
+            return false
+        }
+        guard input.generation == state.generation, input.target == state.target else {
+            state.dropReason = "stale"
+            return false
+        }
+        return true
+    }
+
+    private func rendererAvailable(_ input: State) -> Bool {
+        if requiresFlush || status == .failed {
+            lock.lock()
+            defer { lock.unlock() }
+            if input.generation == state.generation && !state.cancelled && !state.faultPosted {
+                state.faultPosted = true
+                DispatchQueue.main.async { [weak self] in self?.fault(input.generation) }
+            }
+            return false
+        }
+        guard renderer?.isReadyForMoreMediaData == true else {
+            drop("backpressure", generation: input.generation)
+            return false
+        }
+        return true
     }
 
     func consumePipFrame(_ frame: CVPixelBuffer, snapshot replay: Bool, completion: @escaping () -> Void) {
-        let input = snapshot
-        guard !input.cancelled, !input.seeking else { completion(); return }
+        lock.lock()
         if replay {
-            lock.lock()
             state.lastSnapshot = CACurrentMediaTime()
-            lock.unlock()
+            state.snapshotCount += 1
         }
+        let input = state
+        if !input.armed { state.dropReason = input.seeking ? "seeking" : "gated" }
+        lock.unlock()
+        guard input.armed, !input.cancelled else { completion(); return }
         if #available(iOS 17.0, *) {
-            if requiresFlush { postFault(input.generation); completion(); return }
-            guard renderer.isReadyForMoreMediaData else { completion(); return }
+            guard rendererAvailable(input) else { completion(); return }
         }
         if formatGeneration != input.generation {
             format = nil
             formatGeneration = input.generation
         }
         let path = PipFrameConverter.path(frame, rotation: input.rotation)
-        guard let image = converter.convert(frame, path: path, rotation: input.rotation, target: input.target),
-              let sample = makeSample(image) else {
-            lock.lock()
-            if state.generation == input.generation {
-                state.framePath = path.rawValue
-                state.conversionFailures = converter.poolBusy ? 0 : state.conversionFailures + 1
-                state.healthySince = 0
-            }
-            lock.unlock()
+        guard let image = converter.convert(frame, path: path, rotation: input.rotation, target: input.target) else {
+            drop(converter.poolBusy ? "poolBusy" : "conversion", generation: input.generation)
+            completion()
+            return
+        }
+        guard let sample = makeSample(image, input: input) else {
+            if accepts(input) { drop("conversion", generation: input.generation) }
             completion()
             return
         }
         if #available(iOS 17.0, *) {
             defer { completion() }
-            enqueue(sample, input: input, path: path, replay: replay)
+            enqueue(sample, image: image, input: input, path: path, replay: replay)
         } else {
             DispatchQueue.main.async { [weak self] in
                 defer { completion() }
-                self?.enqueue(sample, input: input, path: path, replay: replay)
+                self?.enqueue(sample, image: image, input: input, path: path, replay: replay)
             }
         }
     }
 
-    private func enqueue(_ sample: CMSampleBuffer, input: State, path: PipFrameConverter.Path, replay: Bool) {
-        if requiresFlush { postFault(input.generation); return }
+    private func enqueue(_ sample: CMSampleBuffer, image: CVPixelBuffer, input: State,
+                         path: PipFrameConverter.Path, replay: Bool) {
+        guard accepts(input), rendererAvailable(input), let renderer = renderer else { return }
+        let pixels = input.lastEnqueuedFrame == 0 ? PipPixelStats(image) : nil
         lock.lock()
         defer { lock.unlock() }
-        guard input.generation == state.generation, !state.cancelled else { return }
-        state.conversionFailures = 0
-        guard renderer.isReadyForMoreMediaData else { return }
+        guard state.armed, !state.cancelled, input.generation == state.generation,
+              input.target == state.target else {
+            state.dropReason = state.armed ? "stale" : "gated"
+            return
+        }
         renderer.enqueue(sample)
-        state.faultPosted = false
         let now = CACurrentMediaTime()
-        let first = state.lastEnqueuedFrame == 0
+        state.lastPts = CMSampleBufferGetPresentationTimeStamp(sample)
+        if state.lastEnqueuedFrame == 0 {
+            state.firstPts = state.lastPts.isNumeric ? (state.lastPts.seconds > 0 ? "positive" : "zero") : "invalid"
+            state.firstFrameKind = replay ? "snapshot" : "live"
+            state.firstPixels = pixels
+            DispatchQueue.main.async { [weak self] in self?.firstFrame(input.generation) }
+        }
+        latestImage = image
+        state.conversionFailures = 0
+        state.faultPosted = false
         state.lastEnqueuedFrame = now
+        state.enqueueCount += 1
         state.framePath = path.rawValue
+        state.pixelFormat = PipPixelStats.format(image)
+        state.surface = CVPixelBufferGetIOSurface(image) == nil ? "missing" : (path == .direct ? "iosurface" : "copied")
         if !replay && input.playing && state.playing {
             if state.healthySince == 0 || now - state.lastLive > 1 { state.healthySince = now }
             state.lastLive = now
         }
-        if first { DispatchQueue.main.async(execute: firstFrame) }
     }
 
-    private func makeSample(_ image: CVPixelBuffer) -> CMSampleBuffer? {
+    private func makeSample(_ image: CVPixelBuffer, input: State) -> CMSampleBuffer? {
+        guard accepts(input) else { return nil }
         if format.map({ CMVideoFormatDescriptionMatchesImageBuffer($0, imageBuffer: image) }) != true {
             guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: image,
                                                                 formatDescriptionOut: &format) == noErr else { return nil }
         }
         guard let description = format else { return nil }
-        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMTimebaseGetTime(clock),
-                                        decodeTimeStamp: .invalid)
+        let nowPts = CMTimebaseGetTime(clock)
+        var pts = nowPts.isNumeric && nowPts.seconds >= 0 ? nowPts : CMTime(value: input.fallbackPosition, timescale: 1000)
+        if input.lastPts.isNumeric {
+            let step = CMTimebaseGetRate(clock) == 0 ? CMTime.zero : CMTime(value: 1, timescale: 1000)
+            let minimum = CMTimeAdd(input.lastPts, step)
+            guard minimum.isNumeric else { return nil }
+            if CMTimeCompare(pts, minimum) < 0 { pts = minimum }
+        }
+        guard pts.isNumeric else { return nil }
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
         var result: CMSampleBuffer?
         guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: image,
-                  formatDescription: description, sampleTiming: &timing, sampleBufferOut: &result) == noErr,
-              let sample = result,
-              let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
-              CFArrayGetCount(attachments) > 0 else { return nil }
-        let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-        CFDictionarySetValue(dictionary, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                             Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
-        return sample
+                  formatDescription: description, sampleTiming: &timing, sampleBufferOut: &result) == noErr else { return nil }
+        return result
     }
 }
 
@@ -203,67 +382,104 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
 @available(iOS 15.0, *)
 private final class SamplePipPlayback: NSObject, SamplePlayback,
                                        AVPictureInPictureSampleBufferPlaybackDelegate {
-    private let layer = AVSampleBufferDisplayLayer()
+    private let displayLayer: AVSampleBufferDisplayLayer
     private weak var pip: AVPictureInPictureController?
     private(set) var subscription: FijkPipSubscription?
-    private(set) var ready = false
     private(set) var wasPlaying = false
     private(set) var lastPosition: Int64 = 0
     private var onReady: (() -> Void)?
     private var onCompleted: (() -> Void)?
     private var onFailure: ((String) -> Void)?
+    private var onDiagnostic: ((String, String, String) -> Void)?
     private var timebase: CMTimebase?
-    private var notifications: [NSObjectProtocol] = []
+    private var observers: [NSObjectProtocol] = []
+    private var audioObserver: NSObjectProtocol?
     private var monitor: Timer?
     private var pump: PipFramePump?
     private var recovery: DispatchWorkItem?
     private var recoveryCount = 0
     private var interrupted = false
+    private var active = false
     private var monitoringSince = CACurrentMediaTime()
+    private var rendererSince = CACurrentMediaTime()
     private var lastDuration: Int64 = -1
     private var lastRate: Double = -1
     private var lastRotation = 0
-    private var driftChecks = 0
-    private var lastAnchor: CFTimeInterval = 0
+    private var wasSeeking = false
+    private var clockSetResult = "unknown"
+    private var clockAnchored = false
+    private var positionState = "unknown"
+    private var clockState = "unknown"
+    private var previousClock = Double.nan
+    private var previousPosition: Int64?
+    private var clockStallSince: CFTimeInterval?
+    private var retriedClock = false
+    private var displayReadyGeneration: Int?
+    private var announcedReady = false
+    private var displayMissingSince: CFTimeInterval?
+    private var noDisplayProgressSince: CFTimeInterval?
+    private var reportedSource: Int64 = 0
+    private var reportedEnqueues: Int64 = 0
+    private var reportedSnapshots: Int64 = 0
 
-    var framePath: String { pump?.snapshot.framePath ?? "unknown" }
+    private struct Metrics {
+        let time: CFTimeInterval
+        let source: Int64
+        let enqueued: Int64
+        let total: Int
+        let dropped: Int
+        let corrupted: Int
+    }
+    private var metricsEpoch = 0
+    private var metricsPending = false
+    private var nextMetricsTime: CFTimeInterval = 0
+    private var lastMetrics: Metrics?
+    private var perfDisplayed = "unavailable"
+    private var perfDropped = "unavailable"
 
-    func attach(playerId: Int, host: UIView, ready: @escaping () -> Void,
-                completed: @escaping () -> Void,
+    init(host: SamplePipHostView) {
+        displayLayer = host.displayLayer
+        super.init()
+    }
+
+    var hasEnqueued: Bool { (pump?.snapshot.lastEnqueuedFrame ?? 0) > 0 }
+
+    private var displayReady: String {
+        if #available(iOS 17.4, *) { return displayLayer.isReadyForDisplay ? "yes" : "no" }
+        return "unavailable"
+    }
+
+    var ready: Bool {
+        guard let pump = pump, subscription?.valid == true, clockAnchored else { return false }
+        let stats = pump.snapshot
+        return displayReadyGeneration == stats.generation && stats.armed && stats.lastEnqueuedFrame > 0 &&
+            displayReady != "no" && pump.status != .failed && !pump.requiresFlush
+    }
+
+    func attach(playerId: Int, host: SamplePipHostView, ready: @escaping () -> Void,
+                completed: @escaping () -> Void, diagnostic: @escaping (String, String, String) -> Void,
                 failure: @escaping (String) -> Void) throws -> AVPictureInPictureController {
+        guard host.window != nil, host.bounds.width >= 2, host.bounds.height >= 2 else {
+            throw NativeFailure("PIP_START_FAILED")
+        }
+        displayLayer.videoGravity = .resizeAspect
         onReady = ready
         onCompleted = completed
+        onDiagnostic = diagnostic
         onFailure = failure
         guard CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(),
                                               timebaseOut: &timebase) == noErr, let clock = timebase else {
             throw NativeFailure("DECODE_FAILED")
         }
-        layer.controlTimebase = clock
-        layer.frame = host.bounds
-        layer.videoGravity = .resizeAspect
-        host.layer.addSublayer(layer)
-        let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: layer, playbackDelegate: self)
-        let controller = AVPictureInPictureController(contentSource: source)
-        pip = controller
-        let renderer: AVQueuedSampleBufferRendering
-        if #available(iOS 17.0, *) {
-            let video = layer.sampleBufferRenderer
-            renderer = video
-            observe(video, flush: AVSampleBufferVideoRenderer.requiresFlushToResumeDecodingDidChangeNotification,
-                    failed: AVSampleBufferVideoRenderer.didFailToDecodeNotification)
-        } else {
-            renderer = layer
-            observe(layer, flush: .AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChange,
-                    failed: .AVSampleBufferDisplayLayerFailedToDecode)
-        }
-        let pump = PipFramePump(renderer: renderer, clock: clock, firstFrame: { [weak self] in
-            guard let self = self, self.subscription?.valid == true else { return }
-            self.ready = true
-            self.pip?.invalidatePlaybackState()
-            self.onReady?()
-        }, fault: { [weak self] in
-            guard self?.pump?.snapshot.faultPosted == true else { return }
-            self?.scheduleRecovery()
+        displayLayer.controlTimebase = clock
+        let pump = PipFramePump(clock: clock, firstFrame: { [weak self] generation in
+            self?.refreshReady(generation)
+        }, fault: { [weak self] generation in
+            guard let self = self, let pump = self.pump, pump.snapshot.generation == generation,
+                  pump.snapshot.faultPosted else { return }
+            self.scheduleRecovery(reason: pump.requiresFlush ? "requires_flush" : "decode_failed")
+        }, playbackChanged: { [weak self] in
+            self?.synchronize(force: true)
         })
         self.pump = pump
         guard let token = FijkPlugin.subscribePip(playerId: playerId, consumer: pump) else {
@@ -271,66 +487,232 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         }
         subscription = token
         lastRotation = token.rotation
+        wasSeeking = token.seeking
         synchronize(force: true)
-        notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
+        guard clockAnchored else { throw NativeFailure("PIP_CLOCK_STALLED") }
+
+        let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
+        let controller = AVPictureInPictureController(contentSource: source)
+        pip = controller
+        controller.canStartPictureInPictureAutomaticallyFromInline = false
+        if #available(iOS 17.0, *) {
+            pump.bind(displayLayer.sampleBufferRenderer)
+        } else {
+            pump.bind(displayLayer)
+        }
+        observeRenderer(generation: pump.snapshot.generation)
+        audioObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
             object: nil, queue: .main) { [weak self] note in
                 guard let self = self, let kind = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber else { return }
                 self.interrupted = kind.uintValue == AVAudioSession.InterruptionType.began.rawValue
-                self.monitoringSince = CACurrentMediaTime()
+                self.resetMonitoring()
+                self.synchronize(force: true)
                 if !self.interrupted { self.subscription?.requestCurrentFrame() }
-            })
-        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification] {
-            notifications.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
-                [weak self] _ in self?.monitoringSince = CACurrentMediaTime()
-            })
-        }
+            }
         let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(timer, forMode: .common)
         monitor = timer
+        token.suppressTexture(false)
+        pump.arm()
+        token.requestCurrentFrame()
         return controller
     }
 
-    private func observe(_ object: AnyObject, flush: Notification.Name, failed: Notification.Name) {
+    private func observeRenderer(generation: Int) {
+        let center = NotificationCenter.default
+        let object: AnyObject
+        let flush: Notification.Name
+        let failed: Notification.Name
+        if #available(iOS 17.0, *) {
+            object = displayLayer.sampleBufferRenderer
+            flush = AVSampleBufferVideoRenderer.requiresFlushToResumeDecodingDidChangeNotification
+            failed = AVSampleBufferVideoRenderer.didFailToDecodeNotification
+        } else {
+            object = displayLayer
+            flush = .AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChange
+            failed = .AVSampleBufferDisplayLayerFailedToDecode
+        }
         for name in [flush, failed] {
-            let observer = NotificationCenter.default.addObserver(forName: name, object: object, queue: nil) {
-                [weak self] notification in
-                let decodeFailure = notification.name == failed
+            observers.append(center.addObserver(forName: name, object: object, queue: nil) { [weak self] _ in
                 DispatchQueue.main.async { [weak self] in
-                    guard let self = self, decodeFailure || self.pump?.requiresFlush == true else { return }
-                    self.scheduleRecovery()
+                    guard let self = self, let pump = self.pump, pump.snapshot.generation == generation,
+                          name == failed || pump.requiresFlush else { return }
+                    self.scheduleRecovery(reason: name == failed ? "decode_failed" : "requires_flush")
                 }
-            }
-            notifications.append(observer)
+            })
+        }
+        if #available(iOS 17.4, *) {
+            // readyForDisplay is notification-only. Never synchronously enter
+            // the pump from an AVFoundation callback during enqueue.
+            observers.append(center.addObserver(forName: .AVSampleBufferDisplayLayerReadyForDisplayDidChange,
+                object: displayLayer, queue: nil) { [weak self] _ in
+                    DispatchQueue.main.async { [weak self] in self?.refreshReady(generation) }
+                })
         }
     }
 
-    // All fault signals converge here on main. Keep the gate closed across
-    // flush, replay and the entire observation interval.
-    private func scheduleRecovery(stalled: Bool = false) {
-        guard recovery == nil, !interrupted, let token = subscription, token.valid,
+    private func refreshReady(_ generation: Int) {
+        guard let pump = pump, subscription?.valid == true else { return }
+        let stats = pump.snapshot
+        guard stats.generation == generation else { return }
+        guard stats.armed, stats.lastEnqueuedFrame > 0, clockAnchored,
+              displayReady != "no", pump.status != .failed, !pump.requiresFlush else {
+            if displayReadyGeneration != nil {
+                displayReadyGeneration = nil
+                pip?.canStartPictureInPictureAutomaticallyFromInline = false
+                pip?.invalidatePlaybackState()
+            }
+            return
+        }
+        guard displayReadyGeneration != generation else { return }
+        displayReadyGeneration = generation
+        displayMissingSince = nil
+        if !announcedReady {
+            announcedReady = true
+            onDiagnostic?("pip_display_ready", "display_ready", "display_ready")
+        }
+        pip?.invalidatePlaybackState()
+        onReady?()
+    }
+
+    private func flushTimeline(_ pump: PipFramePump) {
+        pip?.canStartPictureInPictureAutomaticallyFromInline = false
+        displayReadyGeneration = nil
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers.removeAll()
+        pump.flush()
+        rendererSince = CACurrentMediaTime()
+        displayMissingSince = nil
+        resetMetrics()
+        observeRenderer(generation: pump.snapshot.generation)
+    }
+
+    private func scheduleRecovery(reason: String) {
+        guard monitor?.isValid == true, recovery == nil, !interrupted, let token = subscription, token.valid, !token.seeking,
               let pump = pump else { return }
         let delays = [100, 250, 500]
         guard recoveryCount < delays.count else {
-            onFailure?(stalled ? "PIP_RENDERER_STALLED" : "PIP_RENDER_FAILED")
+            switch reason {
+            case "display_stalled": onFailure?("PIP_DISPLAY_STALLED")
+            case "renderer_stalled": onFailure?("PIP_RENDERER_STALLED")
+            default: onFailure?("PIP_RENDER_FAILED")
+            }
             return
         }
         let delay = delays[recoveryCount]
         recoveryCount += 1
+        onDiagnostic?("pip_recovery", reason, "recovery")
+        flushTimeline(pump)
+        let generation = pump.snapshot.generation
         let retry = DispatchWorkItem { [weak self] in
-            guard let self = self, let pump = self.pump else { return }
+            guard let self = self, let pump = self.pump, pump.snapshot.generation == generation,
+                  self.subscription?.valid == true else { return }
+            self.synchronize(force: true)
             self.recovery = nil
-            if pump.requiresFlush || pump.snapshot.faultPosted {
-                self.scheduleRecovery()
+            if pump.requiresFlush || pump.status == .failed {
+                self.scheduleRecovery(reason: pump.requiresFlush ? "requires_flush" : "decode_failed")
+            } else if self.clockAnchored {
+                pump.arm()
+                self.subscription?.requestCurrentFrame()
             }
         }
         recovery = retry
-        pump.flush()
-        token.requestCurrentFrame()
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay), execute: retry)
     }
 
+    func setActive(_ value: Bool) {
+        active = value
+        if value {
+            resetMonitoring()
+            synchronize(force: true)
+        } else {
+            monitor?.invalidate()
+            recovery?.cancel()
+            recovery = nil
+        }
+    }
+
+    func appTransition() {
+        resetMonitoring()
+        synchronize(force: true)
+    }
+
+    private func resetMonitoring() {
+        monitoringSince = CACurrentMediaTime()
+        previousPosition = nil
+        previousClock = .nan
+        clockStallSince = nil
+        retriedClock = false
+        displayMissingSince = nil
+        resetMetrics()
+    }
+
+    private func resetMetrics() {
+        metricsEpoch += 1
+        metricsPending = false
+        nextMetricsTime = 0
+        lastMetrics = nil
+        noDisplayProgressSince = nil
+        perfDisplayed = "unavailable"
+        perfDropped = "unavailable"
+    }
+
+    // Compare counters over the same interval. A nil result means the
+    // renderer has no metrics and must never be counted as zero displays.
+    private func pollMetrics(_ now: CFTimeInterval, token: FijkPipSubscription, stats: PipFramePump.State) {
+        guard !metricsPending, now >= nextMetricsTime else { return }
+        if #available(iOS 17.4, *) {
+            metricsPending = true
+            nextMetricsTime = now + 1
+            let epoch = metricsEpoch
+            let source = token.sourceFrameCount
+            displayLayer.sampleBufferRenderer.loadVideoPerformanceMetrics(completionHandler: { [weak self] metrics in
+                let total = metrics?.totalNumberOfFrames
+                let dropped = metrics?.numberOfDroppedFrames
+                let corrupted = metrics?.numberOfCorruptedFrames
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.metricsEpoch == epoch,
+                          self.pump?.snapshot.generation == stats.generation else { return }
+                    self.metricsPending = false
+                    guard let total = total, let dropped = dropped, let corrupted = corrupted else {
+                        self.lastMetrics = nil
+                        self.noDisplayProgressSince = nil
+                        self.perfDisplayed = "unavailable"
+                        self.perfDropped = "unavailable"
+                        return
+                    }
+                    let current = Metrics(time: now, source: source, enqueued: stats.enqueueCount,
+                                          total: total, dropped: dropped, corrupted: corrupted)
+                    self.recordMetrics(current)
+                }
+            })
+        }
+    }
+
+    private func recordMetrics(_ current: Metrics) {
+        defer { lastMetrics = current }
+        // A renderer reset can restart any cumulative counter. Corruption
+        // does not necessarily imply a drop, so only use it to detect resets.
+        guard let old = lastMetrics, current.total >= old.total, current.dropped >= old.dropped,
+              current.corrupted >= old.corrupted else {
+            perfDisplayed = "unknown"
+            perfDropped = "unknown"
+            noDisplayProgressSince = nil
+            return
+        }
+        let dropped = current.dropped - old.dropped
+        let displayed = max(0, current.total - old.total - dropped)
+        perfDropped = frameBucket(Int64(dropped))
+        perfDisplayed = frameBucket(Int64(displayed))
+        if current.source > old.source && current.enqueued > old.enqueued && displayed == 0 {
+            if noDisplayProgressSince == nil { noDisplayProgressSince = old.time }
+        } else {
+            noDisplayProgressSince = nil
+        }
+    }
+
     private func tick() {
-        guard let token = subscription, let pump = pump else { return }
+        guard let token = subscription, let pump = pump, let clock = timebase else { return }
         guard token.valid else { onFailure?("PIP_SUBSCRIPTION_LOST"); return }
         if token.failed { onFailure?("PIP_DECODE_FAILED"); return }
         if token.finished {
@@ -338,64 +720,205 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
             onCompleted?()
             return
         }
-        synchronize()
         let now = CACurrentMediaTime()
-        let stats = pump.snapshot
         let tracking = token.playing && !token.buffering && !token.seeking && !interrupted
-        if !tracking { monitoringSince = now }
-        if interrupted { return }
-        if pump.requiresFlush || stats.faultPosted {
-            scheduleRecovery()
+        if !tracking {
+            monitoringSince = now
+            if previousPosition != nil { resetMonitoring() }
+            if token.buffering { displayMissingSince = nil }
+        } else if !checkClock(now, position: token.positionMs, clock: clock) {
             return
         }
-        if !ready && now - stats.lastSnapshot >= 0.4 { token.requestCurrentFrame() }
-        if stats.healthySince > 0 && stats.lastLive - stats.healthySince >= 2 && now - stats.lastLive < 1 {
-            recoveryCount = 0
+        synchronize()
+        // Compare the next reading against the post-correction clock, so
+        // setting the time by hand cannot disguise a stopped timebase.
+        previousClock = CMTimebaseGetTime(clock).seconds
+        guard !interrupted, recovery == nil, !token.seeking else { return }
+        let stats = pump.snapshot
+        if pump.requiresFlush || pump.status == .failed || stats.faultPosted {
+            scheduleRecovery(reason: pump.requiresFlush ? "requires_flush" : "decode_failed")
+            return
         }
-        guard tracking, recovery == nil else { return }
-        if now - max(monitoringSince, token.lastSourceFrame) > 8 {
+        if stats.conversionFailures >= 3 { onFailure?("PIP_CONVERSION_FAILED"); return }
+        refreshReady(stats.generation)
+        if !ready && now - stats.lastSnapshot >= 0.4 { token.requestCurrentFrame() }
+        if tracking && now - max(monitoringSince, token.lastSourceFrame) > 8 {
             onFailure?("PIP_SOURCE_STALLED")
-        } else if stats.conversionFailures >= 3 && now - max(monitoringSince, stats.lastEnqueuedFrame) > 1 {
-            onFailure?("PIP_CONVERSION_FAILED")
-        } else if now - max(monitoringSince, stats.lastEnqueuedFrame) > 8 {
-            scheduleRecovery(stalled: true)
+            return
+        }
+        if tracking && now - max(monitoringSince, rendererSince, stats.lastEnqueuedFrame) > 8 {
+            scheduleRecovery(reason: "renderer_stalled")
+            return
+        }
+        if #available(iOS 17.4, *), active, !token.buffering {
+            if tracking { pollMetrics(now, token: token, stats: stats) }
+            if !displayLayer.isReadyForDisplay {
+                if displayMissingSince == nil { displayMissingSince = now }
+            } else {
+                displayMissingSince = nil
+            }
+            let missing = displayMissingSince.map { now - $0 > 2 } ?? false
+            let stalled = noDisplayProgressSince.map { start in
+                guard let last = lastMetrics else { return false }
+                return last.time - start >= 6
+            } ?? false
+            if missing || stalled {
+                scheduleRecovery(reason: "display_stalled")
+                return
+            }
+        }
+        // Live enqueues alone do not prove a display recovery.
+        if tracking, ready, noDisplayProgressSince == nil, stats.healthySince > 0,
+           stats.lastLive - stats.healthySince >= 8, now - stats.lastLive < 1 {
+            recoveryCount = 0
         }
     }
 
+    private func checkClock(_ now: CFTimeInterval, position: Int64, clock: CMTimebase) -> Bool {
+        let seconds = CMTimebaseGetTime(clock).seconds
+        let advancing = previousPosition.map { position > $0 } ?? false
+        if advancing { positionState = "advancing" }
+        else if position <= 0 { positionState = "zero" }
+        else { positionState = previousPosition == nil ? "positive" : "stalled" }
+        previousPosition = position
+        if !seconds.isFinite { clockState = "invalid" }
+        else if !previousClock.isFinite { clockState = "unknown" }
+        else if seconds > previousClock { clockState = "advancing" }
+        else { clockState = seconds == 0 ? "zero" : "stalled" }
+        guard advancing, clockSetResult == "failed" || !seconds.isFinite || seconds <= previousClock else {
+            clockStallSince = nil
+            retriedClock = false
+            return true
+        }
+        let start = clockStallSince ?? now
+        clockStallSince = start
+        if !retriedClock && now - start >= 3 {
+            retriedClock = true
+            onDiagnostic?("pip_recovery", "clock_stalled", "recovery")
+            synchronize(force: true)
+        } else if retriedClock && now - start >= 6 {
+            onFailure?("PIP_CLOCK_STALLED")
+            return false
+        }
+        return true
+    }
+
     private func synchronize(force: Bool = false) {
-        guard let token = subscription, token.valid, let clock = timebase else { return }
+        guard let token = subscription, token.valid, let clock = timebase, let pump = pump else { return }
         let duration = token.durationMs
         let position = max(0, token.positionMs)
         lastPosition = position
+        pump.updatePosition(position)
         let current = CMTime(value: duration > 0 ? min(position, duration) : position, timescale: 1000)
-        let rate = token.playing && !token.buffering && !token.seeking ? token.speed : 0
-        let changed = force || lastRate != rate || lastDuration != duration || wasPlaying != token.playing
-        let drift = abs(CMTimebaseGetTime(clock).seconds - current.seconds)
-        let now = CACurrentMediaTime()
-        driftChecks = drift > 0.35 ? driftChecks + 1 : 0
-        if changed || (driftChecks >= 2 && now - lastAnchor >= 1) {
-            lastAnchor = now
-            driftChecks = 0
-            CMTimebaseSetTime(clock, time: current)
-            CMTimebaseSetRate(clock, rate: rate)
-            wasPlaying = token.playing
-            lastRate = rate
-            lastDuration = duration
-            pip?.invalidatePlaybackState()
+        let rate = token.playing && !token.buffering && !token.seeking && !interrupted ? token.speed : 0
+        let changed = lastRate != rate || lastDuration != duration || wasPlaying != token.playing
+        let clockTime = CMTimebaseGetTime(clock)
+        let drift = abs(clockTime.seconds - current.seconds)
+        let lastPts = pump.snapshot.lastPts
+        // A stopped clock cannot catch up to a queued frame after a backward correction.
+        let pausedRewind = rate == 0 && ((clockTime.isNumeric && CMTimeCompare(current, clockTime) < 0) ||
+            (lastPts.isNumeric && CMTimeCompare(current, lastPts) < 0))
+        let seekChanged = wasSeeking != token.seeking
+        let reset = pip != nil && (seekChanged || lastRotation != token.rotation ||
+            ((pausedRewind || (drift > 1.5 && clockAnchored)) && recovery == nil && !token.seeking))
+        if reset {
+            recovery?.cancel()
+            recovery = nil
+            flushTimeline(pump)
+            if seekChanged { resetMonitoring() }
         }
-        if lastRotation != token.rotation {
-            lastRotation = token.rotation
+        wasSeeking = token.seeking
+        lastRotation = token.rotation
+        guard force || reset || changed || !drift.isFinite || drift > 0.35 || !clockAnchored else { return }
+        let rateResult = CMTimebaseSetRate(clock, rate: rate)
+        let timeResult = CMTimebaseSetTime(clock, time: current)
+        clockAnchored = timeResult == noErr && rateResult == noErr
+        clockSetResult = clockAnchored ? "ok" : "failed"
+        wasPlaying = token.playing
+        lastRate = rate
+        lastDuration = duration
+        if pip != nil, clockAnchored, !token.seeking, recovery == nil, !pump.snapshot.armed {
+            pump.arm()
             token.requestCurrentFrame()
         }
+        pip?.invalidatePlaybackState()
+    }
+
+    func diagnostics(checkpoint: String) -> [String: String] {
+        guard let pump = pump, let clock = timebase else { return [:] }
+        let stats = pump.snapshot
+        let source = subscription?.sourceFrameCount ?? 0
+        let renderer: String
+        if #available(iOS 17.0, *) { renderer = "videoRenderer" } else { renderer = "layer" }
+        let status: String
+        switch pump.status {
+        case .rendering: status = "rendering"
+        case .failed: status = "failed"
+        default: status = "unknown"
+        }
+        let playback: String
+        if subscription?.seeking == true { playback = "seeking" }
+        else if subscription?.buffering == true { playback = "buffering" }
+        else if let token = subscription { playback = token.playing ? "playing" : "paused" }
+        else { playback = "unknown" }
+        let rate = CMTimebaseGetEffectiveRate(clock)
+        let effectiveRate: String
+        if !rate.isFinite || rate < 0 { effectiveRate = "invalid" }
+        else if rate == 0 { effectiveRate = "zero" }
+        else if rate == 1 { effectiveRate = "normal" }
+        else { effectiveRate = rate < 1 ? "slow" : "fast" }
+        let seconds = CMTimebaseGetTime(clock).seconds
+        let drift = abs(seconds - Double(lastPosition) / 1000)
+        let clockDrift: String
+        if !drift.isFinite { clockDrift = "unknown" }
+        else if drift < 0.1 { clockDrift = "lt100ms" }
+        else if drift < 0.35 { clockDrift = "lt350ms" }
+        else { clockDrift = drift < 1 ? "lt1s" : "gte1s" }
+        let summary = checkpoint.hasPrefix("bg_") || checkpoint == "recovery" || checkpoint == "end"
+        let pixels = summary ? pump.diagnosticPixels() : stats.firstPixels
+        let result: [String: String] = [
+            "renderer": renderer, "rendererStatus": status, "requiresFlush": pump.requiresFlush ? "yes" : "no",
+            "framePath": stats.framePath, "firstFrameKind": stats.firstFrameKind, "firstPts": stats.firstPts,
+            "surface": stats.surface, "pixelFormat": stats.pixelFormat, "dropReason": stats.dropReason,
+            "alphaState": pixels?.alpha ?? "unknown", "lumaState": pixels?.luma ?? "unknown",
+            "clockAnchored": clockAnchored ? "yes" : "no", "clockSetResult": clockSetResult,
+            "positionState": previousPosition == nil ? (lastPosition > 0 ? "positive" : "zero") : positionState,
+            "clockState": seconds == 0 ? "zero" : clockState, "clockDrift": clockDrift, "effectiveRate": effectiveRate,
+            "displayReady": displayReady, "playbackState": playback,
+            "sourceDelta": frameBucket(source - reportedSource),
+            "enqueueDelta": frameBucket(stats.enqueueCount - reportedEnqueues),
+            "snapshotDelta": frameBucket(stats.snapshotCount - reportedSnapshots),
+            "perfDisplayed": perfDisplayed, "perfDropped": perfDropped,
+            "recoveryCount": ["0", "1", "2", "3plus"][min(recoveryCount, 3)]
+        ]
+        if summary || checkpoint == "display_ready" {
+            reportedSource = source
+            reportedEnqueues = stats.enqueueCount
+            reportedSnapshots = stats.snapshotCount
+        }
+        return result
+    }
+
+    var healthy: Bool {
+        guard let stats = pump?.snapshot, ready, recovery == nil, clockStallSince == nil,
+              !interrupted, stats.conversionFailures == 0, !stats.faultPosted else { return false }
+        if let token = subscription, token.playing && !token.seeking && !token.buffering {
+            let now = CACurrentMediaTime()
+            return now - token.lastSourceFrame <= 2 && now - stats.lastEnqueuedFrame <= 2 && noDisplayProgressSince == nil
+        }
+        return true
     }
 
     func stop() {
         monitor?.invalidate()
         monitor = nil
-        notifications.forEach { NotificationCenter.default.removeObserver($0) }
-        notifications.removeAll()
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers.removeAll()
+        if let observer = audioObserver { NotificationCenter.default.removeObserver(observer) }
+        audioObserver = nil
         onReady = nil
         onCompleted = nil
+        onDiagnostic = nil
         onFailure = nil
         pip = nil
         subscription?.cancel()
@@ -404,8 +927,7 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         recovery = nil
         pump?.flush()
         pump = nil
-        layer.controlTimebase = nil
-        layer.removeFromSuperlayer()
+        displayLayer.controlTimebase = nil
         timebase = nil
     }
 
@@ -600,7 +1122,11 @@ private final class PipFrameConverter {
 private protocol SamplePlayback: AnyObject {
     var subscription: FijkPipSubscription? { get }
     var ready: Bool { get }
-    var framePath: String { get }
+    var hasEnqueued: Bool { get }
+    var healthy: Bool { get }
+    func diagnostics(checkpoint: String) -> [String: String]
+    func setActive(_ value: Bool)
+    func appTransition()
     var wasPlaying: Bool { get }
     var lastPosition: Int64 { get }
     func stop()
@@ -616,7 +1142,10 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
     private var attempt = 0
     private var sample: SamplePlayback?
     private var wantsSample = false
+    private var allowFallback = true
     private var canFallback = false
+    private var canFallbackToSample = false
+    private var healthChecks: [DispatchWorkItem] = []
     private var requestedSpeed: Float = 1
     private var factory: MediaAssetFactory?
     private var player: AVPlayer?
@@ -629,7 +1158,7 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
     private var timeout: DispatchWorkItem?
     private var enterReply: NativeReply?
     private var restoreRequested = false
-    private var sampleCompleted = false
+    private var playbackCompleted = false
     private var seekComplete = false
     private var seeking = false
     private var requestedPlaying = false
@@ -702,7 +1231,11 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         deadline = .now() + .milliseconds(max(1, min(remaining, 10000) - 100))
         id = identifier; generation = source; attempt = request; state = .preparing
         wantsSample = args["engine"] as? String == "sampleBuffer"
+        let allowFallback = (args["allowFallback"] as? Bool) ?? true
+        self.allowFallback = allowFallback
+        canFallbackToSample = args["canFallbackToSample"] as? Bool == true
         let headers = args["headers"] as? [String: String] ?? [:]
+        canFallback = Self.canUseAVPlayer(raw, headers: headers)
         let speed = (args["speed"] as? NSNumber)?.floatValue ?? 1
         requestedSpeed = speed.isFinite && speed > 0 ? speed : 1
         epoch += 1
@@ -726,33 +1259,44 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
             return
         }
         do {
-            let host = PipHostView(frame: requested)
+            let host: UIView
+            if #available(iOS 15.0, *), wantsSample {
+                host = SamplePipHostView(frame: requested)
+            } else {
+                host = PipHostView(frame: requested)
+            }
             host.autoresizingMask = [.flexibleWidth, .flexibleHeight, .flexibleRightMargin, .flexibleBottomMargin]
-            host.isOpaque = false
-            host.backgroundColor = .clear
+            host.isOpaque = true
+            host.backgroundColor = .black
             host.isUserInteractionEnabled = false
             controller.view.addSubview(host)
+            host.layoutIfNeeded()
             self.host = host
+            guard host.window != nil, host.bounds.width >= 2, host.bounds.height >= 2 else {
+                throw NativeFailure("PIP_START_FAILED")
+            }
             if wantsSample {
                 if #available(iOS 15.0, *) {
-                    canFallback = Self.canUseAVPlayer(raw, headers: headers)
                     guard let playerId = (args["playerId"] as? NSNumber)?.intValue, playerId >= 0 else {
                         throw NativeFailure("NO_VIDEO_TRACK")
                     }
-                    let playback = SamplePipPlayback()
+                    guard let host = host as? SamplePipHostView else { throw NativeFailure("PIP_START_FAILED") }
+                    let playback = SamplePipPlayback(host: host)
                     sample = playback
                     let pip = try playback.attach(playerId: playerId, host: host, ready: { [weak self] in
                         self?.tryStart(expectedEpoch)
                     }, completed: { [weak self] in
                         self?.completeSample(expectedEpoch)
+                    }, diagnostic: { [weak self] event, reason, checkpoint in
+                        guard let self = self, self.epoch == expectedEpoch, self.state != .restoring else { return }
+                        self.diagnostic(event, reason: reason, checkpoint: checkpoint)
                     }, failure: { [weak self] code in
                         guard let self = self, self.epoch == expectedEpoch, self.state != .restoring else { return }
                         self.fail(code)
                     })
                     let hasFrame = args["hasFirstFrame"] as? Bool == true
-                    observe(pip, epoch: expectedEpoch, seconds: canFallback ? (hasFrame ? 3 : 1.5) : 5)
+                    observe(pip, epoch: expectedEpoch, seconds: canFallback && allowFallback ? (hasFrame ? 3 : 1.5) : 5)
                 } else {
-                    canFallback = true
                     fail("PIP_UNSUPPORTED")
                 }
                 return
@@ -769,7 +1313,7 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
             host.layer.addSublayer(layer)
             self.layer = layer
             guard let pip = AVPictureInPictureController(playerLayer: layer) else { throw NativeFailure("PIP_UNSUPPORTED") }
-            observe(pip, epoch: expectedEpoch, seconds: 10)
+            observe(pip, epoch: expectedEpoch, seconds: canFallbackToSample && allowFallback ? 5 : 10)
             observations.append(item.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
                 DispatchQueue.main.async { [weak self] in self?.checkItem(expectedEpoch) }
             })
@@ -784,6 +1328,7 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
             notifications.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
                 object: item, queue: .main) { [weak self] _ in
                     guard let self = self, self.epoch == expectedEpoch else { return }
+                    if self.state == .active { self.playbackCompleted = true }
                     self.pip?.stopPictureInPicture()
                 })
         } catch {
@@ -804,19 +1349,24 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         let timer = DispatchWorkItem { [weak self] in
             guard let self = self, self.epoch == expectedEpoch,
                   self.state == .preparing || self.state == .starting else { return }
-            self.fail("TIMEOUT")
+            let waitingForDisplay = self.wantsSample && self.sample?.hasEnqueued == true && self.sample?.ready != true
+            self.fail(waitingForDisplay ? "PIP_DISPLAY_TIMEOUT" : "TIMEOUT")
         }
         timeout = timer
         DispatchQueue.main.asyncAfter(deadline: min(deadline, .now() + seconds), execute: timer)
         let center = NotificationCenter.default
         notifications.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification,
             object: nil, queue: .main) { [weak self] _ in
-                guard let self = self, self.epoch == expectedEpoch, self.state == .active else { return }
-                self.sample?.subscription?.suppressTexture(true)
+                guard let self = self, self.epoch == expectedEpoch else { return }
+                self.sample?.appTransition()
+                self.sample?.subscription?.suppressTexture(false)
+                if self.state == .active { self.scheduleHealthChecks(expectedEpoch) }
             })
         notifications.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification,
             object: nil, queue: .main) { [weak self] _ in
                 guard let self = self, self.epoch == expectedEpoch else { return }
+                self.cancelHealthChecks()
+                self.sample?.appTransition()
                 self.sample?.subscription?.suppressTexture(false)
             })
         notifications.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification,
@@ -824,6 +1374,25 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         observations.append(pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, _ in
             DispatchQueue.main.async { [weak self] in self?.tryStart(expectedEpoch) }
         })
+    }
+
+    private func cancelHealthChecks() {
+        healthChecks.forEach { $0.cancel() }
+        healthChecks.removeAll()
+    }
+
+    private func scheduleHealthChecks(_ expectedEpoch: Int) {
+        cancelHealthChecks()
+        for (seconds, checkpoint) in [(1, "bg_1s"), (3, "bg_3s"), (8, "bg_8s")] {
+            let check = DispatchWorkItem { [weak self] in
+                guard let self = self, self.epoch == expectedEpoch, self.state == .active,
+                      UIApplication.shared.applicationState == .background else { return }
+                let healthy = self.sample?.healthy ?? (self.layer?.isReadyForDisplay == true && self.item?.status == .readyToPlay)
+                self.diagnostic("pip_health", reason: healthy ? "healthy" : "degraded", checkpoint: checkpoint)
+            }
+            healthChecks.append(check)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(seconds), execute: check)
+        }
     }
 
     private func checkItem(_ expectedEpoch: Int) {
@@ -871,7 +1440,10 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
     private func tryStart(_ expectedEpoch: Int) {
         guard epoch == expectedEpoch, state == .preparing, let pip = pip else { return }
         if wantsSample {
-            guard sample?.ready == true else { return }
+            guard sample?.ready == true else {
+                if #available(iOS 14.2, *) { pip.canStartPictureInPictureAutomaticallyFromInline = false }
+                return
+            }
         } else {
             guard seekComplete, item?.status == .readyToPlay, layer?.isReadyForDisplay == true else { return }
         }
@@ -883,10 +1455,24 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         state = .starting
         pip.startPictureInPicture()
     }
-    private func diagnostics(_ code: String) -> [String: String] {
+    private func diagnostic(_ event: String, reason: String, checkpoint: String) {
+        channel.invokeMethod("diagnostic", arguments: [
+            "id": id, "sourceGeneration": generation, "attempt": attempt,
+            "engine": wantsSample ? "sampleBuffer" : "avPlayer", "event": event,
+            "diagnostics": diagnostics(reason, checkpoint: checkpoint)
+        ] as [String: Any])
+    }
+
+    private func diagnostics(_ code: String, checkpoint: String = "start") -> [String: String] {
         let reason: String
         switch code {
         case "": reason = "started"
+        case "display_ready", "healthy", "degraded", "requires_flush", "decode_failed",
+             "display_stalled", "renderer_stalled", "clock_stalled", "closed", "restore", "completed":
+            reason = code
+        case "PIP_DISPLAY_TIMEOUT": reason = "display_timeout"
+        case "PIP_DISPLAY_STALLED": reason = "display_stalled"
+        case "PIP_CLOCK_STALLED": reason = "clock_stalled"
         case "PIP_RENDER_FAILED": reason = "renderer_failed"
         case "PIP_RENDERER_STALLED": reason = "renderer_stalled"
         case "PIP_SOURCE_STALLED": reason = "source_stalled"
@@ -895,7 +1481,7 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         case "PIP_SUBSCRIPTION_LOST": reason = "subscription_lost"
         case "AUDIO_SESSION": reason = "audio_session"
         case "TIMEOUT": reason = "timeout"
-        case "PIP_START_FAILED": reason = "start_failed"
+        case "PIP_START_FAILED", "INVALID_ARGS", "BUSY": reason = "start_failed"
         case "NO_VIDEO_TRACK": reason = "no_video"
         case "PIP_UNSUPPORTED", "UNSUPPORTED_FORMAT", "AUTH_HLS_UNSUPPORTED": reason = "unsupported"
         case "ACCESS_FAILED", "INVALID_RANGE", "RANGE_UNSUPPORTED", "REDIRECT_UNSUPPORTED": reason = "access_failed"
@@ -908,11 +1494,20 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         case .background: appState = "background"
         @unknown default: appState = "unknown"
         }
+        let hostReady: String
+        if let host = host, host.window != nil {
+            hostReady = host.bounds.width >= 2 && host.bounds.height >= 2 ? "ready" : "zeroBounds"
+        } else {
+            hostReady = "detached"
+        }
         let phase: String
         switch state {
         case .starting: phase = "starting"
         case .active: phase = "active"
         case .preparing where code == "AUDIO_SESSION": phase = "audio_session"
+        case .preparing where hostReady != "ready": phase = "layout"
+        case .preparing where wantsSample && (checkpoint == "display_ready" ||
+                (sample?.hasEnqueued == true && sample?.ready != true)): phase = "display_ready"
         case .preparing where wantsSample && sample?.ready != true: phase = "first_frame"
         case .preparing where !wantsSample && !seeking: phase = "loading"
         case .preparing where !wantsSample && !seekComplete: phase = "seeking"
@@ -921,8 +1516,29 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         case .restoring: phase = "restoring"
         case .idle: phase = "unknown"
         }
-        return ["reason": reason, "phase": phase, "appState": appState,
-                "framePath": wantsSample ? sample?.framePath ?? "unknown" : "avPlayer"]
+        var result: [String: String] = [
+            "engine": wantsSample ? "sampleBuffer" : "avPlayer",
+            "reason": reason, "phase": phase, "appState": appState,
+            "checkpoint": checkpoint, "hostReady": hostReady, "textureSuppressed": "no",
+            "renderer": wantsSample ? "unknown" : "avPlayerLayer",
+            "framePath": wantsSample ? "unknown" : "avPlayer",
+            "pixelFormat": "unknown", "surface": "unknown", "firstFrameKind": "unknown",
+            "clockAnchored": "unknown", "firstPts": "unknown", "positionState": "unknown",
+            "clockState": "unknown", "effectiveRate": "unknown", "clockDrift": "unknown",
+            "clockSetResult": "unknown", "displayReady": "unknown", "rendererStatus": "unknown",
+            "requiresFlush": "unknown", "sourceDelta": "unknown", "enqueueDelta": "unknown",
+            "snapshotDelta": "unknown", "perfDisplayed": "unavailable", "perfDropped": "unavailable",
+            "dropReason": "unknown", "playbackState": "unknown", "alphaState": "unknown",
+            "lumaState": "unknown", "recoveryCount": "unknown"
+        ]
+        if let sample = sample {
+            result.merge(sample.diagnostics(checkpoint: checkpoint)) { _, value in value }
+        } else if !wantsSample {
+            result["displayReady"] = layer?.isReadyForDisplay == true ? "yes" : "no"
+            result["playbackState"] = seeking && !seekComplete ? "seeking" : ((player?.rate ?? 0) > 0 ? "playing" : "paused")
+            result["rendererStatus"] = item?.status == .failed ? "failed" : (layer?.isReadyForDisplay == true ? "rendering" : "unknown")
+        }
+        return result
     }
 
     private func payload(reason: String = "") -> [String: Any] {
@@ -942,17 +1558,17 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
     private func send(_ method: String, reason: String = "", active: Bool? = nil) {
         var data = stoppingData ?? payload(reason: reason)
         data["reason"] = reason
-        if method == "error" || method == "state" {
-            data["diagnostics"] = diagnostics(reason)
-            data["canFallback"] = canFallback
-        }
+        let ended = method == "closed" || method == "restore" || method == "completed"
+        data["diagnostics"] = diagnostics(reason, checkpoint: ended ? "end" : "start")
+        data["canFallback"] = canFallback
         if let active = active { data["active"] = active }
         channel.invokeMethod(method, arguments: data)
     }
     private func completeSample(_ expectedEpoch: Int) {
-        guard epoch == expectedEpoch, wantsSample, state != .restoring, !sampleCompleted else { return }
-        sampleCompleted = true
+        guard epoch == expectedEpoch, wantsSample, state != .restoring, !playbackCompleted else { return }
+        playbackCompleted = true
         if state == .active {
+            cancelHealthChecks()
             state = .restoring
             pip?.stopPictureInPicture()
         } else {
@@ -965,7 +1581,16 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
     }
     private func fail(_ code: String) {
         guard state != .idle else { return }
-        if wantsSample && canFallback && code != "PIP_DECODE_FAILED" && code != "PIP_SUBSCRIPTION_LOST" &&
+        if !wantsSample && canFallbackToSample && allowFallback && (state == .preparing || state == .starting) &&
+            code != "AUDIO_SESSION" && code != "PIP_UNSUPPORTED" {
+            let reply = enterReply
+            enterReply = nil
+            let details = diagnostics(code)
+            cleanup()
+            reply?.send(FlutterError(code: "PIP_USE_SAMPLEBUFFER", message: nil, details: details))
+            return
+        }
+        if wantsSample && canFallback && allowFallback && code != "PIP_DECODE_FAILED" && code != "PIP_SUBSCRIPTION_LOST" &&
             (state == .preparing || state == .starting) {
             // Dart pauses Fijk only after our layer and subscription are gone.
             let reply = enterReply
@@ -984,6 +1609,7 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         epoch += 1
         let starting = state == .starting
         state = .idle
+        cancelHealthChecks()
         timeout?.cancel(); timeout = nil
         observations.forEach { $0.invalidate() }; observations.removeAll()
         notifications.forEach { NotificationCenter.default.removeObserver($0) }; notifications.removeAll()
@@ -993,8 +1619,10 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         sample?.stop()
         sample = nil
         wantsSample = false
-        sampleCompleted = false
+        playbackCompleted = false
+        allowFallback = true
         canFallback = false
+        canFallbackToSample = false
         player?.pause(); player?.replaceCurrentItem(with: nil)
         layer?.player = nil; layer?.removeFromSuperlayer(); layer = nil
         host?.removeFromSuperview(); host = nil
@@ -1004,14 +1632,21 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         // The shared audio session belongs to the app; Fijk resumes using it.
     }
     func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        guard pictureInPictureController === pip, state == .preparing else { return }
+        guard pictureInPictureController === pip, state == .preparing || state == .starting else { return }
         state = .starting
+        sample?.appTransition()
     }
 
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         guard pictureInPictureController === pip, state == .starting || state == .preparing else { return }
+        sample?.setActive(true)
+        if wantsSample && sample?.ready != true {
+            fail(sample?.hasEnqueued == true ? "PIP_DISPLAY_TIMEOUT" : "PIP_START_FAILED")
+            return
+        }
         state = .active
-        sample?.subscription?.suppressTexture(UIApplication.shared.applicationState == .background)
+        sample?.subscription?.suppressTexture(false)
+        if UIApplication.shared.applicationState == .background { scheduleHealthChecks(epoch) }
         timeout?.cancel(); timeout = nil
         send("state", active: true)
         if detailedReply {
@@ -1032,15 +1667,17 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
     func pictureInPictureControllerWillStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         guard pictureInPictureController === pip else { return }
         if state == .starting { fail("PIP_START_FAILED"); return }
+        cancelHealthChecks()
+        sample?.setActive(false)
         sample?.subscription?.suppressTexture(false)
-        if state == .active && sample?.subscription?.finished == true { sampleCompleted = true }
+        if state == .active && sample?.subscription?.finished == true { playbackCompleted = true }
         if !wantsSample { stoppingData = payload() }
         state = .restoring
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         guard pictureInPictureController === pip else { return }
         if state == .starting { fail("PIP_START_FAILED"); return }
-        let reason = sampleCompleted ? "completed" : (restoreRequested ? "restore" : "closed")
+        let reason = playbackCompleted ? "completed" : (restoreRequested ? "restore" : "closed")
         send(reason, reason: reason)
         enterReply?.fail(NativeFailure("CANCELLED")); enterReply = nil
         cleanup()
@@ -1048,6 +1685,7 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
         guard pictureInPictureController === pip else { completionHandler(false); return }
+        cancelHealthChecks()
         state = .restoring
         restoreRequested = true
         // Flutter's original route remains mounted underneath the visible host.

@@ -30,15 +30,20 @@ class PictureInPictureSession {
   int _attempt = 0;
   bool _canSample = false, _settled = true, _nativeStarted = false;
   bool _ready = false, _wasPlaying = false;
+  bool _pausedForNative = false;
   bool _failureHandled = false, _noticeSent = false;
   final _elapsed = Stopwatch();
   Completer<String>? _startSignal;
   int? _lastSource;
   int _renderFailures = 0;
+  bool _avPlayerRejected = false;
   String? _fallbackReason;
 
   void _rememberSampleResult(String? reason, {required bool compatible}) {
     const rendering = {
+      'display_timeout',
+      'display_stalled',
+      'clock_stalled',
       'renderer_failed',
       'renderer_stalled',
       'conversion_failed'
@@ -61,6 +66,11 @@ class PictureInPictureSession {
       'TIMEOUT': 'timeout',
       'PIP_START_FAILED': 'start_failed',
       'PIP_LAYOUT_FAILED': 'start_failed',
+      'INVALID_ARGS': 'start_failed',
+      'BUSY': 'start_failed',
+      'PIP_DISPLAY_TIMEOUT': 'display_timeout',
+      'PIP_DISPLAY_STALLED': 'display_stalled',
+      'PIP_CLOCK_STALLED': 'clock_stalled',
       'PIP_RENDER_FAILED': 'renderer_failed',
       'PIP_RENDERER_STALLED': 'renderer_stalled',
       'PIP_SOURCE_STALLED': 'source_stalled',
@@ -70,6 +80,7 @@ class PictureInPictureSession {
       'DECODE_FAILED': 'decoder_failed',
     };
     final fields = DiagnosticWhitelist.eventData(event, {
+      ...native,
       'engine': _engine?.name,
       'framePath': native['framePath'] ??
           (_engine == _Engine.avPlayer ? 'avPlayer' : 'unknown'),
@@ -91,6 +102,31 @@ class PictureInPictureSession {
       _rememberSampleResult(fields['reason'] as String?,
           compatible: data['canFallback'] == true);
     }
+    RuntimeDiagnostics.instance.record(event, fields);
+  }
+
+  static bool _preferAVPlayerFirst(String? url, Map<String, String> headers) {
+    if (url == null || url.isEmpty || headers.isNotEmpty) return false;
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        !const {'http', 'https', 'file', 'xlist-local'}
+            .contains(uri.scheme.toLowerCase())) return false;
+    final path = uri.path;
+    final dot = path.lastIndexOf('.');
+    return dot >= 0 &&
+        const {'mp4', 'm4v', 'mov', 'm3u8'}
+            .contains(path.substring(dot + 1).toLowerCase());
+  }
+
+  void _recordPipDiagnostic(RuntimeEvent event, Map data,
+      [String? reason, String? engine]) {
+    final raw = data['diagnostics'];
+    final fields = DiagnosticWhitelist.eventData(event, {
+      if (raw is Map) ...raw,
+      'engine': engine ?? _engine?.name,
+      if (reason != null) 'reason': reason,
+      if (_fallbackReason != null) 'fallbackReason': _fallbackReason,
+    });
     RuntimeDiagnostics.instance.record(event, fields);
   }
 
@@ -170,9 +206,20 @@ class PictureInPictureSession {
       }
       presenting.value = active;
       DiagnosticLog.instance.record('video.pip_state', {'active': active});
+    } else if (ios && call.method == 'diagnostic') {
+      // New diagnostics require every identity field, including legacy hosts.
+      if (data['sourceGeneration'] != _sourceGeneration ||
+          data['attempt'] != _attempt ||
+          data['engine'] != _engine?.name) return;
+      final event = const {
+        'pip_display_ready': RuntimeEvent.pip_display_ready,
+        'pip_health': RuntimeEvent.pip_health,
+        'pip_recovery': RuntimeEvent.pip_recovery,
+      }[data['event']];
+      if (event != null) _recordPipDiagnostic(event, data);
     } else if (ios &&
         call.method == 'completed' &&
-        _engine == _Engine.sampleBuffer) {
+        (_engine == _Engine.sampleBuffer || _engine == _Engine.avPlayer)) {
       await _settle(data, 'completed');
     } else if (ios && {'closed', 'restore', 'error'}.contains(call.method)) {
       final reason = call.method == 'error'
@@ -196,7 +243,8 @@ class PictureInPictureSession {
   Future<void> _settle(Map data, String reason) async {
     if (_settled) return;
     _settled = true;
-    final completed = reason == 'completed' && _engine == _Engine.sampleBuffer;
+    final completed = reason == 'completed' &&
+        (_engine == _Engine.sampleBuffer || _engine == _Engine.avPlayer);
     final failed = !completed && reason != 'closed' && reason != 'restore';
     if (failed) _failureHandled = true;
     if (_engine == _Engine.sampleBuffer && (!failed || _unsupported(reason))) {
@@ -210,10 +258,20 @@ class PictureInPictureSession {
         : failed && !_nativeStarted
             ? _wasPlaying
             : data['playing'] == true;
+    if (ios &&
+        const {'closed', 'restore'}.contains(reason) &&
+        data['diagnostics'] is Map) {
+      _recordPipDiagnostic(RuntimeEvent.pip_end, data, reason);
+    }
     if (completed) {
-      // Playlist changes require the sample handoff to be fully released.
+      // Both native engines must release ownership before playlist changes.
+      final engine = _engine?.name;
+      _pausedForNative = false;
       _releaseHandoff();
       DiagnosticLog.instance.record('video.pip_completed');
+      if (ios && data['diagnostics'] is Map) {
+        _recordPipDiagnostic(RuntimeEvent.pip_end, data, reason, engine);
+      }
     } else if (failed && !_unsupported(reason)) {
       _recordResult(RuntimeEvent.pip_failed, data, reason);
     } else {
@@ -226,7 +284,12 @@ class PictureInPictureSession {
     try {
       if (!_current) return;
       if (completed) {
-        await sampleEnded?.call(position, false, reason);
+        await (sampleEnded ?? restore)?.call(position, false, reason);
+      } else if (_pausedForNative) {
+        // A failed AVPlayer -> SampleBuffer resume still owes Fijk a restore,
+        // even though the selected engine has already changed.
+        await restore?.call(position, playing, reason);
+        if (restore != null) _pausedForNative = false;
       } else if (_engine == _Engine.sampleBuffer) {
         // The controller handles active failures with the live playback intent.
         if (reason == 'closed') {
@@ -243,6 +306,7 @@ class PictureInPictureSession {
         }
       } else if (reason != 'PIP_LAYOUT_FAILED') {
         await restore?.call(position, playing, reason);
+        if (restore != null) _pausedForNative = false;
       }
     } catch (error) {
       DiagnosticLog.instance.record(
@@ -272,6 +336,9 @@ class PictureInPictureSession {
         'UNSUPPORTED_FORMAT': '此视频格式暂不支持系统小窗',
         'NO_VIDEO_TRACK': '纯音频文件无法使用视频小窗',
         'PIP_UNSUPPORTED': '当前设备不支持系统小窗',
+        'PIP_DISPLAY_TIMEOUT': '小窗画面准备超时，已恢复应用内播放',
+        'PIP_DISPLAY_STALLED': '小窗画面渲染异常，已恢复应用内播放',
+        'PIP_CLOCK_STALLED': '小窗播放时钟异常，已恢复应用内播放',
         'TIMEOUT': '小窗准备超时，已恢复应用内播放',
         'AUDIO_SESSION': '小窗音频会话启动失败，请稍后重试',
         'PIP_RESTORE_FAILED': '无法恢复应用内播放，请重试',
@@ -347,9 +414,14 @@ class PictureInPictureSession {
           localAccessId,
           Object.hashAllUnordered(
               headers.entries.map((e) => Object.hash(e.key, e.value))));
-      if (_lastSource != fingerprint) _renderFailures = 0;
+      if (_lastSource != fingerprint) {
+        _renderFailures = 0;
+        _avPlayerRejected = false;
+      }
       _lastSource = fingerprint;
-      final preferAVPlayer = _renderFailures >= 2;
+      // Render failures count only native-confirmed AVPlayer-compatible sources.
+      final preferAVPlayer = _renderFailures >= 2 ||
+          !_avPlayerRejected && _preferAVPlayerFirst(url, headers);
       if (preferAVPlayer) _renderFailures = 0;
       _engine = _canSample && playerId != null && !preferAVPlayer
           ? _Engine.sampleBuffer
@@ -368,6 +440,7 @@ class PictureInPictureSession {
           work,
           expired.future.then<T>((_) => throw TimeoutException('TIMEOUT')),
         ]);
+    var switched = false;
     var rect = source;
     Future<Object?> request() {
       final remaining = budget - _elapsed.elapsed;
@@ -378,6 +451,11 @@ class PictureInPictureSession {
         ..._identity,
         if (ios) ...{
           'engine': _engine!.name,
+          'allowFallback': !switched,
+          'canFallbackToSample': _engine == _Engine.avPlayer &&
+              _canSample &&
+              playerId != null &&
+              !switched,
           'remainingMs': remaining.inMilliseconds,
           'playerId': playerId,
           'hasFirstFrame': hasFirstFrame,
@@ -419,32 +497,62 @@ class PictureInPictureSession {
                 code: 'PIP_LAYOUT_FAILED', details: const {'phase': 'layout'});
           }
         }
-        if (nativeOwnsPlayback) await withinBudget(pause());
+        if (nativeOwnsPlayback) {
+          _pausedForNative = true;
+          await withinBudget(pause());
+        }
       }
       if (_disposed || ios && (!_current || _settled)) return;
       Object? entered;
       try {
         entered = await request();
       } on PlatformException catch (error) {
-        if (_engine != _Engine.sampleBuffer ||
-            error.code != 'PIP_USE_AVPLAYER' ||
-            _nativeStarted ||
-            _settled ||
-            !_current) rethrow;
-        // Native has already torn down the sample attempt. Snapshot the live
-        // position immediately before the only permitted AVPlayer handoff.
+        if (_nativeStarted || _settled || !_current || switched) rethrow;
+        final toAVPlayer =
+            _engine == _Engine.sampleBuffer && error.code == 'PIP_USE_AVPLAYER';
+        final toSample = _engine == _Engine.avPlayer &&
+            error.code == 'PIP_USE_SAMPLEBUFFER' &&
+            _canSample &&
+            playerId != null;
+        if (!toAVPlayer && !toSample) rethrow;
         final details = error.details;
         if (details is Map) {
           _fallbackReason = DiagnosticWhitelist.eventData(
               RuntimeEvent.pip_failed,
               {'reason': details['reason']})['reason'] as String?;
         }
-        _rememberSampleResult(_fallbackReason, compatible: true);
-        _positionMs = currentPositionMs?.call() ?? _positionMs;
-        _wasPlaying = isPlaying?.call() ?? _wasPlaying;
-        _engine = _Engine.avPlayer;
-        ++_attempt;
-        await withinBudget(pause());
+        switched = true;
+        if (toAVPlayer) {
+          // Native released SampleBuffer; snapshot Fijk before pausing its audio.
+          _rememberSampleResult(_fallbackReason, compatible: true);
+          _positionMs = currentPositionMs?.call() ?? _positionMs;
+          _wasPlaying = isPlaying?.call() ?? _wasPlaying;
+          _engine = _Engine.avPlayer;
+          ++_attempt;
+          _pausedForNative = true;
+          await withinBudget(pause());
+        } else {
+          // PIP_USE_SAMPLEBUFFER guarantees native AVPlayer cleanup has finished.
+          _avPlayerRejected = true;
+          _engine = _Engine.sampleBuffer;
+          ++_attempt;
+          if (_wasPlaying) {
+            try {
+              await withinBudget(play());
+              if (!_current || _settled) return;
+              if (isPlaying != null && !isPlaying!()) {
+                throw PlatformException(code: 'PIP_START_FAILED');
+              }
+            } catch (_) {
+              // Invalidate ForegroundVideoPlayer's pending start before restore
+              // takes ownership. A late beforeStart must not replay old intent.
+              if (_current && !_settled) await _control(pause);
+              rethrow;
+            }
+          }
+          // Either playback resumed successfully, or it was already paused.
+          _pausedForNative = false;
+        }
         if (!_current || _settled) return;
         entered = await request();
       }

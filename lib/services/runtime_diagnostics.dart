@@ -105,15 +105,21 @@ class RuntimeDiagnostics {
       'event': event.name,
       'data': DiagnosticWhitelist.eventData(event, data),
     });
+    const pipEvents = {
+      'pip_started',
+      'pip_failed',
+      'pip_display_ready',
+      'pip_health',
+      'pip_recovery',
+      'pip_end',
+    };
+    bool pipResult(Map row) => pipEvents.contains(row['event']);
+    // Cap protected diagnostics independently, then evict other events first.
+    if (_events.where(pipResult).length > 16) {
+      _events.removeAt(_events.indexWhere(pipResult));
+    }
     if (_events.length > 64) {
-      bool pipResult(Map row) =>
-          row['event'] == RuntimeEvent.pip_started.name ||
-          row['event'] == RuntimeEvent.pip_failed.name;
-      // Preserve chronological order and at most eight older PiP results.
-      final protect =
-          pipResult(_events.first) && _events.where(pipResult).length <= 8;
-      _events
-          .removeAt(protect ? _events.indexWhere((row) => !pipResult(row)) : 0);
+      _events.removeAt(_events.indexWhere((row) => !pipResult(row)));
     }
     if (_directory != null) {
       _saveTimer ??= Timer(const Duration(milliseconds: 500), () {

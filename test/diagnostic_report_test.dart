@@ -4,6 +4,136 @@ import 'package:xlist/services/diagnostic_report.dart';
 import 'package:xlist/services/runtime_diagnostics.dart';
 
 void main() {
+  test('Revision 4 history imports without losing stable PiP counters or enums',
+      () {
+    const old = {
+      'revision': 4,
+      'counters': {
+        'pip_attempt': 4,
+        'pip_started': 3,
+        'pip_closed': 1,
+        'pip_restored': 2,
+        'pip_failed': 1,
+        'pip_unsupported': 0
+      },
+      'events': [
+        {
+          'event': 'pip_started',
+          'data': {
+            'engine': 'avPlayer',
+            'framePath': 'avPlayer',
+            'reason': 'started',
+            'phase': 'active',
+            'appState': 'background',
+            'elapsed': 'lt5000',
+            'fallbackReason': 'renderer_failed'
+          }
+        },
+        {
+          'event': 'pip_failed',
+          'data': {
+            'engine': 'sampleBuffer',
+            'framePath': 'copy',
+            'reason': 'source_stalled'
+          }
+        },
+        {'event': 'pip_closed', 'data': <String, Object?>{}},
+      ],
+    };
+    expect(DiagnosticWhitelist.map(old), old);
+    final report = DiagnosticReport(probes: [], current: old, previous: old);
+    final model = report.toJson();
+    for (final key in ['current', 'previous']) {
+      expect((model[key] as Map)['events'], old['events']);
+      expect((model[key] as Map)['counters'], old['counters']);
+    }
+    final counts = (model['adapters'] as Map)['pip'] as Map;
+    for (final entry in (old['counters'] as Map).entries) {
+      expect(counts[entry.key], entry.value);
+    }
+    for (final name in [
+      'pip_display_ready',
+      'pip_health',
+      'pip_recovery',
+      'pip_end'
+    ]) {
+      expect(counts[name], 0);
+    }
+  });
+
+  test('Revision 5 report keeps health enums and separate stable counters', () {
+    final report = DiagnosticReport(probes: [], current: {
+      'counters': {
+        'pip_attempt': 1,
+        'pip_started': 1,
+        'pip_failed': 0,
+        'pip_closed': 1,
+        'pip_display_ready': 1,
+        'pip_health': 3,
+        'pip_recovery': 1,
+        'pip_end': 1
+      },
+      'events': [
+        for (final entry in const {
+          'pip_display_ready': 'display_ready',
+          'pip_health': 'degraded',
+          'pip_recovery': 'requires_flush',
+          'pip_end': 'closed',
+        }.entries)
+          {
+            'event': entry.key,
+            'data': {
+              'reason': entry.value,
+              'engine': 'sampleBuffer',
+              'renderer': 'layer',
+              'displayReady': 'yes',
+              'clockDrift': 'lt100ms',
+              'clockState': 'advancing',
+              'fallbackReason': 'decoder_failed',
+              'recoveryCount': '1',
+              'url': 'https://10.0.0.1/private.mp4?token=secret',
+              'path': '/private/video.mkv',
+              'NSError': 'raw native exception',
+              'positionMs': 928374,
+              'unknownKey': 'Bearer private-token',
+            }
+          }
+      ],
+    });
+    final pip = (report.toJson()['adapters'] as Map)['pip'] as Map;
+    expect(pip['pip_started'], 1);
+    expect(pip['pip_failed'], 0);
+    expect(pip['pip_closed'], 1);
+    expect(pip['pip_health'], 3);
+    expect(pip['pip_end'], 1);
+    for (final output in [jsonEncode(report.toJson()), report.toMarkdown()]) {
+      for (final safe in [
+        'display_ready',
+        'degraded',
+        'requires_flush',
+        'clockDrift',
+        'lt100ms',
+        'decoder_failed',
+        'recoveryCount'
+      ]) {
+        expect(output, contains(safe));
+      }
+      for (final secret in [
+        'https://',
+        '10.0.0.1',
+        'private.mp4',
+        'secret',
+        '/private/',
+        'raw native exception',
+        '928374',
+        'private-token',
+        'unknownKey'
+      ]) {
+        expect(output, isNot(contains(secret)));
+      }
+    }
+  });
+
   test('PiP enums survive both renderers without raw native payloads', () {
     const data = {
       'reason': 'source_stalled',

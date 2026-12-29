@@ -13,6 +13,29 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
     await RuntimeDiagnostics.instance.clear();
   });
+  test('Revision 5 registers PiP display and clock health diagnostics', () {
+    expect(capabilityRevision, 5);
+    final source = File('platform_capabilities.yaml').readAsStringSync();
+    expect(source, contains('revision: 5'));
+    final row = source
+        .split('\n')
+        .where((line) => line.contains('"id": "pictureInPicture"'))
+        .map((line) => jsonDecode(line.trim().substring(2)) as Map)
+        .single;
+    expect(
+        row['signals'],
+        containsAll([
+          'pip_attempt',
+          'pip_started',
+          'pip_failed',
+          'pip_display_ready',
+          'pip_health',
+          'pip_recovery',
+          'pip_end'
+        ]));
+    expect(row['implementation'], contains('isReadyForDisplay'));
+    expect(row['implementation'], contains('clock anchoring'));
+  });
   test('YAML and compile-time matrix exactly match all 28 capabilities', () {
     final rows = File('platform_capabilities.yaml')
         .readAsLinesSync()

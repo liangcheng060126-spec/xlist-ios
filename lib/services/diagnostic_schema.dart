@@ -46,6 +46,10 @@ enum RuntimeEvent {
   thumbnail_cancelled,
   pip_attempt,
   pip_started,
+  pip_display_ready,
+  pip_health,
+  pip_recovery,
+  pip_end,
   pip_restored,
   pip_closed,
   pip_failed,
@@ -236,6 +240,9 @@ class DiagnosticWhitelist {
     'previous',
   };
   static const _pipReasons = {
+    'display_timeout',
+    'display_stalled',
+    'clock_stalled',
     'renderer_failed',
     'renderer_stalled',
     'source_stalled',
@@ -252,6 +259,7 @@ class DiagnosticWhitelist {
   };
   static const _pipFields = {
     'engine': {'sampleBuffer', 'avPlayer'},
+    'renderer': {'layer', 'videoRenderer', 'avPlayerLayer', 'unknown'},
     'framePath': {
       'direct',
       'copy',
@@ -260,11 +268,53 @@ class DiagnosticWhitelist {
       'avPlayer',
       'unknown'
     },
+    'pixelFormat': {'bgra', '420v', '420f', 'x420', 'xf20', 'other', 'unknown'},
+    'surface': {'iosurface', 'copied', 'missing', 'unknown'},
+    'firstFrameKind': {'snapshot', 'live', 'none', 'unknown'},
+    'clockAnchored': {'yes', 'no', 'unknown'},
+    'firstPts': {'zero', 'positive', 'invalid', 'unknown'},
+    'positionState': {'zero', 'positive', 'advancing', 'stalled', 'unknown'},
+    'clockState': {'zero', 'advancing', 'stalled', 'invalid', 'unknown'},
+    'effectiveRate': {'zero', 'normal', 'slow', 'fast', 'invalid', 'unknown'},
+    'clockDrift': {'lt100ms', 'lt350ms', 'lt1s', 'gte1s', 'unknown'},
+    'clockSetResult': {'ok', 'failed', 'unknown'},
+    'displayReady': {'yes', 'no', 'unavailable', 'unknown'},
+    'rendererStatus': {'unknown', 'rendering', 'failed'},
+    'requiresFlush': {'yes', 'no', 'unknown'},
+    'sourceDelta': {'zero', 'low', 'medium', 'high', 'unknown'},
+    'enqueueDelta': {'zero', 'low', 'medium', 'high', 'unknown'},
+    'snapshotDelta': {'zero', 'low', 'medium', 'high', 'unknown'},
+    'perfDisplayed': {
+      'zero',
+      'low',
+      'medium',
+      'high',
+      'unavailable',
+      'unknown'
+    },
+    'perfDropped': {'zero', 'low', 'medium', 'high', 'unavailable', 'unknown'},
+    'dropReason': {
+      'none',
+      'backpressure',
+      'stale',
+      'seeking',
+      'poolBusy',
+      'conversion',
+      'gated',
+      'unknown'
+    },
+    'playbackState': {'playing', 'paused', 'buffering', 'seeking', 'unknown'},
     'appState': {'active', 'inactive', 'background', 'unknown'},
+    'textureSuppressed': {'yes', 'no', 'unknown'},
+    'hostReady': {'ready', 'detached', 'zeroBounds', 'unknown'},
+    'alphaState': {'opaque', 'zero', 'mixed', 'unavailable', 'unknown'},
+    'lumaState': {'nearBlack', 'nonBlack', 'unavailable', 'unknown'},
+    'recoveryCount': {'0', '1', '2', '3plus', 'unknown'},
     'phase': {
       'layout',
       'audio_session',
       'first_frame',
+      'display_ready',
       'loading',
       'seeking',
       'possible',
@@ -274,7 +324,32 @@ class DiagnosticWhitelist {
       'unknown'
     },
     'elapsed': {'lt250', 'lt1000', 'lt5000', 'gte5000'},
+    'checkpoint': {
+      'start',
+      'display_ready',
+      'bg_1s',
+      'bg_3s',
+      'bg_8s',
+      'recovery',
+      'end',
+      'unknown'
+    },
     'fallbackReason': _pipReasons,
+  };
+  static const _pipEventReasons = {
+    RuntimeEvent.pip_started: {'started'},
+    RuntimeEvent.pip_display_ready: {'display_ready'},
+    RuntimeEvent.pip_health: {'healthy', 'degraded'},
+    RuntimeEvent.pip_recovery: {
+      'requires_flush',
+      'decode_failed',
+      'display_stalled',
+      'renderer_stalled',
+      'clock_stalled',
+      'unknown'
+    },
+    RuntimeEvent.pip_end: {'closed', 'restore', 'completed', 'unknown'},
+    RuntimeEvent.pip_failed: _pipReasons,
   };
   static final _eventsByName = {
     for (final event in RuntimeEvent.values) event.name: event
@@ -283,20 +358,16 @@ class DiagnosticWhitelist {
     ..removeAll({'current', 'previous', 'elapsed'});
 
   static Map<String, Object?> eventData(RuntimeEvent event, Map input) {
-    if (event == RuntimeEvent.pip_started || event == RuntimeEvent.pip_failed) {
-      final started = event == RuntimeEvent.pip_started;
+    final reasons = _pipEventReasons[event];
+    if (reasons != null) {
       final result = <String, Object?>{};
       for (final field in _pipFields.entries) {
         final candidate = input[field.key];
         if (candidate is! String || !field.value.contains(candidate)) continue;
-        if (field.key == 'fallbackReason' && input['engine'] != 'avPlayer')
-          continue;
-        if (field.key == 'phase' && started && candidate != 'active') continue;
         result[field.key] = candidate;
       }
       final reason = input['reason'];
-      if (reason is String &&
-          (started ? reason == 'started' : _pipReasons.contains(reason))) {
+      if (reason is String && reasons.contains(reason)) {
         result['reason'] = reason;
       }
       return result;
@@ -304,14 +375,7 @@ class DiagnosticWhitelist {
     if (event.name.startsWith('pip_') ||
         event.name.startsWith('local_') ||
         event.name.startsWith('inspector_') ||
-        const {
-          RuntimeEvent.thumbnail_cache_hit,
-          RuntimeEvent.thumbnail_generate_attempt,
-          RuntimeEvent.thumbnail_generated,
-          RuntimeEvent.thumbnail_unsupported,
-          RuntimeEvent.thumbnail_failed,
-          RuntimeEvent.thumbnail_cancelled,
-        }.contains(event)) {
+        event.name.startsWith('thumbnail_')) {
       return {};
     }
     final keys = event == RuntimeEvent.http_complete

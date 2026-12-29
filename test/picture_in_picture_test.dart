@@ -51,6 +51,15 @@ void main() {
     await tester.pump();
   }
 
+  test('display and clock failures have specific recovery notices', () {
+    expect(PictureInPictureSession.reasonText('PIP_DISPLAY_TIMEOUT'),
+        '小窗画面准备超时，已恢复应用内播放');
+    expect(PictureInPictureSession.reasonText('PIP_DISPLAY_STALLED'),
+        '小窗画面渲染异常，已恢复应用内播放');
+    expect(PictureInPictureSession.reasonText('PIP_CLOCK_STALLED'),
+        '小窗播放时钟异常，已恢复应用内播放');
+  });
+
   testWidgets(
       'iOS handoff waits for didStart and uses logical rect plus source generation',
       (tester) async {
@@ -93,6 +102,8 @@ void main() {
       expect(args['sourceGeneration'], 7);
       expect(args['positionMs'], 1234);
       expect(args['engine'], 'avPlayer');
+      expect(args['canFallbackToSample'], false);
+      expect(args['allowFallback'], true);
       expect(args['attempt'], 1);
       await event(
           tester, pip, 'state', {'sourceGeneration': 6, 'active': true});
@@ -153,6 +164,65 @@ void main() {
       if (!gate.isCompleted) gate.complete();
       await pip.dispose();
       debugDefaultTargetPlatformOverride = null;
+    }
+  });
+  testWidgets('AVPlayer completion supports restore-only callers and reentry',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final returned = <List<Object>>[];
+    var generation = 4;
+    late PictureInPictureSession pip;
+    pip = PictureInPictureSession(
+        play: () async {},
+        pause: () async {},
+        generation: () => generation,
+        restore: (position, playing, reason) async {
+          expectSync(pip.busy, false);
+          expectSync(pip.nativeOwnsPlayback, false);
+          returned.add([position, playing, reason]);
+        });
+    try {
+      await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+      await pip.attach();
+      await pip.update(ready: true, playing: true);
+      await pip.enter(
+          source: const Rect.fromLTWH(0, 0, 300, 180),
+          url: 'file:///movie.mp4',
+          positionMs: 1234,
+          playing: true);
+      await event(
+          tester, pip, 'state', {'sourceGeneration': 4, 'active': true});
+      for (var i = 0; i < 2; i++) {
+        await event(tester, pip, 'completed', {
+          'sourceGeneration': 4,
+          'positionMs': 30000,
+          'playing': true,
+          'diagnostics': {'checkpoint': 'end'},
+        });
+      }
+      expect(returned, [
+        [30000, false, 'completed']
+      ]);
+      expect(pip.keepPlaying, false);
+      final ends = (RuntimeDiagnostics.instance.snapshot()['events'] as List)
+          .where((row) => row['event'] == 'pip_end');
+      expect(ends, hasLength(1));
+      expect(ends.single['data']['engine'], 'avPlayer');
+      expect(ends.single['data']['reason'], 'completed');
+      generation++;
+      await pip.enter(
+          source: const Rect.fromLTWH(0, 0, 300, 180),
+          url: 'file:///next.mp4',
+          playing: false);
+      expect(pip.busy, true);
+      expect(calls.where((call) => call.method == 'enter'), hasLength(2));
+      await event(tester, pip, 'completed', {'sourceGeneration': 4});
+      expect(pip.busy, true);
+      expect(returned, hasLength(1));
+    } finally {
+      await pip.dispose();
+      debugDefaultTargetPlatformOverride = null;
+      await RuntimeDiagnostics.instance.clear();
     }
   });
   testWidgets(

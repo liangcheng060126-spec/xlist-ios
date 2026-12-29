@@ -123,23 +123,246 @@ void main() {
     expect((diagnostics.snapshot()['events'] as List).last['data'], isEmpty);
   });
 
-  test('the bounded ring protects the eight latest PiP results', () {
-    for (var i = 0; i < 12; i++) {
+  test('the bounded ring protects the sixteen latest PiP results', () {
+    for (var i = 0; i < 20; i++) {
       diagnostics.record(RuntimeEvent.pip_failed, {
         'reason': i < 4 ? 'timeout' : 'decoder_failed',
       });
     }
-    for (var i = 0; i < 400; i++) {
+    for (var i = 0; i < 80; i++) {
       diagnostics.record(RuntimeEvent.thumbnail_generated);
     }
     final events = diagnostics.snapshot()['events'] as List;
     expect(events, hasLength(64));
     final pip = events.where((row) => row['event'] == 'pip_failed');
-    expect(pip, hasLength(8));
+    expect(pip, hasLength(16));
     expect(pip.map((row) => row['data']['reason']),
         everyElement('decoder_failed'));
-    expect(count(RuntimeEvent.pip_failed), 12);
-    expect(count(RuntimeEvent.thumbnail_generated), 400);
+    expect(count(RuntimeEvent.pip_failed), 20);
+    expect(count(RuntimeEvent.thumbnail_generated), 80);
+  });
+
+  test('all six protected PiP events retain chronological order', () {
+    const events = [
+      RuntimeEvent.pip_started,
+      RuntimeEvent.pip_failed,
+      RuntimeEvent.pip_display_ready,
+      RuntimeEvent.pip_health,
+      RuntimeEvent.pip_recovery,
+      RuntimeEvent.pip_end
+    ];
+    for (var i = 0; i < 22; i++) {
+      diagnostics.record(events[i % events.length]);
+      diagnostics.record(RuntimeEvent.thumbnail_generated);
+    }
+    final expected =
+        List.generate(16, (i) => events[(i + 6) % events.length].name);
+    for (var i = 0; i < 80; i++) {
+      diagnostics.record(RuntimeEvent.thumbnail_loaded);
+    }
+    final rows = diagnostics.snapshot()['events'] as List;
+    expect(rows, hasLength(64));
+    expect(
+        rows
+            .where((row) => (row['event'] as String).startsWith('pip_'))
+            .map((row) => row['event']),
+        expected);
+  });
+
+  test('six PiP diagnostic events accept only their own reason vocabulary', () {
+    const reasons = {
+      RuntimeEvent.pip_started: ['started'],
+      RuntimeEvent.pip_display_ready: ['display_ready'],
+      RuntimeEvent.pip_health: ['healthy', 'degraded'],
+      RuntimeEvent.pip_recovery: [
+        'requires_flush',
+        'decode_failed',
+        'display_stalled',
+        'renderer_stalled',
+        'clock_stalled',
+        'unknown'
+      ],
+      RuntimeEvent.pip_end: ['closed', 'restore', 'completed', 'unknown'],
+      RuntimeEvent.pip_failed: [
+        'display_timeout',
+        'display_stalled',
+        'clock_stalled'
+      ],
+    };
+    final all = reasons.values.expand((v) => v).toSet();
+    for (final entry in reasons.entries) {
+      for (final value in entry.value) {
+        expect(DiagnosticWhitelist.eventData(entry.key, {'reason': value}),
+            {'reason': value});
+      }
+      for (final value in all.where((value) => !entry.value.contains(value))) {
+        // The failure vocabulary also contains unknown/renderer_stalled.
+        if (entry.key == RuntimeEvent.pip_failed &&
+            {'unknown', 'renderer_stalled'}.contains(value)) continue;
+        expect(DiagnosticWhitelist.eventData(entry.key, {'reason': value}),
+            isEmpty);
+      }
+    }
+  });
+
+  test('display and clock enum fields reject every arbitrary payload type', () {
+    const fields = {
+      'engine': ['sampleBuffer', 'avPlayer'],
+      'renderer': ['layer', 'videoRenderer', 'avPlayerLayer', 'unknown'],
+      'framePath': [
+        'direct',
+        'copy',
+        'rotate',
+        'ciFallback',
+        'avPlayer',
+        'unknown'
+      ],
+      'pixelFormat': [
+        'bgra',
+        '420v',
+        '420f',
+        'x420',
+        'xf20',
+        'other',
+        'unknown'
+      ],
+      'surface': ['iosurface', 'copied', 'missing', 'unknown'],
+      'firstFrameKind': ['snapshot', 'live', 'none', 'unknown'],
+      'clockAnchored': ['yes', 'no', 'unknown'],
+      'firstPts': ['zero', 'positive', 'invalid', 'unknown'],
+      'positionState': ['zero', 'positive', 'advancing', 'stalled', 'unknown'],
+      'clockState': ['zero', 'advancing', 'stalled', 'invalid', 'unknown'],
+      'effectiveRate': ['zero', 'normal', 'slow', 'fast', 'invalid', 'unknown'],
+      'clockDrift': ['lt100ms', 'lt350ms', 'lt1s', 'gte1s', 'unknown'],
+      'clockSetResult': ['ok', 'failed', 'unknown'],
+      'displayReady': ['yes', 'no', 'unavailable', 'unknown'],
+      'rendererStatus': ['unknown', 'rendering', 'failed'],
+      'requiresFlush': ['yes', 'no', 'unknown'],
+      'sourceDelta': ['zero', 'low', 'medium', 'high', 'unknown'],
+      'enqueueDelta': ['zero', 'low', 'medium', 'high', 'unknown'],
+      'snapshotDelta': ['zero', 'low', 'medium', 'high', 'unknown'],
+      'perfDisplayed': [
+        'zero',
+        'low',
+        'medium',
+        'high',
+        'unavailable',
+        'unknown'
+      ],
+      'perfDropped': [
+        'zero',
+        'low',
+        'medium',
+        'high',
+        'unavailable',
+        'unknown'
+      ],
+      'dropReason': [
+        'none',
+        'backpressure',
+        'stale',
+        'seeking',
+        'poolBusy',
+        'conversion',
+        'gated',
+        'unknown'
+      ],
+      'playbackState': ['playing', 'paused', 'buffering', 'seeking', 'unknown'],
+      'appState': ['active', 'inactive', 'background', 'unknown'],
+      'textureSuppressed': ['yes', 'no', 'unknown'],
+      'hostReady': ['ready', 'detached', 'zeroBounds', 'unknown'],
+      'alphaState': ['opaque', 'zero', 'mixed', 'unavailable', 'unknown'],
+      'lumaState': ['nearBlack', 'nonBlack', 'unavailable', 'unknown'],
+      'recoveryCount': ['0', '1', '2', '3plus', 'unknown'],
+      'phase': [
+        'layout',
+        'audio_session',
+        'first_frame',
+        'display_ready',
+        'loading',
+        'seeking',
+        'possible',
+        'starting',
+        'active',
+        'restoring',
+        'unknown'
+      ],
+      'elapsed': ['lt250', 'lt1000', 'lt5000', 'gte5000'],
+      'checkpoint': [
+        'start',
+        'display_ready',
+        'bg_1s',
+        'bg_3s',
+        'bg_8s',
+        'recovery',
+        'end',
+        'unknown'
+      ],
+      'fallbackReason': [
+        'display_timeout',
+        'display_stalled',
+        'clock_stalled',
+        'decoder_failed'
+      ],
+    };
+    for (final event in [
+      RuntimeEvent.pip_started,
+      RuntimeEvent.pip_failed,
+      RuntimeEvent.pip_display_ready,
+      RuntimeEvent.pip_health,
+      RuntimeEvent.pip_recovery,
+      RuntimeEvent.pip_end
+    ]) {
+      for (final field in fields.entries) {
+        for (final value in field.value) {
+          expect(DiagnosticWhitelist.eventData(event, {field.key: value}),
+              {field.key: value},
+              reason: '${event.name}.${field.key}=$value');
+        }
+        for (final value in <Object?>[
+          'https://10.55.2.1/private.mp4?token=secret',
+          '/private/movie.mkv',
+          'Bearer token-value',
+          '10.55.2.1',
+          'raw exception',
+          '918273',
+          918273,
+          0,
+          1.5,
+          true,
+          null,
+          ['active'],
+          {'reason': 'healthy'}
+        ]) {
+          expect(
+              DiagnosticWhitelist.eventData(
+                  event, {field.key: value, 'unknownField': value}),
+              isEmpty);
+        }
+      }
+    }
+    expect(
+        DiagnosticWhitelist.eventData(RuntimeEvent.pip_started, {
+          'engine': 'sampleBuffer',
+          'fallbackReason': 'decoder_failed',
+        }),
+        {'engine': 'sampleBuffer', 'fallbackReason': 'decoder_failed'});
+    for (final event in RuntimeEvent.values.where((e) =>
+        e.name.startsWith('thumbnail_') ||
+        e.name.startsWith('local_') ||
+        e.name.startsWith('inspector_') ||
+        const {
+          RuntimeEvent.pip_attempt,
+          RuntimeEvent.pip_closed,
+          RuntimeEvent.pip_restored,
+          RuntimeEvent.pip_unsupported
+        }.contains(e))) {
+      expect(
+          DiagnosticWhitelist.eventData(event, {
+            for (final field in fields.entries) field.key: field.value.first
+          }),
+          isEmpty);
+    }
   });
 
   test('untrusted disk history uses the same PiP filter on load and resave',
