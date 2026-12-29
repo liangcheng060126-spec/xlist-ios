@@ -97,6 +97,7 @@ void main() {
     'pip_rebuild',
     'pip_double_background',
     'av_completed_foreground',
+    'av_completed_extensionless',
     'av_completed_foreground_stop',
     'av_completed_background_stop',
     'av_completed_single',
@@ -144,10 +145,16 @@ void main() {
         const id = 790;
         const first = 'xlist-local://external/one';
         const second = 'xlist-local://external/two';
-        final firstFile =
-            'file:///external/one${scenario.startsWith('av_') ? '.mp4' : ''}';
-        final secondFile =
-            'file:///external/two${scenario.startsWith('av_') ? '.mp4' : ''}';
+        final extension = audio
+            ? 'mp3'
+            : scenario.startsWith('sample_')
+                ? 'mkv'
+                : 'mp4';
+        final extensionless = scenario == 'av_completed_extensionless';
+        final fileSuffix =
+            scenario.startsWith('av_') && !extensionless ? '.mp4' : '';
+        final firstFile = 'file:///external/one$fileSuffix';
+        final secondFile = 'file:///external/two$fileSuffix';
         final acquired = <String>[], released = <String>[];
         final calls = <MethodCall>[], pipCalls = <MethodCall>[];
         Completer<void>? acquireGate;
@@ -277,15 +284,14 @@ void main() {
             home: const Scaffold(body: Text('home'))));
         Get.to<void>(() => const Scaffold(body: Text('player')), arguments: {
           'path': '',
-          'name': 'one.${audio ? 'mp3' : 'mp4'}',
+          'name': 'one.$extension',
           'localPlayback': true,
           'selectedUri': first,
           'fullScreen': false,
           'objects': [
             for (final uri in [first, second])
               ObjectModel.fromJson({
-                'name':
-                    '${uri == first ? 'one' : 'two'}.${audio ? 'mp3' : 'mp4'}',
+                'name': '${uri == first ? 'one' : 'two'}.$extension',
                 'raw_url': uri,
                 'type': audio ? FileType.AUDIO : FileType.VIDEO,
                 'size': 100,
@@ -449,6 +455,8 @@ void main() {
                 .singleWhere((call) => call.method == 'enter')
                 .arguments as Map;
             expect(args['engine'], 'avPlayer');
+            expect(args['containerHint'], 'mp4');
+            expect(args.containsKey('fileName'), false);
             expect(args['allowFallback'], true);
             expect(args['positionMs'], 9000);
             expect(args['playing'], true);
@@ -535,6 +543,9 @@ void main() {
               expect(ends, hasLength(1));
               expect(ends.single['data']['engine'], 'avPlayer');
               expect(ends.single['data']['reason'], 'completed');
+              expect(ends.single['data']['initialEngine'], 'avPlayer');
+              expect(ends.single['data']['routeReason'], 'native_mp4');
+              expect(ends.single['data']['containerHint'], 'mp4');
               expect(progress.savedPosition, 0);
               expect(sinceEntry('pause'), hasLength(1));
               if (!foreground) {

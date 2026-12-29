@@ -103,7 +103,7 @@ void main() {
           positionMs: 5000,
           playing: playing,
           speed: 1.5,
-          url: 'https://media.example/mount/movie.mp4',
+          url: 'https://media.example/mount/movie.mkv',
           headers: const {'Authorization': 'test'});
 
   Future<void> event(WidgetTester tester, String name,
@@ -123,6 +123,13 @@ void main() {
     await tester.pump();
   }
 
+  const sampleRoute = {
+    'initialEngine': 'sampleBuffer',
+    'routeReason': 'non_native_container',
+    'hasNativeHeaders': 'yes',
+    'containerHint': 'mkv',
+  };
+
   List<Map> results(RuntimeEvent event) =>
       (RuntimeDiagnostics.instance.snapshot()['events'] as List)
           .where((row) => row['event'] == event.name)
@@ -130,11 +137,14 @@ void main() {
           .toList();
 
   Future<void> enterSource(String? url,
-          {Map<String, String> headers = const {}, bool playing = true}) =>
+          {Map<String, String> headers = const {},
+          String? fileName,
+          bool playing = true}) =>
       pip.enter(
           source: const Rect.fromLTWH(0, 0, 320, 180),
           playerId: 42,
           url: url,
+          fileName: fileName,
           headers: headers,
           playing: playing,
           positionMs: 5000);
@@ -160,7 +170,20 @@ void main() {
         expectSync(args['allowFallback'], false);
         return 'sampleBuffer';
       };
-      await enterSource(url);
+      final headers = suffix.toLowerCase() == 'm3u8'
+          ? const <String, String>{}
+          : const {
+              'Authorization': 'private',
+              'Referer': 'https://alist.example/private',
+              'User-Agent': 'private-client'
+            };
+      await enterSource(url, headers: headers);
+      expect(entries.first['containerHint'], suffix.toLowerCase());
+      final started = results(RuntimeEvent.pip_started).single;
+      expect(started['initialEngine'], 'avPlayer');
+      expect(started['routeReason'],
+          suffix.toLowerCase() == 'm3u8' ? 'native_hls' : 'native_mp4');
+      expect(started['hasNativeHeaders'], headers.isEmpty ? 'no' : 'yes');
       expect(entries.map((a) => a['engine']), ['avPlayer', 'sampleBuffer']);
       expect(entries.last['attempt'], (entries.first['attempt'] as int) + 1);
       expect(results(RuntimeEvent.pip_started).single['fallbackReason'],
@@ -171,11 +194,15 @@ void main() {
       await event(tester, 'restore');
       controls.clear();
       respond = (args) async => args['engine'] as String;
-      await enterSource(url);
+      await enterSource(url, headers: headers);
       expect(entries.last['engine'], 'sampleBuffer');
+      expect(
+          results(RuntimeEvent.pip_started).last['routeReason'], 'av_rejected');
+      expect(results(RuntimeEvent.pip_started).last['initialEngine'],
+          'sampleBuffer');
       expect(controls, isEmpty);
       await event(tester, 'restore');
-      await enterSource('$url&changed=1');
+      await enterSource('$url&changed=1', headers: headers);
       expect(entries.last['engine'], 'avPlayer');
     });
   }
@@ -210,14 +237,123 @@ void main() {
   }
 
   for (final header in ['Authorization', 'Referer', 'User-Agent']) {
-    testPip('custom $header keeps the sample route', (tester) async {
+    for (final ext in ['mp4', 'mov', 'm4v']) {
+      testPip('AList $ext with $header prefers native playback',
+          (tester) async {
+        await prepare(tester);
+        await enterSource('https://alist.example/mount/movie.$ext',
+            headers: {header: 'private'});
+        expect(entries.single['engine'], 'avPlayer');
+        expect(entries.single['containerHint'], ext);
+        final started = results(RuntimeEvent.pip_started).single;
+        expect(started['routeReason'], 'native_mp4');
+        expect(started['initialEngine'], 'avPlayer');
+        expect(started['hasNativeHeaders'], 'yes');
+        expect(started['containerHint'], ext);
+        expect(controls, ['pause']);
+      });
+    }
+  }
+
+  for (final authenticated in [false, true]) {
+    testPip('HLS routes by native headers: $authenticated', (tester) async {
       await prepare(tester);
-      await enterSource('https://media.example/movie.mp4',
-          headers: {header: 'private'});
-      expect(entries.single['engine'], 'sampleBuffer');
-      expect(controls, isEmpty);
+      await enterSource('https://alist.example/movie.M3U8?token=private',
+          headers: authenticated ? {'Authorization': 'private'} : const {});
+      expect(entries.single['engine'],
+          authenticated ? 'sampleBuffer' : 'avPlayer');
+      final started = results(RuntimeEvent.pip_started).single;
+      expect(started['routeReason'], authenticated ? 'auth_hls' : 'native_hls');
+      expect(started['containerHint'], 'm3u8');
+      expect(started['hasNativeHeaders'], authenticated ? 'yes' : 'no');
     });
   }
+
+  for (final ext in ['mp4', 'mkv']) {
+    testPip('extensionless CDN uses only the safe $ext filename hint',
+        (tester) async {
+      await prepare(tester);
+      await enterSource('https://cdn.example/download?token=private',
+          fileName: 'secret-movie.$ext', headers: {'Authorization': 'private'});
+      expect(entries.single['containerHint'], ext);
+      expect(
+          entries.single['engine'], ext == 'mp4' ? 'avPlayer' : 'sampleBuffer');
+      expect(entries.single.containsKey('fileName'), false);
+      final started = results(RuntimeEvent.pip_started).single;
+      expect(started['containerHint'], ext);
+      expect(started['routeReason'],
+          ext == 'mp4' ? 'native_mp4' : 'non_native_container');
+      expect(entries.single.toString(), isNot(contains('secret-movie')));
+      expect(RuntimeDiagnostics.instance.snapshot().toString(),
+          isNot(contains('secret-movie')));
+    });
+  }
+
+  testPip('fallback route stays fixed for all six diagnostic events',
+      (tester) async {
+    await prepare(tester);
+    respond = (args) async {
+      if (args['engine'] == 'avPlayer') {
+        throw PlatformException(
+            code: 'PIP_USE_SAMPLEBUFFER',
+            details: {'reason': 'decoder_failed'});
+      }
+      return 'sampleBuffer';
+    };
+    await enterSource('https://alist.example/download',
+        fileName: 'secret-movie.mp4', headers: {'Authorization': 'private'});
+    for (final entry in const {
+      'pip_display_ready': 'display_ready',
+      'pip_health': 'healthy',
+      'pip_recovery': 'clock_stalled',
+    }.entries) {
+      await event(tester, 'diagnostic', overrides: {
+        'event': entry.key,
+        'diagnostics': {
+          'reason': entry.value,
+          'initialEngine': 'sampleBuffer',
+          'routeReason': 'non_native_container',
+          'hasNativeHeaders': 'no',
+          'containerHint': 'secret-movie.mp4',
+          'framePath': 'nv12',
+          'displayedBuffer': 'yes',
+          'displayedLuma': 'nonBlack',
+          'displayedFormat': '420v',
+          'preventsCapture': 'no',
+          'outputObscured': 'no',
+          'pipRenderSize': 'medium',
+        },
+      });
+    }
+    await event(tester, 'restore', overrides: {
+      'diagnostics': {'checkpoint': 'end'}
+    });
+    await enterSource('https://alist.example/download',
+        fileName: 'secret-movie.mp4', headers: {'Authorization': 'private'});
+    await event(tester, 'error', overrides: {'reason': 'PIP_RENDER_FAILED'});
+    for (final type in [
+      RuntimeEvent.pip_started,
+      RuntimeEvent.pip_display_ready,
+      RuntimeEvent.pip_health,
+      RuntimeEvent.pip_recovery,
+      RuntimeEvent.pip_end
+    ]) {
+      final data = results(type).first;
+      expect(data['engine'], 'sampleBuffer');
+      expect(data['initialEngine'], 'avPlayer');
+      expect(data['routeReason'], 'native_mp4');
+      expect(data['hasNativeHeaders'], 'yes');
+      expect(data['containerHint'], 'mp4');
+      expect(data['fallbackReason'], 'decoder_failed');
+    }
+    final failed = results(RuntimeEvent.pip_failed).single;
+    expect(failed['initialEngine'], 'sampleBuffer');
+    expect(failed['routeReason'], 'av_rejected');
+    expect(failed['hasNativeHeaders'], 'yes');
+    expect(failed['containerHint'], 'mp4');
+    expect(RuntimeDiagnostics.instance.snapshot().toString(),
+        isNot(contains('secret-movie')));
+  });
 
   testPip('paused native fallback never starts Fijk audio', (tester) async {
     await prepare(tester);
@@ -346,6 +482,10 @@ void main() {
     expect(results(RuntimeEvent.pip_end), [
       {
         'engine': 'avPlayer',
+        'initialEngine': 'avPlayer',
+        'routeReason': 'native_mp4',
+        'hasNativeHeaders': 'no',
+        'containerHint': 'mp4',
         'reason': 'completed',
         'checkpoint': 'end',
         'appState': 'background'
@@ -416,6 +556,8 @@ void main() {
     await expectLater(
         enterSource('file:///movie.mp4'), throwsA(isA<PlatformException>()));
     expect(entries.single['canFallbackToSample'], false);
+    expect(results(RuntimeEvent.pip_failed).single['routeReason'],
+        'no_sample_engine');
     expect(controls, ['pause']);
     sampleAvailable = true;
     await pip.attach();
@@ -446,6 +588,13 @@ void main() {
       expect(entries.last['canFallbackToSample'], false);
       expect(notices, hasLength(1));
       expect(results(RuntimeEvent.pip_failed), hasLength(1));
+      final failed = results(RuntimeEvent.pip_failed).single;
+      expect(
+          failed['initialEngine'], nativeFirst ? 'avPlayer' : 'sampleBuffer');
+      expect(failed['engine'], nativeFirst ? 'sampleBuffer' : 'avPlayer');
+      expect(failed['routeReason'],
+          nativeFirst ? 'native_mp4' : 'non_native_container');
+      expect(failed['containerHint'], nativeFirst ? 'mp4' : 'mkv');
     });
   }
 
@@ -544,6 +693,7 @@ void main() {
       });
       final row = results(RuntimeEvent.values.byName(pair.key)).single;
       expect(row, {
+        ...sampleRoute,
         'engine': 'sampleBuffer',
         'reason': pair.value,
         'displayReady': 'yes',
@@ -581,6 +731,7 @@ void main() {
       });
       expect(results(RuntimeEvent.pip_end), [
         {
+          ...sampleRoute,
           'engine': 'sampleBuffer',
           'reason': ending,
           'checkpoint': 'end',
@@ -724,8 +875,15 @@ void main() {
     final started = results(RuntimeEvent.pip_started).single;
     expect(
         started.keys,
-        unorderedEquals(
-            ['engine', 'phase', 'reason', 'framePath', 'appState', 'elapsed']));
+        unorderedEquals([
+          'engine',
+          'phase',
+          'reason',
+          'framePath',
+          'appState',
+          'elapsed',
+          ...sampleRoute.keys
+        ]));
     expect(started['engine'], 'sampleBuffer');
     expect(started['framePath'], 'ciFallback');
     expect(started['appState'], 'inactive');
@@ -771,6 +929,10 @@ void main() {
       await enter();
       expect(entries.last['engine'],
           scenario == 'compatible' ? 'avPlayer' : 'sampleBuffer');
+      final expectedReason =
+          scenario == 'compatible' ? 'sample_failures' : 'non_native_container';
+      expect(results(RuntimeEvent.pip_started).last['routeReason'],
+          expectedReason);
       expect(controls, scenario == 'compatible' ? ['pause'] : isEmpty);
       await event(tester, 'restore');
       await enter();

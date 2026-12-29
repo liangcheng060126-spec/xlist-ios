@@ -31,24 +31,42 @@ private func frameBucket(_ count: Int64) -> String {
     }
 }
 
+private func captureProtection(_ displayLayer: AVSampleBufferDisplayLayer) -> (preventsCapture: String, outputObscured: String) {
+    var preventsCapture = "unknown"
+    if #available(iOS 13.0, *) {
+        preventsCapture = displayLayer.preventsCapture ? "yes" : "no"
+    }
+    var outputObscured = "unavailable"
+    if #available(iOS 14.5, *) {
+        outputObscured = displayLayer.isOutputObscuredDueToInsufficientExternalProtection ? "yes" : "no"
+    }
+    return (preventsCapture, outputObscured)
+}
+
 @available(iOS 15.0, *)
 private struct PipPixelStats {
     var alpha = "unavailable"
     var luma = "unavailable"
 
     init(_ frame: CVPixelBuffer) {
+        guard CVPixelBufferLockBaseAddress(frame, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+        self = PipPixelStats(locked: frame)
+    }
+
+    init(locked frame: CVPixelBuffer) {
         let type = CVPixelBufferGetPixelFormatType(frame)
         let packed = type == kCVPixelFormatType_32BGRA
-        guard packed || type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        let tenBit = type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                     type == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        guard packed || tenBit || type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                 type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-              packed || CVPixelBufferGetPlaneCount(frame) > 0,
-              CVPixelBufferLockBaseAddress(frame, .readOnly) == kCVReturnSuccess else { return }
-        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+              packed || CVPixelBufferGetPlaneCount(frame) > 0 else { return }
         let base = packed ? CVPixelBufferGetBaseAddress(frame) : CVPixelBufferGetBaseAddressOfPlane(frame, 0)
         let width = packed ? CVPixelBufferGetWidth(frame) : CVPixelBufferGetWidthOfPlane(frame, 0)
         let height = packed ? CVPixelBufferGetHeight(frame) : CVPixelBufferGetHeightOfPlane(frame, 0)
         let stride = packed ? CVPixelBufferGetBytesPerRow(frame) : CVPixelBufferGetBytesPerRowOfPlane(frame, 0)
-        let bytes = packed ? 4 : 1
+        let bytes = packed ? 4 : (tenBit ? 2 : 1)
         guard let data = base?.assumingMemoryBound(to: UInt8.self),
               width > 0, height > 0, width <= stride / bytes else { return }
         var opaque = true
@@ -65,7 +83,8 @@ private struct PipPixelStats {
                     let brightness = 0.299 * Double(pixel[2]) + 0.587 * Double(pixel[1]) + 0.114 * Double(pixel[0])
                     dark = dark && brightness <= 16
                 } else {
-                    dark = dark && pixel[0] <= 20
+                    // x420 and xf20 store the ten significant bits at the top of each little-endian word.
+                    dark = dark && pixel[tenBit ? 1 : 0] <= 20
                 }
             }
         }
@@ -114,12 +133,12 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
         var conversionFailures = 0
         var faultPosted = false
         var firstPixels: PipPixelStats?
+        var latestPixels: PipPixelStats?
     }
 
     let deliveryQueue = DispatchQueue(label: "io.xlist.pip.frames", qos: .userInitiated)
     private let lock = NSLock()
     private var state = State()
-    private var latestImage: CVPixelBuffer?
     private var renderer: AVQueuedSampleBufferRendering?
     private let clock: CMTimebase
     private let firstFrame: (Int) -> Void
@@ -143,13 +162,6 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
         lock.lock()
         defer { lock.unlock() }
         return state
-    }
-
-    func diagnosticPixels() -> PipPixelStats? {
-        lock.lock()
-        let image = latestImage
-        lock.unlock()
-        return image.map { PipPixelStats($0) }
     }
 
     func bind(_ renderer: AVQueuedSampleBufferRendering) {
@@ -194,7 +206,7 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
         state.cancelled = true
         state.armed = false
         state.generation += 1
-        latestImage = nil
+        state.latestPixels = nil
         lock.unlock()
     }
 
@@ -218,7 +230,7 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
         state.faultPosted = false
         state.conversionFailures = 0
         state.dropReason = "none"
-        latestImage = nil
+        state.latestPixels = nil
         lock.unlock()
         renderer?.flush()
     }
@@ -298,31 +310,29 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
             formatGeneration = input.generation
         }
         let path = PipFrameConverter.path(frame, rotation: input.rotation)
-        guard let image = converter.convert(frame, path: path, rotation: input.rotation, target: input.target) else {
+        guard let output = converter.convert(frame, path: path, rotation: input.rotation, target: input.target) else {
             drop(converter.poolBusy ? "poolBusy" : "conversion", generation: input.generation)
             completion()
             return
         }
-        guard let sample = makeSample(image, input: input) else {
+        guard let sample = makeSample(output.image, input: input) else {
             if accepts(input) { drop("conversion", generation: input.generation) }
             completion()
             return
         }
         if #available(iOS 17.0, *) {
             defer { completion() }
-            enqueue(sample, image: image, input: input, path: path, replay: replay)
+            enqueue(sample, output: output, input: input, replay: replay)
         } else {
             DispatchQueue.main.async { [weak self] in
                 defer { completion() }
-                self?.enqueue(sample, image: image, input: input, path: path, replay: replay)
+                self?.enqueue(sample, output: output, input: input, replay: replay)
             }
         }
     }
 
-    private func enqueue(_ sample: CMSampleBuffer, image: CVPixelBuffer, input: State,
-                         path: PipFrameConverter.Path, replay: Bool) {
+    private func enqueue(_ sample: CMSampleBuffer, output: PipFrameConverter.Output, input: State, replay: Bool) {
         guard accepts(input), rendererAvailable(input), let renderer = renderer else { return }
-        let pixels = input.lastEnqueuedFrame == 0 ? PipPixelStats(image) : nil
         lock.lock()
         defer { lock.unlock() }
         guard state.armed, !state.cancelled, input.generation == state.generation,
@@ -336,17 +346,17 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
         if state.lastEnqueuedFrame == 0 {
             state.firstPts = state.lastPts.isNumeric ? (state.lastPts.seconds > 0 ? "positive" : "zero") : "invalid"
             state.firstFrameKind = replay ? "snapshot" : "live"
-            state.firstPixels = pixels
+            state.firstPixels = output.pixels
             DispatchQueue.main.async { [weak self] in self?.firstFrame(input.generation) }
         }
-        latestImage = image
+        state.latestPixels = output.pixels
         state.conversionFailures = 0
         state.faultPosted = false
         state.lastEnqueuedFrame = now
         state.enqueueCount += 1
-        state.framePath = path.rawValue
-        state.pixelFormat = PipPixelStats.format(image)
-        state.surface = CVPixelBufferGetIOSurface(image) == nil ? "missing" : (path == .direct ? "iosurface" : "copied")
+        state.framePath = output.path.rawValue
+        state.pixelFormat = PipPixelStats.format(output.image)
+        state.surface = "copied"
         if !replay && input.playing && state.playing {
             if state.healthySince == 0 || now - state.lastLive > 1 { state.healthySince = now }
             state.lastLive = now
@@ -415,6 +425,7 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
     private var clockStallSince: CFTimeInterval?
     private var retriedClock = false
     private var displayReadyGeneration: Int?
+    private var renderSize: CMVideoDimensions?
     private var announcedReady = false
     private var displayMissingSince: CFTimeInterval?
     private var noDisplayProgressSince: CFTimeInterval?
@@ -447,6 +458,16 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
     private var displayReady: String {
         if #available(iOS 17.4, *) { return displayLayer.isReadyForDisplay ? "yes" : "no" }
         return "unavailable"
+    }
+
+    private var pipRenderSize: String {
+        guard let renderSize = renderSize else { return "unknown" }
+        guard renderSize.width > 0, renderSize.height > 0 else { return "zero" }
+        switch max(renderSize.width, renderSize.height) {
+        case ..<400: return "small"
+        case 400...900: return "medium"
+        default: return "large"
+        }
     }
 
     var ready: Bool {
@@ -862,6 +883,21 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         else if let token = subscription { playback = token.playing ? "playing" : "paused" }
         else { playback = "unknown" }
         let rate = CMTimebaseGetEffectiveRate(clock)
+        var displayedBuffer = "unavailable"
+        var displayedLuma = "unavailable"
+        var displayedFormat = "unavailable"
+        if #available(iOS 17.4, *) {
+            if rate != 0 {
+                displayedBuffer = "rateNonZero"
+            } else if let displayed = displayLayer.sampleBufferRenderer.displayedPixelBuffer() {
+                displayedBuffer = "yes"
+                displayedLuma = PipPixelStats(displayed).luma
+                displayedFormat = PipPixelStats.format(displayed)
+            } else {
+                displayedBuffer = "no"
+            }
+        }
+        let protection = captureProtection(displayLayer)
         let effectiveRate: String
         if !rate.isFinite || rate < 0 { effectiveRate = "invalid" }
         else if rate == 0 { effectiveRate = "zero" }
@@ -875,7 +911,7 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         else if drift < 0.35 { clockDrift = "lt350ms" }
         else { clockDrift = drift < 1 ? "lt1s" : "gte1s" }
         let summary = checkpoint.hasPrefix("bg_") || checkpoint == "recovery" || checkpoint == "end"
-        let pixels = summary ? pump.diagnosticPixels() : stats.firstPixels
+        let pixels = summary ? stats.latestPixels : stats.firstPixels
         let result: [String: String] = [
             "renderer": renderer, "rendererStatus": status, "requiresFlush": pump.requiresFlush ? "yes" : "no",
             "framePath": stats.framePath, "firstFrameKind": stats.firstFrameKind, "firstPts": stats.firstPts,
@@ -885,6 +921,9 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
             "positionState": previousPosition == nil ? (lastPosition > 0 ? "positive" : "zero") : positionState,
             "clockState": seconds == 0 ? "zero" : clockState, "clockDrift": clockDrift, "effectiveRate": effectiveRate,
             "displayReady": displayReady, "playbackState": playback,
+            "displayedBuffer": displayedBuffer, "displayedLuma": displayedLuma, "displayedFormat": displayedFormat,
+            "preventsCapture": protection.preventsCapture, "outputObscured": protection.outputObscured,
+            "pipRenderSize": pipRenderSize,
             "sourceDelta": frameBucket(source - reportedSource),
             "enqueueDelta": frameBucket(stats.enqueueCount - reportedEnqueues),
             "snapshotDelta": frameBucket(stats.snapshotCount - reportedSnapshots),
@@ -949,8 +988,9 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                     didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
-        guard newRenderSize.width > 0, newRenderSize.height > 0 else { return }
+        renderSize = newRenderSize
         pump?.resize(CGSize(width: Int(newRenderSize.width), height: Int(newRenderSize.height)))
+        guard newRenderSize.width > 0, newRenderSize.height > 0 else { return }
         subscription?.requestCurrentFrame()
     }
 
@@ -973,10 +1013,26 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
 // Only used by one subscription's serial delivery queue.
 @available(iOS 15.0, *)
 private final class PipFrameConverter {
-    enum Path: String { case direct, copy, rotate, ciFallback }
+    enum Path: String { case direct, copy, rotate, nv12, ciFallback }
+    struct Output {
+        let image: CVPixelBuffer
+        let path: Path
+        let pixels: PipPixelStats
+    }
+
+    private static let conversion: vImage_ARGBToYpCbCr? = {
+        var range = vImage_YpCbCrPixelRange(Yp_bias: 16, CbCr_bias: 128, YpRangeMax: 235, CbCrRangeMax: 240,
+                                           YpMax: 235, YpMin: 16, CbCrMax: 240, CbCrMin: 16)
+        var info = vImage_ARGBToYpCbCr()
+        let error = vImageConvert_ARGBToYpCbCr_GenerateConversion(
+            kvImage_ARGBToYpCbCrMatrix_ITU_R_709_2, &range, &info,
+            kvImageARGB8888, kvImage420Yp8_CbCr8, vImage_Flags(kvImageNoFlags))
+        return error == kvImageNoError ? info : nil
+    }()
+
     private lazy var context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
-    private var pool: CVPixelBufferPool?
-    private var poolKey = (0, 0, OSType(0))
+    // Keep the BGRA fallback separate so a busy NV12 pool retains its allocation limit.
+    private var pools: [OSType: (width: Int, height: Int, pool: CVPixelBufferPool)] = [:]
     private let limits = [kCVPixelBufferPoolAllocationThresholdKey as String: 4] as CFDictionary
     private var scaled = Data()
     private var workspace = Data()
@@ -984,54 +1040,67 @@ private final class PipFrameConverter {
 
     static func path(_ frame: CVPixelBuffer, rotation: Int) -> Path {
         switch CVPixelBufferGetPixelFormatType(frame) {
-        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        case kCVPixelFormatType_32BGRA: return .nv12
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
              kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
-            if rotation != 0 { return .rotate }
+            return rotation == 0 ? .copy : .rotate
         case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
-            if rotation != 0 { return .ciFallback }
+            return rotation == 0 ? .copy : .ciFallback
         default: return .ciFallback
         }
-        return CVPixelBufferGetIOSurface(frame) == nil ? .copy : .direct
     }
 
     private func allocate(width: Int, height: Int, type: OSType) -> CVPixelBuffer? {
-        if poolKey != (width, height, type) || pool == nil {
-            let attributes: [String: Any] = [
+        if pools[type]?.width != width || pools[type]?.height != height {
+            var attributes: [String: Any] = [
                 kCVPixelBufferPixelFormatTypeKey as String: type,
                 kCVPixelBufferWidthKey as String: width,
                 kCVPixelBufferHeightKey as String: height,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+                kCVPixelBufferMetalCompatibilityKey as String: true
             ]
-            guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool) == kCVReturnSuccess else { return nil }
-            poolKey = (width, height, type)
+            if type == kCVPixelFormatType_32BGRA {
+                attributes[kCVPixelBufferCGImageCompatibilityKey as String] = true
+                attributes[kCVPixelBufferCGBitmapContextCompatibilityKey as String] = true
+            }
+            var created: CVPixelBufferPool?
+            guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &created) == kCVReturnSuccess,
+                  let pool = created else { return nil }
+            pools[type] = (width, height, pool)
         }
         var buffer: CVPixelBuffer?
-        guard let pool = pool else { return nil }
+        guard let pool = pools[type]?.pool else { return nil }
         let result = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limits, &buffer)
         poolBusy = result == kCVReturnWouldExceedAllocationThreshold
         guard result == kCVReturnSuccess, let output = buffer,
+              CVPixelBufferGetPixelFormatType(output) == type,
+              CVPixelBufferGetWidth(output) == width, CVPixelBufferGetHeight(output) == height,
               CVPixelBufferGetIOSurface(output) != nil else { return nil }
         CVBufferRemoveAllAttachments(output)
         return output
     }
 
-    func convert(_ frame: CVPixelBuffer, path: Path, rotation: Int, target: CGSize) -> CVPixelBuffer? {
+    func convert(_ frame: CVPixelBuffer, path: Path, rotation: Int, target: CGSize) -> Output? {
         poolBusy = false
-        if path == .direct { return frame }
         let type = CVPixelBufferGetPixelFormatType(frame)
         let swap = rotation == 90 || rotation == 270
         let width = CVPixelBufferGetWidth(frame)
         let height = CVPixelBufferGetHeight(frame)
         guard width > 0, height > 0 else { return nil }
         let oriented = CGSize(width: swap ? height : width, height: swap ? width : height)
-        let scale = path == .copy ? 1 : min(1, min(target.width, 1280) / oriented.width,
-                                              min(target.height, 1280) / oriented.height)
+        let validTarget = target.width.isFinite && target.height.isFinite && target.width > 0 && target.height > 0
+        let limit = validTarget ? target : CGSize(width: 864, height: 864)
+        let cap: CGFloat = path == .nv12 ? 864 : 1280
+        let scale = path == .copy ? 1 : min(1, min(limit.width, cap) / oriented.width,
+                                              min(limit.height, cap) / oriented.height)
         let outputWidth = max(1, Int(oriented.width * scale))
         let outputHeight = max(1, Int(oriented.height * scale))
+        if path == .nv12 {
+            return convertBGRA(frame, width: max(2, outputWidth & ~1), height: max(2, outputHeight & ~1),
+                               rotation: rotation)
+        }
         let outputType = path == .ciFallback ? kCVPixelFormatType_32BGRA : type
-        guard let output = allocate(width: outputWidth, height: outputHeight, type: outputType),
-              CVPixelBufferGetPixelFormatType(output) == outputType,
-              CVPixelBufferGetWidth(output) == outputWidth, CVPixelBufferGetHeight(output) == outputHeight else { return nil }
+        guard let output = allocate(width: outputWidth, height: outputHeight, type: outputType) else { return nil }
         if path == .ciFallback {
             let orientation: Int32
             switch rotation {
@@ -1043,33 +1112,97 @@ private final class PipFrameConverter {
             let image = CIImage(cvPixelBuffer: frame).oriented(forExifOrientation: orientation)
             let normalized = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
             context.render(normalized.transformed(by: CGAffineTransform(scaleX: scale, y: scale)), to: output)
-            return output
+            return Output(image: output, path: path, pixels: PipPixelStats(output))
         }
         guard CVPixelBufferLockBaseAddress(frame, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
         guard CVPixelBufferLockBaseAddress(output, []) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(output, []) }
-        let packed = type == kCVPixelFormatType_32BGRA
         let tenBit = type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
                      type == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-        let count = packed ? 0 : 2
-        guard CVPixelBufferGetPlaneCount(frame) == count, CVPixelBufferGetPlaneCount(output) == count else { return nil }
-        for plane in 0..<max(1, count) {
-            let bytes = packed ? 4 : (plane == 0 ? 1 : 2) * (tenBit ? 2 : 1)
-            guard let src = buffer(frame, packed: packed, plane: plane, bytes: bytes),
-                  let dst = buffer(output, packed: packed, plane: plane, bytes: bytes) else { return nil }
+        guard CVPixelBufferGetPlaneCount(frame) == 2, CVPixelBufferGetPlaneCount(output) == 2 else { return nil }
+        for plane in 0..<2 {
+            let bytes = (plane == 0 ? 1 : 2) * (tenBit ? 2 : 1)
+            guard let src = buffer(frame, packed: false, plane: plane, bytes: bytes),
+                  let dst = buffer(output, packed: false, plane: plane, bytes: bytes) else { return nil }
             if path == .copy {
-                guard src.width == dst.width, src.height == dst.height else { return nil }
-                let rowSize = Int(src.width) * bytes
-                for row in 0..<Int(src.height) {
-                    memcpy(dst.data.advanced(by: row * dst.rowBytes), src.data.advanced(by: row * src.rowBytes), rowSize)
-                }
+                guard copy(src, into: dst, bytes: bytes) else { return nil }
             } else if !rotate(src, into: dst, bytes: bytes, degrees: rotation) {
                 return nil
             }
         }
         CVBufferPropagateAttachments(frame, output)
-        return output
+        return Output(image: output, path: path, pixels: PipPixelStats(locked: output))
+    }
+
+    private func convertBGRA(_ frame: CVPixelBuffer, width: Int, height: Int, rotation: Int) -> Output? {
+        guard CVPixelBufferGetPlaneCount(frame) == 0,
+              CVPixelBufferLockBaseAddress(frame, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+        guard let source = buffer(frame, packed: true, plane: 0, bytes: 4) else { return nil }
+        let alpha = PipPixelStats(locked: frame).alpha
+        let swap = rotation == 90 || rotation == 270
+        let nativeWidth = Int(swap ? source.height : source.width)
+        let nativeHeight = Int(swap ? source.width : source.height)
+        let resize = width != nativeWidth || height != nativeHeight
+        if !resize && rotation == 0 {
+            if let result = nv12(source, alpha: alpha) { return result }
+        } else {
+            if let result = prepareBGRA(source, width: width, height: height, rotation: rotation,
+                                        alpha: alpha, convertToNV12: true) { return result }
+            guard resize, !poolBusy else { return nil }
+        }
+        // A failed scale or allocation can still leave a usable source, including a one-pixel edge.
+        return prepareBGRA(source, width: nativeWidth, height: nativeHeight, rotation: rotation,
+                           alpha: alpha, convertToNV12: false)
+    }
+
+    private func prepareBGRA(_ source: vImage_Buffer, width: Int, height: Int, rotation: Int,
+                             alpha: String, convertToNV12: Bool) -> Output? {
+        guard let output = allocate(width: width, height: height, type: kCVPixelFormatType_32BGRA),
+              CVPixelBufferGetPlaneCount(output) == 0,
+              CVPixelBufferLockBaseAddress(output, []) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(output, []) }
+        guard let destination = buffer(output, packed: true, plane: 0, bytes: 4) else { return nil }
+        if rotation != 0 {
+            guard rotate(source, into: destination, bytes: 4, degrees: rotation) else { return nil }
+        } else if source.width != destination.width || source.height != destination.height {
+            guard scale(source, into: destination, bytes: 4) else { return nil }
+        } else {
+            guard copy(source, into: destination, bytes: 4) else { return nil }
+        }
+        if convertToNV12, let result = nv12(destination, alpha: alpha) { return result }
+
+        // The transformed BGRA image is already isolated and can be enqueued if vImage fails.
+        CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+        var pixels = PipPixelStats(locked: output)
+        pixels.alpha = alpha
+        return Output(image: output, path: rotation == 0 ? .copy : .rotate, pixels: pixels)
+    }
+
+    private func nv12(_ source: vImage_Buffer, alpha: String) -> Output? {
+        let width = Int(source.width)
+        let height = Int(source.height)
+        guard var info = Self.conversion, width >= 2, height >= 2, width % 2 == 0, height % 2 == 0,
+              let output = allocate(width: width, height: height, type: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+              CVPixelBufferGetPlaneCount(output) == 2,
+              CVPixelBufferLockBaseAddress(output, []) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(output, []) }
+        guard var y = buffer(output, packed: false, plane: 0, bytes: 1),
+              var cbcr = buffer(output, packed: false, plane: 1, bytes: 2),
+              y.width == source.width, y.height == source.height,
+              cbcr.width == y.width / 2, cbcr.height == y.height / 2 else { return nil }
+        var bgra = source
+        let permute: [UInt8] = [3, 2, 1, 0]
+        guard vImageConvert_ARGB8888To420Yp8_CbCr8(&bgra, &y, &cbcr, &info, permute,
+                                                   vImage_Flags(kvImageNoFlags)) == kvImageNoError else { return nil }
+        CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(output, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        var pixels = PipPixelStats(locked: output)
+        pixels.alpha = alpha
+        return Output(image: output, path: .nv12, pixels: pixels)
     }
 
     private func buffer(_ image: CVPixelBuffer, packed: Bool, plane: Int, bytes: Int) -> vImage_Buffer? {
@@ -1079,6 +1212,27 @@ private final class PipFrameConverter {
         let stride = packed ? CVPixelBufferGetBytesPerRow(image) : CVPixelBufferGetBytesPerRowOfPlane(image, plane)
         guard let data = base, width > 0, height > 0, width <= stride / bytes else { return nil }
         return vImage_Buffer(data: data, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: stride)
+    }
+
+    private func copy(_ src: vImage_Buffer, into dst: vImage_Buffer, bytes: Int) -> Bool {
+        guard src.width == dst.width, src.height == dst.height else { return false }
+        let rowSize = Int(src.width) * bytes
+        for row in 0..<Int(src.height) {
+            memcpy(dst.data.advanced(by: row * dst.rowBytes), src.data.advanced(by: row * src.rowBytes), rowSize)
+        }
+        return true
+    }
+
+    private func scale(_ src: vImage_Buffer, into dst: vImage_Buffer, bytes: Int) -> Bool {
+        var input = src
+        var output = dst
+        let resize = bytes == 4 ? vImageScale_ARGB8888 : (bytes == 2 ? vImageScale_CbCr8 : vImageScale_Planar8)
+        let required = resize(&input, &output, nil, vImage_Flags(kvImageGetTempBufferSize))
+        guard required >= 0 else { return false }
+        if workspace.count < required { workspace = Data(count: required) }
+        return workspace.withUnsafeMutableBytes { (temp: UnsafeMutableRawBufferPointer) -> Bool in
+            resize(&input, &output, temp.baseAddress, 0) == 0
+        }
     }
 
     private func rotate(_ src: vImage_Buffer, into dst: vImage_Buffer, bytes: Int, degrees: Int) -> Bool {
@@ -1105,16 +1259,10 @@ private final class PipFrameConverter {
         let stride = Int(width) * bytes
         let size = stride * Int(height)
         if scaled.count < size { scaled = Data(count: size) }
-        let scale = bytes == 4 ? vImageScale_ARGB8888 : (bytes == 2 ? vImageScale_CbCr8 : vImageScale_Planar8)
         return scaled.withUnsafeMutableBytes { (pixels: UnsafeMutableRawBufferPointer) -> Bool in
-            var input = src
-            var small = vImage_Buffer(data: pixels.baseAddress, height: height, width: width, rowBytes: stride)
-            let required = scale(&input, &small, nil, vImage_Flags(kvImageGetTempBufferSize))
-            guard required >= 0 else { return false }
-            if workspace.count < required { workspace = Data(count: required) }
-            return workspace.withUnsafeMutableBytes { (temp: UnsafeMutableRawBufferPointer) -> Bool in
-                scale(&input, &small, temp.baseAddress, 0) == 0 && turn(small)
-            }
+            guard let base = pixels.baseAddress else { return false }
+            let small = vImage_Buffer(data: base, height: height, width: width, rowBytes: stride)
+            return scale(src, into: small, bytes: bytes) && turn(small)
         }
     }
 }
@@ -1235,7 +1383,8 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         self.allowFallback = allowFallback
         canFallbackToSample = args["canFallbackToSample"] as? Bool == true
         let headers = args["headers"] as? [String: String] ?? [:]
-        canFallback = Self.canUseAVPlayer(raw, headers: headers)
+        let containerHint = args["containerHint"] as? String
+        canFallback = Self.canUseAVPlayer(raw, headers: headers, containerHint: containerHint)
         let speed = (args["speed"] as? NSNumber)?.floatValue ?? 1
         requestedSpeed = speed.isFinite && speed > 0 ? speed : 1
         epoch += 1
@@ -1335,10 +1484,14 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
             fail((error as? NativeFailure)?.code ?? "DECODE_FAILED")
         }
     }
-    private static func canUseAVPlayer(_ raw: String, headers: [String: String]) -> Bool {
+    private static func canUseAVPlayer(_ raw: String, headers: [String: String], containerHint: String?) -> Bool {
         guard let url = URL(string: raw),
               ["http", "https", "file", "xlist-local"].contains(url.scheme?.lowercased() ?? "") else { return false }
-        let ext = url.pathExtension.lowercased()
+        var ext = url.pathExtension.lowercased()
+        if ext.isEmpty, let hint = containerHint?.lowercased(), !hint.isEmpty, hint != "unknown", hint != "other",
+           hint.rangeOfCharacter(from: CharacterSet.alphanumerics.inverted) == nil {
+            ext = hint
+        }
         if ext == "m3u8" && !headers.isEmpty { return false }
         return !["mkv", "flv", "webm", "avi", "wmv", "rmvb"].contains(ext)
     }
@@ -1526,6 +1679,8 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
             "clockAnchored": "unknown", "firstPts": "unknown", "positionState": "unknown",
             "clockState": "unknown", "effectiveRate": "unknown", "clockDrift": "unknown",
             "clockSetResult": "unknown", "displayReady": "unknown", "rendererStatus": "unknown",
+            "displayedBuffer": "unavailable", "displayedLuma": "unavailable", "displayedFormat": "unavailable",
+            "preventsCapture": "unknown", "outputObscured": "unavailable", "pipRenderSize": "unknown",
             "requiresFlush": "unknown", "sourceDelta": "unknown", "enqueueDelta": "unknown",
             "snapshotDelta": "unknown", "perfDisplayed": "unavailable", "perfDropped": "unavailable",
             "dropReason": "unknown", "playbackState": "unknown", "alphaState": "unknown",

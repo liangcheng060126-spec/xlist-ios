@@ -13,10 +13,10 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
     await RuntimeDiagnostics.instance.clear();
   });
-  test('Revision 5 registers PiP display and clock health diagnostics', () {
-    expect(capabilityRevision, 5);
+  test('Revision 6 registers PiP output and route diagnostics', () {
+    expect(capabilityRevision, 6);
     final source = File('platform_capabilities.yaml').readAsStringSync();
-    expect(source, contains('revision: 5'));
+    expect(source, contains('revision: 6'));
     final row = source
         .split('\n')
         .where((line) => line.contains('"id": "pictureInPicture"'))
@@ -35,6 +35,26 @@ void main() {
         ]));
     expect(row['implementation'], contains('isReadyForDisplay'));
     expect(row['implementation'], contains('clock anchoring'));
+    for (final detail in [
+      'AVPlayerLayer',
+      'AList/OpenList',
+      'Authorization/Referer/User-Agent',
+      '420v NV12 + BT.709',
+      'displayedPixelBuffer()',
+      'route'
+    ]) {
+      expect(row['implementation'], contains(detail));
+    }
+    final guard = File('scripts/verify-ios-config.py').readAsStringSync();
+    expect(guard, contains('revision: 6'));
+    expect(guard, contains('const capabilityRevision = 6;'));
+    for (final rule in [
+      r"(r'\.preventsCapture\b', (13, 0))",
+      r"(r'\.isOutputObscuredDueToInsufficientExternalProtection\b', (14, 5))",
+      r"(r'\.displayedPixelBuffer\s*\(', (17, 4))"
+    ]) {
+      expect(guard, contains(rule));
+    }
   });
   test('YAML and compile-time matrix exactly match all 28 capabilities', () {
     final rows = File('platform_capabilities.yaml')

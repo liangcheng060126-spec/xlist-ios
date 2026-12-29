@@ -649,8 +649,9 @@ class VideoPlayerController extends SuperController {
           durationMs: player.value.duration.inMilliseconds,
           speed: player.value.speed,
           url: mediaUrl,
-          // Default driver headers are stripped; custom auth/Referer/UA keeps
-          // the conservative SampleBuffer route instead of native-first probing.
+          fileName: object.value.name ?? currentName.value,
+          // MP4/MOV/M4V support custom native headers; only authenticated HLS
+          // stays SampleBuffer-first. Extensionless URLs use the file name hint.
           headers: DriverHelper.nativeHeaders(_playerHeaders),
           positionMs: currentPos.value.inMilliseconds,
           playing: player.state == FijkState.started,

@@ -38,6 +38,16 @@ class PictureInPictureSession {
   int _renderFailures = 0;
   bool _avPlayerRejected = false;
   String? _fallbackReason;
+  _Engine? _initialEngine;
+  String _routeReason = 'unknown', _containerHint = 'unknown';
+  bool _hasNativeHeaders = false;
+
+  Map<String, String> get _routeDiagnostics => {
+        'initialEngine': _initialEngine?.name ?? 'unknown',
+        'routeReason': _routeReason,
+        'hasNativeHeaders': _hasNativeHeaders ? 'yes' : 'no',
+        'containerHint': _containerHint,
+      };
 
   void _rememberSampleResult(String? reason, {required bool compatible}) {
     const rendering = {
@@ -81,6 +91,7 @@ class PictureInPictureSession {
     };
     final fields = DiagnosticWhitelist.eventData(event, {
       ...native,
+      ..._routeDiagnostics,
       'engine': _engine?.name,
       'framePath': native['framePath'] ??
           (_engine == _Engine.avPlayer ? 'avPlayer' : 'unknown'),
@@ -105,17 +116,49 @@ class PictureInPictureSession {
     RuntimeDiagnostics.instance.record(event, fields);
   }
 
-  static bool _preferAVPlayerFirst(String? url, Map<String, String> headers) {
-    if (url == null || url.isEmpty || headers.isNotEmpty) return false;
+  static const _containers = {
+    'mp4',
+    'm4v',
+    'mov',
+    'm3u8',
+    'mkv',
+    'flv',
+    'avi',
+    'webm',
+    'ts'
+  };
+
+  static String _extensionOf(String path) {
+    final dot = path.lastIndexOf('.');
+    return dot > path.lastIndexOf('/')
+        ? path.substring(dot + 1).toLowerCase()
+        : '';
+  }
+
+  /// Only a fixed container enum crosses the native or diagnostics boundary.
+  static String containerHintFor({String? url, String? fileName}) {
+    final path = url == null ? '' : Uri.tryParse(url)?.path ?? '';
+    final urlExtension = _extensionOf(path);
+    final ext =
+        urlExtension.isNotEmpty ? urlExtension : _extensionOf(fileName ?? '');
+    return ext.isEmpty
+        ? 'unknown'
+        : _containers.contains(ext)
+            ? ext
+            : 'other';
+  }
+
+  static bool _preferAVPlayerFirst(String? url, Map<String, String> headers,
+      {String? containerHint}) {
+    if (url == null || url.isEmpty) return false;
     final uri = Uri.tryParse(url);
     if (uri == null ||
         !const {'http', 'https', 'file', 'xlist-local'}
             .contains(uri.scheme.toLowerCase())) return false;
-    final path = uri.path;
-    final dot = path.lastIndexOf('.');
-    return dot >= 0 &&
-        const {'mp4', 'm4v', 'mov', 'm3u8'}
-            .contains(path.substring(dot + 1).toLowerCase());
+    final urlExtension = _extensionOf(uri.path);
+    final ext = urlExtension.isEmpty ? containerHint : urlExtension;
+    if (ext == 'm3u8') return headers.isEmpty;
+    return const {'mp4', 'm4v', 'mov'}.contains(ext);
   }
 
   void _recordPipDiagnostic(RuntimeEvent event, Map data,
@@ -123,6 +166,7 @@ class PictureInPictureSession {
     final raw = data['diagnostics'];
     final fields = DiagnosticWhitelist.eventData(event, {
       if (raw is Map) ...raw,
+      ..._routeDiagnostics,
       'engine': engine ?? _engine?.name,
       if (reason != null) 'reason': reason,
       if (_fallbackReason != null) 'fallbackReason': _fallbackReason,
@@ -381,6 +425,7 @@ class PictureInPictureSession {
       Rect? Function()? resolveSource,
       double pixelRatio = 1,
       String? url,
+      String? fileName,
       Map<String, String> headers = const {},
       int? playerId,
       bool hasFirstFrame = false,
@@ -407,11 +452,14 @@ class PictureInPictureSession {
         ..reset()
         ..start();
       _fallbackReason = null;
+      _containerHint = containerHintFor(url: url, fileName: fileName);
+      _hasNativeHeaders = headers.isNotEmpty;
       final fingerprint = Object.hash(
           _sourceGeneration,
           playerId,
           url,
           localAccessId,
+          _containerHint,
           Object.hashAllUnordered(
               headers.entries.map((e) => Object.hash(e.key, e.value))));
       if (_lastSource != fingerprint) {
@@ -420,12 +468,28 @@ class PictureInPictureSession {
       }
       _lastSource = fingerprint;
       // Render failures count only native-confirmed AVPlayer-compatible sources.
-      final preferAVPlayer = _renderFailures >= 2 ||
-          !_avPlayerRejected && _preferAVPlayerFirst(url, headers);
+      final sampleFailures = _renderFailures >= 2;
+      final nativeContainer =
+          _preferAVPlayerFirst(url, headers, containerHint: _containerHint);
+      final preferAVPlayer =
+          sampleFailures || !_avPlayerRejected && nativeContainer;
       if (preferAVPlayer) _renderFailures = 0;
-      _engine = _canSample && playerId != null && !preferAVPlayer
+      final canSample = _canSample && playerId != null;
+      _engine = canSample && !preferAVPlayer
           ? _Engine.sampleBuffer
           : _Engine.avPlayer;
+      _initialEngine = _engine;
+      _routeReason = !canSample
+          ? 'no_sample_engine'
+          : sampleFailures
+              ? 'sample_failures'
+              : _avPlayerRejected
+                  ? 'av_rejected'
+                  : nativeContainer
+                      ? (_containerHint == 'm3u8' ? 'native_hls' : 'native_mp4')
+                      : _containerHint == 'm3u8' && _hasNativeHeaders
+                          ? 'auth_hls'
+                          : 'non_native_container';
       ++_attempt;
     }
     _settled = !ios;
@@ -462,6 +526,7 @@ class PictureInPictureSession {
           'durationMs': durationMs,
           'speed': speed,
           'url': url,
+          'containerHint': _containerHint,
           'headers': headers,
           'positionMs': _positionMs,
           'playing': _wasPlaying,

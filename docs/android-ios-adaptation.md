@@ -1,6 +1,6 @@
 # Xlist Android→iOS 映射与渐进适配大纲
 
-更新：2026-12-29。Revision 5 已在工作区实现，Swift 尚未通过 Xcode 16.4 编译与真机流畅度/后台验收。本文区分已实施的 Stage 0 基础设施与尚待云构建、真机验收的原生能力。Android 现有行为及回归测试是适配基线，不能以适配为由删除测试或跳过守卫。
+更新：2026-12-29。Revision 6 已在工作区实现，Swift 尚未通过 Xcode 16.4 编译与真机流畅度/后台验收。本文区分已实施的 Stage 0 基础设施与尚待云构建、真机验收的原生能力。Android 现有行为及回归测试是适配基线，不能以适配为由删除测试或跳过守卫。
 
 ## 架构契约
 
@@ -10,16 +10,16 @@
 
 ### 能力映射表
 
-根目录 YAML 的 `schema_version: 1` 与 `revision: 5` 是当前契约；28 行能力逐项登记 Android/iOS 策略、Stage、通道归属、实现、降级、验证和运行期信号。每行采用标准 YAML 支持的内联 JSON mapping，便于无额外 Python 依赖校验。Dart 常量矩阵必须逐项一致；增加能力或通道必须同时修改映射、实现、验证脚本和测试。`shared` 为共享实现，`native` 为插件/宿主实现，`fallback` 为显式降级，`disabled` 为暂不开放。
+根目录 YAML 的 `schema_version: 1` 与 `revision: 6` 是当前契约；28 行能力逐项登记 Android/iOS 策略、Stage、通道归属、实现、降级、验证和运行期信号。每行采用标准 YAML 支持的内联 JSON mapping，便于无额外 Python 依赖校验。Dart 常量矩阵必须逐项一致；增加能力或通道必须同时修改映射、实现、验证脚本和测试。`shared` 为共享实现，`native` 为插件/宿主实现，`fallback` 为显式降级，`disabled` 为暂不开放。
 
-| 应用通道 | 能力 | iOS Revision 5 策略 |
+| 应用通道 | 能力 | iOS Revision 6 策略 |
 | --- | --- | --- |
 | `io.xlist/cache_storage` | cacheStorage | disabled：应用沙盒缓存 |
 | `io.xlist/video_thumbnail` | videoThumbnails | native：本机 `image-v1` → 独立服务器缩略图 → 可选私网 NAS → 原生 `AVAssetImageGenerator` / `ephemeral URLSession + ImageIO` 轻量化下采样（约 40 KiB），可取消可视区重调度与 48 MiB/300 文件磁盘 LRU |
 | `io.xlist/reader_display` | readerDisplay | fallback：Flutter 阅读布局 |
 | `io.xlist/proxy` / `io.xlist/proxy_events` | proxy | disabled：直接连接 |
 | `io.xlist/disc_media` | discMedia | disabled：普通媒体可用，拒绝 ISO |
-| `io.xlist/picture_in_picture` | pictureInPicture | native：兼容 MP4/MOV/M4V/无自定义鉴权 HLS 原生优先；iOS 15+ SampleBuffer 专用显示层宿主、先校时后投帧、真显示就绪门禁；对称单次双向回退与脱敏显示/时钟诊断；iOS 12–14 按媒体支持性使用 AVPlayerLayer / 普通播放 |
+| `io.xlist/picture_in_picture` | pictureInPicture | native：AList/OpenList MP4/MOV/M4V（含自定义鉴权头）与无头 HLS 优先 AVPlayerLayer；MKV/FLV/带头 HLS 使用 iOS 15+ SampleBuffer 独立 420v NV12 + BT.709 池、专用显示层宿主、先校时后投帧、真显示就绪门禁；对称单次双向回退、显示输出回读与脱敏路由/显示/时钟诊断；iOS 12–14 按媒体支持性使用 AVPlayerLayer / 普通播放 |
 | `io.xlist/local_files` | localFiles | native：两个沙盒子目录、选择器授权目录与只读检查器 |
 | `io.xlist/diagnostics` | processDiagnostics | fallback：共享运行期摘要 |
 | `io.xlist/lan_share` | lanShare | disabled：系统分享 |
@@ -147,24 +147,29 @@ PiP 交接经过 preparing / starting / active / restoring；AVPlayer 的可见�
 - **PiP 白名单固定枚举诊断**：
   - 仅对 `pip_started` 与 `pip_failed` 开放事件级固定枚举白名单（`engine`、`framePath`、`reason`、`phase`、`appState`、`elapsed`、`fallbackReason`），运行期、历史导入和报告输出三重校验，并在 64 条事件环中保护最近 8 条 PiP 关键事件不被大量缩略图事件挤出。
 
-## Revision 5：原生优先、显示就绪与时钟健康
+## Revision 6：AList 原生路由、隔离 NV12 与输出回读诊断
 
-28 项能力与 11 个唯一通道保持不变，当前契约升级至 `revision: 5`，Dart `capabilityRevision = 5`。原生实现仍需 Xcode 16.4 编译、iPhone/iPad 真机验收；静态检查和模拟通道测试不代表真实显示或后台播放通过。
+28 项能力与 11 个唯一通道保持不变，当前契约升级至 `revision: 6`，Dart `capabilityRevision = 6`。原生实现仍需 Xcode 16.4 编译、iPhone/iPad 真机验收；静态检查和模拟通道测试不代表真实显示或后台播放通过。
 
-- 引擎路由采取保守原生优先：URL 必须非空，`Uri.tryParse` 成功，scheme 为 `http|https|file|xlist-local`，路径扩展名为 `mp4|mov|m4v|m3u8`（均忽略大小写），且 `DriverHelper.nativeHeaders` 剥离默认头后完全无自定义头。自定义 Authorization、Referer、User-Agent 及 MKV/FLV/AVI/WebM 继续优先 SampleBuffer。签名 query 不会被剥离或写入诊断。原生启动阶段拒绝 AVPlayer 并切回 SampleBuffer 后，同源下次点击直接 SampleBuffer；URL、headers、playerId、source generation 或本地授权变化会重置记忆。保留连续两次且原生明确可兼容的渲染失败后优先 AVPlayer 的恢复机制。
+- AList/OpenList 原生优先：URL 必须非空、`Uri.tryParse` 成功且 scheme 为 `http|https|file|xlist-local`。`mp4|mov|m4v`（忽略大小写）无论是否携带 Authorization、Referer 或自定义 User-Agent，均先走 `AVPlayerLayer`；`m3u8` 仅在无自定义头时走原生，有头 HLS 仍走 SampleBuffer，因为 `MediaAssetFactory` 不接受鉴权 HLS。MKV/FLV/AVI/WebM/TS 和其他或未知容器优先 SampleBuffer。`DriverHelper.nativeHeaders` 继续剥离默认头，兼容容器的自定义头由原生资产工厂处理。
+- `containerHintFor(url:, fileName:)` 先提取 URL path 最后一个路径分量的扩展名，仅在其为空时回退 `object.value.name ?? currentName.value`。扩展名归一化为 `mp4|m4v|mov|m3u8|mkv|flv|avi|webm|ts|other|unknown`；URL 已有非空未知扩展名时保留 `other`，不覆盖为文件名提示。原生 `enter` 仅新增该固定枚举 `containerHint`，不传原始文件名；query、fragment 不参与容器判断，签名 URL 保持原样供播放使用，绝不写入诊断。
+- 原生启动拒绝 AVPlayer 并单次回退后，同源下次直接 SampleBuffer；URL、headers、playerId、source generation、本地授权或容器提示变化重置记忆。连续两次且原生明确可兼容的 SampleBuffer 渲染故障仍可让下一次先走 AVPlayer。无 SampleBuffer 能力或无 playerId 时走 AVPlayer。
 - 每次进入共用 10 秒启动预算，最多切换引擎一次。首次 AVPlayer 且有 SampleBuffer 能力与有效 playerId 时 `canFallbackToSample: true`；任何回退后的请求均为 false。`PIP_USE_AVPLAYER` 到达时原生已释放 SampleBuffer，Dart 取当前播放位置和意图、暂停 Fijk 后交给 AVPlayer；`PIP_USE_SAMPLEBUFFER` 只接受 AVPlayer 尚未 started 的匹配请求，原生先完成 AVPlayer `cleanup()`，Dart 再按原意图恢复 Fijk 后请求 SampleBuffer。paused 源保持暂停。id/sourceGeneration/attempt/engine 拒绝陈旧回调，避免重复切换与双音频。
-- SampleBuffer 采用专用 `AVSampleBufferDisplayLayer` 宿主，先确认宿主已附着且 bounds 有效，再以当前媒体位置校准时钟并确认成功后开闸投帧。首帧或截图入队不等于已显示，必须通过 `isReadyForDisplay` 门禁后才继续 PiP 启动；iOS 17.4 的 `AVSampleBufferDisplayLayerReadyForDisplayDidChangeNotification` 与 `.loadVideoPerformanceMetrics` 均要求就近 availability 守卫，旧系统保留兼容观察路径。
+- SampleBuffer 使用独立隔离的 `420v` NV12 + BT.709 缓冲池：PiP 所持有的像素缓冲不复用解码器/Flutter 纹理输出缓冲，帧路径记为 `nv12`。采用专用 `AVSampleBufferDisplayLayer` 宿主，先确认宿主已附着且 bounds 有效，再以当前媒体位置校准时钟并确认成功后开闸投帧。首帧或截图入队不等于已显示，必须通过 `isReadyForDisplay` 门禁后才继续 PiP 启动；iOS 17.4 的 `AVSampleBufferDisplayLayerReadyForDisplayDidChangeNotification` 与 `.loadVideoPerformanceMetrics` 均要求就近 availability 守卫，旧系统保留兼容观察路径。
 - 持续观察媒体位置、时钟推进、有效速率、漂移、renderer 状态、flush 需求以及源帧/入队/显示变化，恢复操作去重且有界。显示准备超时、显示停滞和时钟停滞分别归为 `display_timeout` / `display_stalled` / `clock_stalled`，恢复应用内播放并显示固定提示，不输出原始系统异常。
-- 新增 `pip_display_ready`、`pip_health`、`pip_recovery`、`pip_end`。`diagnostic` 回调仅接受前三个事件，必须带完整匹配的 id/sourceGeneration/attempt/engine；字段放在 `diagnostics` map。closed/restore/completed 若带 diagnostics，额外记录 pip_end，不改变原有 pip_closed/pip_restored/pip_unsupported/pip_failed 计数或完成行为。reason 按事件校验，fallbackReason 对两种引擎均按固定失败原因校验。
-- 显示/时钟诊断仅保留固定枚举：renderer、framePath、pixelFormat、surface、firstFrameKind、clockAnchored、firstPts、positionState、clockState、effectiveRate、clockDrift、clockSetResult、displayReady、rendererStatus、requiresFlush、sourceDelta、enqueueDelta、snapshotDelta、perfDisplayed、perfDropped、dropReason、playbackState、appState、textureSuppressed、hostReady、alphaState、lumaState、recoveryCount、phase、elapsed、checkpoint。原始 PTS、播放位置、速率数值、像素值、计数、URL、IP、路径、Token、headers、异常文本和未知键全部丢弃。`pip_attempt|pip_closed|pip_restored|pip_unsupported`、`local_*`、`inspector_*`、`thumbnail_*` 的事件 data 继续为空。写入、历史导入、JSON/Markdown 与文件导出使用相同白名单；Rev 4 报告的旧计数键和合法枚举继续兼容。
+- 输出诊断区分源缓冲采样与真正显示缓冲回读：iOS 17.4+ 在就近 availability 守卫内调用 `displayedPixelBuffer()`，仅记录是否取得显示缓冲、亮度档位与格式枚举，不导出像素、图像或数值。`preventsCapture` 读取要求 iOS 13.0+，`isOutputObscuredDueToInsufficientExternalProtection` 要求 iOS 14.5+；旧系统使用 `unavailable|unknown` 等适用枚举，不能据此宣称画面已显示或无保护遮挡。`displayedBuffer` 也允许 `rateNonZero` 分类，但速率非零不代替实际视觉验收。
+- Revision 6 为 `pip_started|pip_failed|pip_display_ready|pip_health|pip_recovery|pip_end` 统一增加四项路由诊断：`initialEngine` 固定为本次 `enter()` 首选引擎（`avPlayer|sampleBuffer`），即使回退也不改变；`routeReason` 固定为 `native_mp4|native_hls|auth_hls|non_native_container|av_rejected|sample_failures|no_sample_engine|unknown`；`hasNativeHeaders` 仅 `yes|no|unknown`；`containerHint` 仅上述容器枚举。实际引擎仍由 `engine` 表达，回退的固定失败原因由 `fallbackReason` 表达，原生回调不能覆盖 Dart 保存的首次路由。
+- 另外六项固定枚举输出字段为 `displayedBuffer: yes|no|rateNonZero|unavailable|unknown`、`displayedLuma: nearBlack|nonBlack|unavailable|unknown`、`displayedFormat: bgra|420v|420f|x420|xf20|other|unavailable|unknown`、`preventsCapture: yes|no|unknown`、`outputObscured: yes|no|unavailable|unknown`、`pipRenderSize: zero|small|medium|large|unknown`。`framePath` 增加 `nv12`，仍兼容 `direct|copy|rotate|ciFallback|avPlayer|unknown`。
+- 继续支持 `pip_display_ready`、`pip_health`、`pip_recovery`、`pip_end`。`diagnostic` 回调仅接受前三个事件，必须带完整匹配的 id/sourceGeneration/attempt/engine；字段放在 `diagnostics` map。closed/restore/completed 若带 diagnostics，额外记录 pip_end，不改变原有 pip_closed/pip_restored/pip_unsupported/pip_failed 计数或完成行为。reason 按事件校验，fallbackReason 对两种引擎均按固定失败原因校验。
+- 显示/时钟诊断仅保留固定枚举：renderer、framePath、pixelFormat、surface、firstFrameKind、clockAnchored、firstPts、positionState、clockState、effectiveRate、clockDrift、clockSetResult、displayReady、rendererStatus、requiresFlush、sourceDelta、enqueueDelta、snapshotDelta、perfDisplayed、perfDropped、dropReason、playbackState、appState、textureSuppressed、hostReady、alphaState、lumaState、recoveryCount、phase、elapsed、checkpoint。原始 PTS、播放位置、速率数值、像素值、计数、URL、IP、路径、Token、headers、异常文本和未知键全部丢弃。`pip_attempt|pip_closed|pip_restored|pip_unsupported`、`local_*`、`inspector_*`、`thumbnail_*` 的事件 data 继续为空。写入、历史导入、JSON/Markdown 与文件导出使用相同白名单；Rev 4 / Rev 5 报告的旧计数键和合法枚举继续兼容，不要求补齐 Revision 6 字段。
 - 64 条事件环保护 `pip_started|pip_failed|pip_display_ready|pip_health|pip_recovery|pip_end`，独立最多 16 条；超出 16 条先移除最旧 PiP 摘要，环满时优先移除其他事件，始终保留原有时间顺序。大量缩略图事件不会挤掉这些摘要；聚合计数仍保留总次数。
 
-### Revision 5 真机验收
+### Revision 6 真机验收
 
-1. 分别准备普通无自定义头 MP4 和 MKV/带鉴权网盘挂载视频（补测 MOV、M4V、无鉴权 HLS 与带鉴权 HLS）。从视频中段开始播放，确认应用内画面、声音和进度一致；普通格式观察 AVPlayer 路由，MKV/鉴权源观察 SampleBuffer 路由。
+1. 分别准备普通及同源 AList/OpenList 鉴权 MP4/MOV/M4V、无鉴权 HLS、带头 HLS 与 MKV/FLV。补测无扩展名 CDN URL 搭配 MP4/MKV 文件名；从中段进入，MP4/MOV/M4V（包括 Authorization/Referer/自定义 User-Agent）及无头 HLS 应先走 AVPlayer，MKV/FLV/带头 HLS 应先走 SampleBuffer。核对四个路由字段，不把传入文件名写入报告。
 2. 前台进入小窗并观察画面实际显示，检查首帧位置接近进入前进度；不得黑窗、闪旧截图或从零重新播放。核对 pip_display_ready 与启动诊断，不以收到 started 回调替代视觉验收。
-3. 切回桌面持续至少 15 秒，确认画面与进度持续前进，声音只有一路；核对 bg_1s/bg_3s/bg_8s 健康检查中的时钟、显示、源帧和入队分类，不应持续 stalled/degraded。
+3. iOS 17.4+ 核对 `displayedBuffer|displayedLuma|displayedFormat` 输出回读与 `pipRenderSize|preventsCapture|outputObscured` 桶值，SampleBuffer 期望 `framePath: nv12`；异常的 unavailable/unknown/nearBlack 必须结合实际画面判断。切回桌面持续至少 15 秒，确认画面与进度持续前进，声音只有一路；核对 bg_1s/bg_3s/bg_8s 健康检查中的时钟、显示、源帧和入队分类，不应持续 stalled/degraded。
 4. 在小窗内暂停、恢复、快进和快退，然后回应用，确认音画与进度一致、暂停意图保留。关闭小窗应暂停；完成播放应按既有播放列表策略处理。
 5. 对同一视频重复进入与回应用，验证无重复控制、无双音频、无旧 attempt 覆盖新会话；从 AVPlayer 启动拒绝回退的同源应直接复用 SampleBuffer 优先策略。更换视频或鉴权后应重新判断路由。
-6. 在可控失败下核对最多单次双向回退、显示超时/停滞及校时失败的固定提示与恢复路径；不能回退时必须记录 pip_failed，不能把失败算作成功或吞掉用户提示。
+6. 对鉴权 MP4 触发 `PIP_USE_SAMPLEBUFFER`，核对仅两次 enter、回退后 `engine: sampleBuffer` 但 `initialEngine: avPlayer` 与 `routeReason: native_mp4` 保留，且 `fallbackReason` 有固定失败枚举。继续在可控失败下核对最多单次双向回退、显示超时/停滞及校时失败的固定提示与恢复路径；不能回退时必须记录 pip_failed，不能把失败算作成功或吞掉用户提示。
 7. iPhone/iPad 分别导出脱敏 JSON/Markdown，检查新事件、pip_end 和旧计数；确认不存在 URL/IP/路径/Token/原始数字/异常文本。验收记录仅写系统版本、机型类别和固定枚举诊断，真实流畅度、后台与云构建结果按实际填写。

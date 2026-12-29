@@ -51,6 +51,34 @@ void main() {
     await tester.pump();
   }
 
+  test('container hints normalize suffixes without exporting names or queries',
+      () {
+    const cases = [
+      ['https://cdn.example/download?name=movie.mp4', 'clip.mp4', 'mp4'],
+      ['https://cdn.example/download', 'clip.mkv', 'mkv'],
+      ['https://cdn.example/movie.MOV?token=private', 'clip.mkv', 'mov'],
+      ['https://cdn.example/movie.m4v', null, 'm4v'],
+      ['https://cdn.example/movie.m3u8', null, 'm3u8'],
+      ['https://cdn.example/movie.flv', null, 'flv'],
+      ['https://cdn.example/movie.avi', null, 'avi'],
+      ['https://cdn.example/movie.webm', null, 'webm'],
+      ['https://cdn.example/movie.ts', null, 'ts'],
+      ['https://cdn.example/movie.secret-extension', 'clip.mp4', 'other'],
+      ['https://cdn.example/folder.mp4/download', 'clip.mkv', 'mkv'],
+      ['https://cdn.example/movie.', 'secret-movie.MP4', 'mp4'],
+      ['https://cdn.example/download', 'secret-movie', 'unknown'],
+      ['http://[invalid', 'secret-movie.mp4', 'mp4'],
+      [null, null, 'unknown'],
+      ['', '', 'unknown'],
+    ];
+    for (final row in cases) {
+      expect(
+          PictureInPictureSession.containerHintFor(
+              url: row[0], fileName: row[1]),
+          row[2]);
+    }
+  });
+
   test('display and clock failures have specific recovery notices', () {
     expect(PictureInPictureSession.reasonText('PIP_DISPLAY_TIMEOUT'),
         '小窗画面准备超时，已恢复应用内播放');
@@ -102,6 +130,7 @@ void main() {
       expect(args['sourceGeneration'], 7);
       expect(args['positionMs'], 1234);
       expect(args['engine'], 'avPlayer');
+      expect(args['containerHint'], 'unknown');
       expect(args['canFallbackToSample'], false);
       expect(args['allowFallback'], true);
       expect(args['attempt'], 1);

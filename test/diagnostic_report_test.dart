@@ -61,7 +61,49 @@ void main() {
     }
   });
 
-  test('Revision 5 report keeps health enums and separate stable counters', () {
+  test('Revision 5 history imports with no new route or output fields required',
+      () {
+    const old = {
+      'revision': 5,
+      'counters': {'pip_started': 1, 'pip_health': 2, 'pip_end': 1},
+      'events': [
+        {
+          'event': 'pip_health',
+          'data': {
+            'engine': 'sampleBuffer',
+            'framePath': 'copy',
+            'reason': 'healthy',
+            'displayReady': 'yes',
+            'clockState': 'advancing',
+            'checkpoint': 'bg_3s'
+          }
+        },
+        {
+          'event': 'pip_end',
+          'data': {
+            'engine': 'avPlayer',
+            'reason': 'restore',
+            'checkpoint': 'end',
+          }
+        }
+      ]
+    };
+    expect(DiagnosticWhitelist.map(old), old);
+    final report = DiagnosticReport(probes: [], current: old, previous: old);
+    for (final key in ['current', 'previous']) {
+      final imported = report.toJson()[key] as Map;
+      expect(imported['events'], old['events']);
+      expect(imported['counters'], old['counters']);
+      expect(imported.toString(), isNot(contains('initialEngine')));
+      expect(imported.toString(), isNot(contains('displayedBuffer')));
+    }
+    final counts = (report.toJson()['adapters'] as Map)['pip'] as Map;
+    expect(counts['pip_health'], 2);
+    expect(counts['pip_end'], 1);
+  });
+
+  test('Revision 6 report keeps output and route enums with stable counters',
+      () {
     final report = DiagnosticReport(probes: [], current: {
       'counters': {
         'pip_attempt': 1,
@@ -86,6 +128,17 @@ void main() {
               'reason': entry.value,
               'engine': 'sampleBuffer',
               'renderer': 'layer',
+              'framePath': 'nv12',
+              'displayedBuffer': 'yes',
+              'displayedLuma': 'nonBlack',
+              'displayedFormat': '420v',
+              'preventsCapture': 'no',
+              'outputObscured': 'no',
+              'pipRenderSize': 'medium',
+              'initialEngine': 'avPlayer',
+              'routeReason': 'native_mp4',
+              'hasNativeHeaders': 'yes',
+              'containerHint': 'mp4',
               'displayReady': 'yes',
               'clockDrift': 'lt100ms',
               'clockState': 'advancing',
@@ -114,7 +167,18 @@ void main() {
         'clockDrift',
         'lt100ms',
         'decoder_failed',
-        'recoveryCount'
+        'recoveryCount',
+        'nv12',
+        'displayedBuffer',
+        'displayedLuma',
+        'displayedFormat',
+        'preventsCapture',
+        'outputObscured',
+        'pipRenderSize',
+        'initialEngine',
+        'native_mp4',
+        'hasNativeHeaders',
+        'containerHint'
       ]) {
         expect(output, contains(safe));
       }
@@ -135,11 +199,24 @@ void main() {
   });
 
   test('PiP enums survive both renderers without raw native payloads', () {
-    const data = {
+    final data = {
       'reason': 'source_stalled',
       'engine': 'sampleBuffer',
       'framePath': 'copy',
       'phase': 'active',
+      for (final key in [
+        'displayedBuffer',
+        'displayedLuma',
+        'displayedFormat',
+        'preventsCapture',
+        'outputObscured',
+        'pipRenderSize',
+        'initialEngine',
+        'routeReason',
+        'hasNativeHeaders',
+        'containerHint'
+      ])
+        key: 'secret-movie.mp4',
       'appState': 'background',
       'elapsed': 'gte5000',
       'fallbackReason': 'https://10.0.0.1/private.mp4',
@@ -151,7 +228,7 @@ void main() {
       'playerId': 74523,
       'count': 74524,
     };
-    const summary = {
+    final summary = {
       'events': [
         {'event': 'pip_failed', 'data': data},
         {'event': 'local_share', 'data': data},
@@ -184,6 +261,7 @@ void main() {
         'https://',
         '10.0.0.1',
         'private.mp4',
+        'secret-movie.mp4',
         'Bearer',
         'userInfo',
         'pip-private',

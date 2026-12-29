@@ -5,9 +5,9 @@ import 'package:xlist/services/diagnostic_exports.dart';
 import 'package:xlist/services/diagnostic_report.dart';
 
 void main() {
-  test('Revision 5 export admits bucketed health and strips raw diagnostics',
+  test('Revision 6 export keeps output/route enums and strips private data',
       () async {
-    final dir = await Directory.systemTemp.createTemp('export-privacy-r5-');
+    final dir = await Directory.systemTemp.createTemp('export-privacy-r6-');
     final service = DiagnosticExports(directory: () async => dir);
     try {
       final report = DiagnosticReport(probes: [], current: {
@@ -22,6 +22,17 @@ void main() {
               'event': entry.key,
               'data': {
                 'engine': 'sampleBuffer',
+                'framePath': 'nv12',
+                'displayedBuffer': 'yes',
+                'displayedLuma': 'nonBlack',
+                'displayedFormat': '420v',
+                'preventsCapture': 'no',
+                'outputObscured': 'no',
+                'pipRenderSize': 'medium',
+                'initialEngine': 'avPlayer',
+                'routeReason': 'native_mp4',
+                'hasNativeHeaders': 'yes',
+                'containerHint': 'mp4',
                 'reason': entry.value,
                 'clockState': 'advancing',
                 'displayReady': 'yes',
@@ -50,7 +61,18 @@ void main() {
         'pip_end',
         'bg_3s',
         'iosurface',
-        'decoder_failed'
+        'decoder_failed',
+        'nv12',
+        'displayedBuffer',
+        'displayedLuma',
+        'displayedFormat',
+        'preventsCapture',
+        'outputObscured',
+        'pipRenderSize',
+        'initialEngine',
+        'native_mp4',
+        'hasNativeHeaders',
+        'containerHint'
       ]) {
         expect(output, contains(value));
       }
@@ -103,6 +125,19 @@ void main() {
               'engine': 'sampleBuffer',
               'framePath': 'direct',
               'reason': 'renderer_failed',
+              for (final key in [
+                'displayedBuffer',
+                'displayedLuma',
+                'displayedFormat',
+                'preventsCapture',
+                'outputObscured',
+                'pipRenderSize',
+                'initialEngine',
+                'routeReason',
+                'hasNativeHeaders',
+                'containerHint'
+              ])
+                key: 'secret-movie.mp4',
               'phase': 'active',
               'appState': 'background',
               'elapsed': 'lt5000',
@@ -126,6 +161,7 @@ void main() {
         'https://',
         '10.0.2.1',
         'media-private.mp4',
+        'secret-movie.mp4',
         'playerId',
         'generation',
         'userInfo'
