@@ -9,10 +9,13 @@ class ImagePreviewPage extends GetView<ImagePreviewController> {
   const ImagePreviewPage({super.key});
   @override
   Widget build(BuildContext context) => Obx(() {
+        controller.shareContext = context;
         if (controller.ready.value) {
           return ComicReader(
-            folderKey: ComicFolderScales.remote(controller.serverUrl,
-                '${Get.find<UserStorage>().serverId.val}:${Get.find<UserStorage>().id.val}', controller.path),
+            folderKey: ComicFolderScales.remote(
+                controller.serverUrl,
+                '${Get.find<UserStorage>().serverId.val}:${Get.find<UserStorage>().id.val}',
+                controller.path),
             pictures: controller.pictures,
             initialId: '${controller.currentIndex.value}',
             continuous: controller.continuous.value,

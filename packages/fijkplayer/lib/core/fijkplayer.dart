@@ -205,15 +205,13 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
   Future<void> setOption(int category, String key, dynamic value) async {
     await _nativeSetup.future;
     if (value is String) {
-      FijkLog.i("$this setOption k:$key, v:$value");
       return _channel.invokeMethod("setOption",
           <String, dynamic>{"cat": category, "key": key, "str": value});
     } else if (value is int) {
-      FijkLog.i("$this setOption k:$key, v:$value");
       return _channel.invokeMethod("setOption",
           <String, dynamic>{"cat": category, "key": key, "long": value});
     } else {
-      FijkLog.e("$this setOption invalid value: $value");
+      FijkLog.e("invalid option");
       return Future.error(
           ArgumentError.value(value, "value", "Must be int or String"));
     }
@@ -287,7 +285,7 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
     bool showCover = false,
   }) async {
     if (path == null || path.length == 0 || Uri.tryParse(path) == null) {
-      FijkLog.e("$this setDataSource invalid path:$path");
+      FijkLog.e("invalid source");
       return Future.error(
           ArgumentError.value(path, "path must be a valid url"));
     }
@@ -298,7 +296,6 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
     await _nativeSetup.future;
     if (state == FijkState.idle || state == FijkState.initialized) {
       try {
-        FijkLog.i("$this invoke setDataSource $path");
         _dataSource = path;
         await _channel
             .invokeMethod("setDataSource", <String, dynamic>{'url': path});
@@ -629,7 +626,6 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
         break;
       case 'timed_text':
         String content = map['content'] ?? '';
-        FijkLog.i("$this timed text $content");
         _setValue(value.copyWith(timedText: content));
         break;
       default:
@@ -640,7 +636,7 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
   void _errorListener(Object obj) {
     final PlatformException e = obj as PlatformException;
     FijkException exception = FijkException.fromPlatformException(e);
-    FijkLog.e("$this errorListener: $exception");
+    FijkLog.e("playback failed");
     _setValue(value.copyWith(exception: exception));
   }
 

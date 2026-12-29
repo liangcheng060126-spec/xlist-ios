@@ -28,7 +28,7 @@
 #import <Flutter/Flutter.h>
 #import <Foundation/Foundation.h>
 #import <IJKMediaPlayer/IJKMediaPlayer.h>
-#import <libkern/OSAtomic.h>
+#import <os/lock.h>
 #import <stdatomic.h>
 
 @interface FijkPlugin ()
@@ -41,6 +41,69 @@
 
 static atomic_int atomicId = 0;
 
+@interface FijkPipSubscription ()
+@property(nonatomic, weak) FijkPlayer *owner;
+@property(nonatomic, weak) id<FijkPipFrameConsumer> consumer;
+@property(nonatomic, readwrite) BOOL playing;
+@property(nonatomic, readwrite) BOOL buffering;
+@property(nonatomic, readwrite) BOOL finished;
+@property(nonatomic, readwrite) BOOL failed;
+@property(nonatomic, readwrite) NSInteger videoWidth;
+@property(nonatomic, readwrite) NSInteger videoHeight;
+@property(nonatomic, readwrite) NSInteger rotation;
+@property(nonatomic, readwrite) double speed;
+@end
+
+@interface FijkPlayer ()
+- (void)cancelPip:(FijkPipSubscription *)token;
+- (void)requestFrame:(FijkPipSubscription *)token;
+- (void)seekToMs:(int64_t)position completion:(void (^)(void))completion;
+- (void)finishSeek;
+- (BOOL)isSeeking;
+- (IJKFFMediaPlayer *)pipPlayer;
+@end
+
+@implementation FijkPipSubscription
+- (BOOL)valid { return self.owner != nil; }
+- (BOOL)seeking { return [self.owner isSeeking]; }
+- (int64_t)durationMs { return [[self.owner pipPlayer] getDuration]; }
+- (int64_t)positionMs { return [[self.owner pipPlayer] getCurrentPosition]; }
+- (void)start { [[self.owner pipPlayer] start]; }
+- (void)pause { [[self.owner pipPlayer] pause]; }
+- (void)seekToMs:(int64_t)position completion:(void (^)(void))completion {
+    FijkPlayer *owner = self.owner;
+    if (owner) [owner seekToMs:position completion:completion];
+    else completion();
+}
+- (void)requestCurrentFrame { [self.owner requestFrame:self]; }
+- (void)cancel { [self.owner cancelPip:self]; }
+@end
+
+// Each atomic slot owns one reference, independent of Flutter and PiP. A
+// reader takes ownership by exchange, never by retaining a borrowed pointer.
+static void clearBuffer(_Atomic(CVPixelBufferRef) *slot) {
+    CVPixelBufferRef old = atomic_exchange(slot, NULL);
+    if (old) CVPixelBufferRelease(old);
+}
+
+// Publish only into the source that produced this frame. A concurrent reset
+// either clears the published reference or prevents the exchange.
+static inline void publishFrame(_Atomic(CVPixelBufferRef) *slot, CVPixelBufferRef frame,
+                                atomic_uint *sourceEpoch, unsigned epoch) {
+    CVPixelBufferRef old = atomic_load(slot);
+    CVPixelBufferRetain(frame);
+    do {
+        if (atomic_load(sourceEpoch) != epoch) {
+            CVPixelBufferRelease(frame);
+            return;
+        }
+    } while (!atomic_compare_exchange_weak(slot, &old, frame));
+    if (old) CVPixelBufferRelease(old);
+    if (atomic_load(sourceEpoch) != epoch && atomic_compare_exchange_strong(slot, &frame, NULL)) {
+        CVPixelBufferRelease(frame);
+    }
+}
+
 @implementation FijkPlayer {
     IJKFFMediaPlayer *_ijkMediaPlayer;
 
@@ -51,8 +114,20 @@ static atomic_int atomicId = 0;
     id<FlutterPluginRegistrar> _registrar;
     id<FlutterTextureRegistry> _textureRegistry;
 
-    CVPixelBufferRef volatile _latestPixelBuffer;
-    CVPixelBufferRef _lastBuffer;
+    _Atomic(CVPixelBufferRef) _latestPixelBuffer;
+    _Atomic(CVPixelBufferRef) _lastBuffer;
+    atomic_bool _pipEnabled;
+    atomic_uint _sourceEpoch; // Odd while accepting frames, even during reset.
+    os_unfair_lock _pipLock;
+    FijkPipSubscription *_subscription;
+    CVPixelBufferRef _pendingFrame;
+    BOOL _scheduled;
+    BOOL _shutDown;
+    BOOL _buffering, _decodeFailed;
+    double _speed;
+    NSUInteger _seekSerial;
+    BOOL _seeking;
+    void (^_seekCompletion)(void);
 
     int _width;
     int _height;
@@ -61,7 +136,7 @@ static atomic_int atomicId = 0;
     FijkHostOption *_hostOption;
     int _state;
     int _pid;
-    int64_t _vid;
+    _Atomic(int64_t) _vid;
 }
 
 static const int idle = 0;
@@ -98,13 +173,13 @@ static int renderType = 0;
         _playerId = @(pid);
         _pid = pid;
         _eventSink = [[FijkQueuingEventSink alloc] init];
-        _latestPixelBuffer = nil;
+        _speed = 1;
         _vid = -1;
         _rotate = -1;
         _state = 0;
 
+        [IJKFFMoviePlayerController setLogLevel:k_IJK_LOG_ERROR];
         _hostOption = [[FijkHostOption alloc] init];
-        _lastBuffer = nil;
         if (renderType == 0) {
             _ijkMediaPlayer = [[IJKFFMediaPlayer alloc] init];
             [_ijkMediaPlayer setOptionValue:@"fcc-bgra"
@@ -128,8 +203,6 @@ static int renderType = 0;
                                     forKey:@"videotoolbox"
                                 ofCategory:kIJKFFOptionCategoryPlayer];
 
-        [IJKFFMoviePlayerController setLogLevel:k_IJK_LOG_INFO];
-
         [_ijkMediaPlayer addIJKMPEventHandler:self];
 
         _methodChannel = [FlutterMethodChannel
@@ -138,7 +211,7 @@ static int renderType = 0;
                                                                   stringValue]]
                   binaryMessenger:[registrar messenger]];
 
-        __block typeof(self) weakSelf = self;
+        __weak typeof(self) weakSelf = self;
         [_methodChannel setMethodCallHandler:^(FlutterMethodCall *call,
                                                FlutterResult result) {
           [weakSelf handleMethodCall:call result:result];
@@ -161,6 +234,9 @@ static int renderType = 0;
 }
 
 - (void)shutdown {
+    if (_shutDown) return;
+    _shutDown = YES;
+    [self clearSource];
     [self handleEvent:IJKMPET_PLAYBACK_STATE_CHANGED
               andArg1:end
               andArg2:_state
@@ -169,25 +245,12 @@ static int renderType = 0;
         [_ijkMediaPlayer shutdown];
         _ijkMediaPlayer = nil;
     }
-    if (_vid >= 0) {
-        [_textureRegistry unregisterTexture:_vid];
-        _vid = -1;
-        _textureRegistry = nil;
+    int64_t texture = atomic_exchange(&_vid, -1);
+    if (texture >= 0) {
+        [_textureRegistry unregisterTexture:texture];
     }
 
-    CVPixelBufferRef old = _latestPixelBuffer;
-    while (!OSAtomicCompareAndSwapPtrBarrier(old, nil,
-                                             (void **)&_latestPixelBuffer)) {
-        old = _latestPixelBuffer;
-    }
-    if (old) {
-        CFRelease(old);
-    }
-
-    if (_lastBuffer) {
-        CVPixelBufferRelease(_lastBuffer);
-        _lastBuffer = nil;
-    }
+    [self clearFrames];
     [_methodChannel setMethodCallHandler:nil];
     _methodChannel = nil;
 
@@ -209,44 +272,179 @@ static int renderType = 0;
     return nil;
 }
 
-// IJKCVPBViewProtocol delegate
-// IJKFFMediaPlayer will incoke this method whem new frame should be displayed
-- (void)display_pixelbuffer:(CVPixelBufferRef)pixelbuffer {
+- (void)clearFrames {
+    clearBuffer(&_lastBuffer);
+    clearBuffer(&_latestPixelBuffer);
+}
 
-    if (_lastBuffer == nil) {
-        _lastBuffer = CVPixelBufferRetain(pixelbuffer);
-        CFRetain(pixelbuffer);
-    } else if (_lastBuffer != pixelbuffer) {
-        CVPixelBufferRelease(_lastBuffer);
-        _lastBuffer = CVPixelBufferRetain(pixelbuffer);
-        CFRetain(pixelbuffer);
+- (void)clearSource {
+    if (atomic_load(&_sourceEpoch) & 1) atomic_fetch_add(&_sourceEpoch, 1);
+    [_subscription cancel];
+    [self finishSeek];
+    [self clearFrames];
+    _width = _height = 0;
+    _rotate = -1;
+    _buffering = _decodeFailed = NO;
+    _speed = 1;
+}
+
+- (void)dealloc {
+    [self clearFrames];
+    if (_pendingFrame) CVPixelBufferRelease(_pendingFrame);
+    if (_seekCompletion) dispatch_async(dispatch_get_main_queue(), _seekCompletion);
+}
+
+- (IJKFFMediaPlayer *)pipPlayer { return _ijkMediaPlayer; }
+- (BOOL)isSeeking { return _seeking; }
+
+- (void)finishSeek {
+    _seeking = NO;
+    void (^completion)(void) = _seekCompletion;
+    _seekCompletion = nil;
+    if (completion) completion();
+}
+
+- (void)seekToMs:(int64_t)position completion:(void (^)(void))completion {
+    if (!_ijkMediaPlayer || ![self isPlayable:_state] || (_seeking && completion)) {
+        if (completion) completion();
+        return;
     }
-
-    CVPixelBufferRef newBuffer = pixelbuffer;
-
-    CVPixelBufferRef old = _latestPixelBuffer;
-    while (!OSAtomicCompareAndSwapPtrBarrier(old, newBuffer,
-                                             (void **)&_latestPixelBuffer)) {
-        old = _latestPixelBuffer;
+    [self finishSeek];
+    if (_state == completed) {
+        [self handleEvent:IJKMPET_PLAYBACK_STATE_CHANGED andArg1:paused andArg2:-1 andExtra:nil];
     }
+    _seeking = YES;
+    _seekCompletion = [completion copy];
+    NSUInteger serial = ++_seekSerial;
+    [_ijkMediaPlayer seekTo:(long)position];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        FijkPlayer *player = weakSelf;
+        if (player && player->_seekSerial == serial) [player finishSeek];
+    });
+}
 
-    if (old && old != pixelbuffer) {
-        CFRelease(old);
-    }
-    if (_vid >= 0) {
-        [_textureRegistry textureFrameAvailable:_vid];
+- (void)refreshSubscription {
+    FijkPipSubscription *token = _subscription;
+    if (!token) return;
+    token.playing = _state == started;
+    token.finished = _state == completed;
+    token.failed = _decodeFailed || _state == error || _state == stopped;
+    token.buffering = _buffering;
+    token.speed = _speed;
+    token.videoWidth = _width;
+    token.videoHeight = _height;
+    int angle = ((_rotate % 360) + 360) % 360;
+    token.rotation = angle % 90 == 0 ? angle : 0;
+}
+
+- (FijkPipSubscription *)subscribePip:(id<FijkPipFrameConsumer>)consumer {
+    if (_shutDown || !_ijkMediaPlayer || ![self isPlayable:_state] || _decodeFailed || _subscription) return nil;
+    FijkPipSubscription *token = [FijkPipSubscription new];
+    token.owner = self;
+    token.consumer = consumer;
+    os_unfair_lock_lock(&_pipLock);
+    _subscription = token;
+    atomic_store(&_pipEnabled, true);
+    os_unfair_lock_unlock(&_pipLock);
+    [self refreshSubscription];
+    [self requestFrame:token];
+    return token;
+}
+
+- (void)cancelPip:(FijkPipSubscription *)token {
+    if (_subscription != token) return;
+    atomic_store(&_pipEnabled, false);
+    os_unfair_lock_lock(&_pipLock);
+    _subscription = nil;
+    CVPixelBufferRef pending = _pendingFrame;
+    _pendingFrame = NULL;
+    _scheduled = NO;
+    os_unfair_lock_unlock(&_pipLock);
+    token.owner = nil;
+    token.consumer = nil;
+    if (pending) CVPixelBufferRelease(pending);
+    if (_seekCompletion) [self finishSeek];
+}
+
+- (void)requestFrame:(FijkPipSubscription *)token {
+    if (_subscription != token) return;
+    CVPixelBufferRef snapshot = atomic_exchange(&_lastBuffer, NULL);
+    if (!snapshot) return;
+    [self offerFrame:snapshot onlyIfEmpty:YES epoch:atomic_load(&_sourceEpoch)];
+    // A newer decoded frame always wins over the snapshot we borrowed.
+    CVPixelBufferRef empty = NULL;
+    if (!atomic_compare_exchange_strong(&_lastBuffer, &empty, snapshot)) {
+        CVPixelBufferRelease(snapshot);
     }
 }
 
-// After textureFrameAvailable has been called
-// Flutter engine call this to get new CVPixelBufferRef to render
-- (CVPixelBufferRef _Nullable)copyPixelBuffer {
-    CVPixelBufferRef pixelBuffer = _latestPixelBuffer;
-    while (!OSAtomicCompareAndSwapPtrBarrier(pixelBuffer, nil,
-                                             (void **)&_latestPixelBuffer)) {
-        pixelBuffer = _latestPixelBuffer;
+- (void)offerFrame:(CVPixelBufferRef)frame onlyIfEmpty:(BOOL)onlyIfEmpty epoch:(unsigned)epoch {
+    CVPixelBufferRef pending = CVPixelBufferRetain(frame);
+    FijkPipSubscription *schedule = nil;
+    os_unfair_lock_lock(&_pipLock);
+    if (_subscription && epoch == atomic_load(&_sourceEpoch) && (!onlyIfEmpty || !_pendingFrame)) {
+        CVPixelBufferRef old = _pendingFrame;
+        _pendingFrame = pending;
+        pending = old;
+        if (!_scheduled) {
+            _scheduled = YES;
+            schedule = _subscription;
+        }
     }
-    return pixelBuffer;
+    os_unfair_lock_unlock(&_pipLock);
+    if (pending) CVPixelBufferRelease(pending);
+    if (schedule) [self scheduleDelivery:schedule];
+}
+
+- (void)scheduleDelivery:(FijkPipSubscription *)token {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf deliverFrame:token];
+    });
+}
+
+- (void)deliverFrame:(FijkPipSubscription *)token {
+    if (_subscription != token) return;
+    id<FijkPipFrameConsumer> consumer = token.consumer;
+    if (!consumer) { [token cancel]; return; }
+    os_unfair_lock_lock(&_pipLock);
+    CVPixelBufferRef frame = _pendingFrame;
+    _pendingFrame = NULL;
+    if (!frame) _scheduled = NO;
+    os_unfair_lock_unlock(&_pipLock);
+    if (!frame) return;
+    __weak typeof(self) weakSelf = self;
+    [consumer consumePipFrame:frame completion:^{
+        [weakSelf deliveryFinished:token];
+    }];
+    CVPixelBufferRelease(frame);
+}
+
+- (void)deliveryFinished:(FijkPipSubscription *)token {
+    if (_subscription != token) return;
+    os_unfair_lock_lock(&_pipLock);
+    BOOL again = _pendingFrame != NULL;
+    _scheduled = again;
+    os_unfair_lock_unlock(&_pipLock);
+    if (again) [self scheduleDelivery:token];
+}
+
+// IJKCVPBViewProtocol delegate. The normal texture path takes no PiP lock.
+- (void)display_pixelbuffer:(CVPixelBufferRef)pixelbuffer {
+    unsigned epoch = atomic_load(&_sourceEpoch);
+    if (!pixelbuffer || !(epoch & 1)) return;
+    publishFrame(&_lastBuffer, pixelbuffer, &_sourceEpoch, epoch);
+    publishFrame(&_latestPixelBuffer, pixelbuffer, &_sourceEpoch, epoch);
+    if (atomic_load(&_pipEnabled)) [self offerFrame:pixelbuffer onlyIfEmpty:NO epoch:epoch];
+    int64_t texture = atomic_load(&_vid);
+    if (texture >= 0) {
+        [_textureRegistry textureFrameAvailable:texture];
+    }
+}
+
+- (CVPixelBufferRef _Nullable)copyPixelBuffer {
+    return atomic_exchange(&_latestPixelBuffer, NULL);
 }
 
 - (NSNumber *)setupSurface {
@@ -257,7 +455,7 @@ static int renderType = 0;
         _vid = vid;
         [_ijkMediaPlayer setupCVPixelBufferView:self];
     }
-    return [NSNumber numberWithLongLong:_vid];
+    return [NSNumber numberWithLongLong:atomic_load(&_vid)];
 }
 
 - (BOOL)isPlayable:(int)state {
@@ -320,6 +518,7 @@ static int renderType = 0;
         break;
     case IJKMPET_BUFFERING_START:
     case IJKMPET_BUFFERING_END:
+        _buffering = what == IJKMPET_BUFFERING_START;
         [_eventSink success:@{
             @"event" : @"freeze",
             @"value" :
@@ -367,6 +566,7 @@ static int renderType = 0;
         _height = arg2;
         break;
     case IJKMPET_SEEK_COMPLETE:
+        [self finishSeek];
         [_eventSink success:@{
             @"event" : @"seek_complete",
             @"pos" : @(arg1),
@@ -380,6 +580,8 @@ static int renderType = 0;
         }];
         break;
     case IJKMPET_ERROR:
+        _decodeFailed = YES;
+        [self finishSeek];
         [_eventSink error:[NSString stringWithFormat:@"%d", arg1]
                   message:extra ? [NSString stringWithUTF8String:extra] : nil
                   details:@(arg2)];
@@ -387,6 +589,7 @@ static int renderType = 0;
     default:
         break;
     }
+    [self refreshSubscription];
 }
 
 - (NSString *)getExtraString:(void *) extra {
@@ -401,6 +604,20 @@ static int renderType = 0;
                andArg1:(int)arg1
                andArg2:(int)arg2
               andExtra:(void *)extra {
+    if (![NSThread isMainThread]) {
+        unsigned epoch = atomic_load(&_sourceEpoch);
+        NSString *message = extra && (what == IJKMPET_TIMED_TEXT || what == IJKMPET_ERROR)
+            ? [self getExtraString:extra] : nil;
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            FijkPlayer *owner = weakSelf;
+            if (!owner || epoch != atomic_load(&owner->_sourceEpoch)) return;
+            [owner onEvent4Player:player withType:what andArg1:arg1 andArg2:arg2
+                         andExtra:(void *)message.UTF8String];
+        });
+        return;
+    }
+    if (player != _ijkMediaPlayer || _shutDown) return;
     switch (what) {
     case IJKMPET_PREPARED:
     case IJKMPET_PLAYBACK_STATE_CHANGED:
@@ -531,6 +748,8 @@ static int renderType = 0;
                                                    stringByAppendingString:url]
                                        details:nil]);
         } else {
+            [self clearSource];
+            atomic_fetch_add(&_sourceEpoch, 1);
             [_ijkMediaPlayer setDataSource:url];
             [self handleEvent:IJKMPET_PLAYBACK_STATE_CHANGED
                       andArg1:initialized
@@ -547,8 +766,7 @@ static int renderType = 0;
                  andExtra:nil];
         result(nil);
     } else if ([@"start" isEqualToString:call.method]) {
-        int ret = [_ijkMediaPlayer start];
-        NSLog(@"start start %d", ret);
+        [_ijkMediaPlayer start];
         result(nil);
     } else if ([@"pause" isEqualToString:call.method]) {
         [_ijkMediaPlayer pause];
@@ -561,6 +779,7 @@ static int renderType = 0;
                  andExtra:nil];
         result(nil);
     } else if ([@"reset" isEqualToString:call.method]) {
+        [self clearSource];
         [_ijkMediaPlayer reset];
         [self handleEvent:IJKMPET_PLAYBACK_STATE_CHANGED
                   andArg1:idle
@@ -576,12 +795,7 @@ static int renderType = 0;
         result(nil);
     } else if ([@"seekTo" isEqualToString:call.method]) {
         long pos = [argsMap[@"msec"] longValue];
-        if (_state == completed)
-            [self handleEvent:IJKMPET_PLAYBACK_STATE_CHANGED
-                      andArg1:paused
-                      andArg2:-1
-                     andExtra:nil];
-        [_ijkMediaPlayer seekTo:pos];
+        [self seekToMs:pos completion:nil];
         result(nil);
     } else if ([@"setLoop" isEqualToString:call.method]) {
         int loopCount = [argsMap[@"loop"] intValue];
@@ -590,6 +804,8 @@ static int renderType = 0;
     } else if ([@"setSpeed" isEqualToString:call.method]) {
         float speed = [argsMap[@"speed"] doubleValue];
         [_ijkMediaPlayer setSpeed:speed];
+        _speed = speed;
+        [self refreshSubscription];
         result(nil);
     } else if ([@"snapshot" isEqualToString:call.method]) {
         [self takeSnapshot];

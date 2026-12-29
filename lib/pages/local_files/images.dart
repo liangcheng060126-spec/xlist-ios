@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:adaptive_dialog/adaptive_dialog.dart';
+import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:xlist/components/comic_reader.dart';
 import 'package:xlist/services/local_files.dart';
@@ -37,10 +39,37 @@ class _LocalImagesPageState extends State<LocalImagesPage> {
               name: entry.name,
               load: (pixels) async => MemoryImage(await widget.api
                   .image(entry, maxWidth: pixels, maxHeight: 8192)),
-              onLongPress: () =>
-                  openLocalExternally(context, entry, widget.api),
+              onLongPress: () => _actions(entry),
             ))
         .toList();
+  }
+
+  Future<void> _actions(LocalEntry entry) async {
+    if (!widget.api.ios) {
+      await openLocalExternally(context, entry, widget.api);
+      return;
+    }
+    final action = await showModalActionSheet<String>(
+        context: context,
+        actions: const [
+          SheetAction(label: '快捷分享', key: 'share'),
+          SheetAction(label: '保存到相册', key: 'save'),
+          SheetAction(label: '使用其他应用打开', key: 'open'),
+        ],
+        cancelLabel: '取消');
+    if (!mounted || action == null) return;
+    try {
+      if (action == 'share') {
+        await widget.api.share(entry);
+      } else if (action == 'save') {
+        await widget.api.saveImage(entry);
+        SmartDialog.showToast('已保存到相册');
+      } else if (action == 'open') {
+        await openLocalExternally(context, entry, widget.api);
+      }
+    } catch (_) {
+      SmartDialog.showToast('操作失败，请重试');
+    }
   }
 
   @override

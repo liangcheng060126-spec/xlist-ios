@@ -7,6 +7,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:xlist/helper/media_request.dart';
 import 'package:xlist/services/video_thumbnail_cache.dart';
 
+// A real 1x1 JPEG, encoded by Pillow (including valid tables and scan data).
+final _jpeg = base64Decode(
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AL+AD//Z');
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('test/video-thumbnails');
@@ -24,12 +28,83 @@ void main() {
       serverUrl: 'https://alist.example', token: 'secret')!;
 
   test(
+      'iOS shared reads are used before native generation, without Android storage',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final calls = <String>[];
+    var sharedReads = 0, androidCalls = 0;
+    final file = await File('${directory.path}/shared.jpg').writeAsBytes(_jpeg);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
+      return null;
+    });
+    messenger.setMockMethodCallHandler(VideoThumbnailCache.storageChannel,
+        (_) async {
+      androidCalls++;
+      return null;
+    });
+    try {
+      final cache = VideoThumbnailCache(channel: channel);
+      final output = await cache.load('ios-shared', () async => request(),
+          sharedRead: (_, __, ___) async {
+        sharedReads++;
+        return file.path;
+      });
+      expect(output, file.path);
+      expect(sharedReads, 1);
+      expect(calls, isNot(contains('generate')));
+      expect(calls, contains('touch'));
+      expect(androidCalls, 0);
+    } finally {
+      messenger.setMockMethodCallHandler(
+          VideoThumbnailCache.storageChannel, null);
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  test(
+      'iOS cache clear cancels pending generation and invokes native generation barrier',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final calls = <String>[];
+    final started = Completer<void>(), generated = Completer<String?>();
+    const paths = MethodChannel('plugins.flutter.io/path_provider');
+    messenger.setMockMethodCallHandler(paths, (_) async => directory.path);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
+      if (call.method == 'generate') {
+        started.complete();
+        return generated.future;
+      }
+      if (call.method == 'cancel' && !generated.isCompleted)
+        generated.complete(null);
+      return null;
+    });
+    try {
+      final cache = VideoThumbnailCache(channel: channel);
+      final loading = cache.load('clear-pending', () async => request());
+      await started.future;
+      await cache.clearCache();
+      expect(await loading, isNull);
+      expect(calls, containsAllInOrder(['generate', 'cancel', 'clearCache']));
+    } finally {
+      messenger.setMockMethodCallHandler(paths, null);
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  test(
       'local consumers share work; only the last release cancels native generation',
       () async {
     final started = Completer<void>(), frame = Completer<String?>();
     var cancels = 0, generates = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
       if (call.method == 'cancel') {
         cancels++;
         if (!frame.isCompleted) frame.complete(null);
@@ -55,6 +130,52 @@ void main() {
     expect(generates, 1);
     second.cancel();
     expect(cancels, 1);
+  });
+
+  test('clear waits for an old shared read to leave its file publication phase',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final publishing = Completer<void>(), release = Completer<void>();
+    var nativeClear = false, cleared = false;
+    const paths = MethodChannel('plugins.flutter.io/path_provider');
+    messenger.setMockMethodCallHandler(paths, (_) async => directory.path);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'clearCache') {
+        nativeClear = true;
+        await for (final file in directory.list()) {
+          await file.delete();
+        }
+      }
+      return null;
+    });
+    try {
+      final cache = VideoThumbnailCache(channel: channel);
+      final loading = cache.load('publishing', () async => request(),
+          sharedRead: (path, key, task) async {
+        final temporary = await File('$path/.$key.tmp').writeAsBytes(_jpeg);
+        publishing.complete();
+        await release.future;
+        expect(task.valid, isFalse);
+        expect(task.cancelToken.isCancelled, isTrue);
+        await temporary.delete();
+        return null;
+      });
+      await publishing.future;
+      final clearing = cache.clearCache().then((_) => cleared = true);
+      await Future<void>.delayed(Duration.zero);
+      expect(cleared, isFalse);
+      expect(nativeClear, isFalse);
+      release.complete();
+      await clearing;
+      expect(await loading, isNull);
+      expect(nativeClear, isTrue);
+      expect(await directory.list().toList(), isEmpty);
+    } finally {
+      if (!release.isCompleted) release.complete();
+      messenger.setMockMethodCallHandler(paths, null);
+      debugDefaultTargetPlatformOverride = null;
+    }
   });
 
   test(
@@ -93,6 +214,7 @@ void main() {
     final sources = <String>[];
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
       if (call.method == 'cancel') {
         if (!frame.isCompleted) frame.complete(null);
         return null;
@@ -130,6 +252,7 @@ void main() {
     final headers = <Map>[];
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
       headers.add(call.arguments['headers'] as Map);
       return null;
     });
@@ -156,6 +279,7 @@ void main() {
     var resolves = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
       decodes++;
       return null;
     });
@@ -163,9 +287,9 @@ void main() {
     final result = await cache.load('shared-video', () async {
       resolves++;
       return request();
-    }, sharedRead: (path, key) async {
+    }, sharedRead: (path, key, task) async {
       final file = File('$path/$key.jpg');
-      await file.writeAsBytes([255, 216, 255, 217]);
+      await file.writeAsBytes(_jpeg);
       return file.path;
     });
     expect(result, isNotNull);
@@ -179,6 +303,7 @@ void main() {
     var resolves = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
       generates++;
       final args = Map<String, dynamic>.from(call.arguments);
       expect(args['key'], matches(RegExp(r'^[a-f0-9]{64}$')));
@@ -186,7 +311,7 @@ void main() {
       expect(args['url'], 'https://alist.example/video.mp4?sign=a%2Bb');
       expect(args['headers']['Authorization'], 'secret');
       final path = '${directory.path}/${args['key']}.jpg';
-      await File(path).writeAsBytes([1, 2, 3]);
+      await File(path).writeAsBytes(_jpeg);
       return path;
     });
     final cache = VideoThumbnailCache(channel: channel);
@@ -214,6 +339,7 @@ void main() {
     var calls = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
       active++;
       calls++;
       if (active > peak) peak = active;
@@ -238,6 +364,7 @@ void main() {
     var calls = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
       calls++;
       throw PlatformException(code: 'UNSUPPORTED_VIDEO');
     });
@@ -249,6 +376,7 @@ void main() {
   test('AVI hint survives signed URLs without a filename extension', () async {
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
       expect(call.arguments['format'], 'avi');
       expect(call.arguments['headers']['Authorization'], 'secret');
       return null;
@@ -265,12 +393,13 @@ void main() {
     var calls = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
       calls++;
       expect(call.arguments['format'], 'avi');
       expect(call.arguments['headers'], isEmpty);
       expect(call.arguments['url'], 'content://provider/document/opaque');
       final file = File('${directory.path}/${call.arguments['key']}.jpg');
-      await file.writeAsBytes([1, 2, 3]);
+      await file.writeAsBytes(_jpeg);
       return file.path;
     });
     final cache = VideoThumbnailCache(channel: channel);
@@ -304,12 +433,13 @@ void main() {
     });
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
       generations++;
       final path = '${directory.path}/${call.arguments['key']}.jpg';
       await File(path).writeAsBytes(generations == 1
           ? [1, 2, 3]
           : base64Decode(
-              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG1kAAAAASUVORK5CYII='));
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4//8/AAX+Av4zEpUUAAAAAElFTkSuQmCC'));
       return path;
     });
     try {
@@ -339,6 +469,7 @@ void main() {
     var calls = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'touch') return null;
       calls++;
       if (!started.isCompleted) started.complete();
       await gate.future;

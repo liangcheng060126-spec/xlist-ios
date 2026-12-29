@@ -56,6 +56,7 @@ class VideoPlayerController extends SuperController {
 
   void _commitAttempt() {
     _acceptPlayerSignals = false;
+    _pendingSampleCompletion = null;
     ++_sourceGeneration;
     _runtime.playback(_attempt, RuntimeEvent.playback_superseded);
     _attempt = _candidateAttempt;
@@ -243,7 +244,7 @@ class VideoPlayerController extends SuperController {
   }
 
   Future<void> toggleDecoder() async {
-    if (pictureInPicture.nativeOwnsPlayback ||
+    if (_pipBusy ||
         _changingDecoder ||
         _changingPlaylist ||
         _background ||
@@ -415,7 +416,10 @@ class VideoPlayerController extends SuperController {
   }
 
   Future<void> _suspendVideo() async {
-    if (isClosed || pictureInPicture.keepPlaying) return;
+    if (isClosed ||
+        _requestingPip ||
+        pictureInPicture.keepPlaying ||
+        _pendingSampleCompletion != null) return;
     _background = true;
     _acceptPlayerSignals = false;
     ++_sourceGeneration;
@@ -430,10 +434,10 @@ class VideoPlayerController extends SuperController {
         await _disc.suspend();
         await Wakelock.disable();
         DiagnosticLog.instance.record('video.background_suspend');
-      } catch (e, stack) {
+      } catch (error) {
         if (!isClosed) {
-          DiagnosticLog.instance
-              .error('video.background_suspend_failed', e, stack);
+          DiagnosticLog.instance.record('video.background_suspend_failed',
+              {'failure': classifyFailure(error).name});
         }
       }
     }();
@@ -442,6 +446,8 @@ class VideoPlayerController extends SuperController {
   }
 
   bool _restoringPip = false;
+  bool _requestingPip = false;
+  bool get _pipBusy => _requestingPip || pictureInPicture.busy;
   Map<String, Object>? _pendingPipRestore;
   Completer<void>? _pipRestoreWaiter;
   Future<void> _restorePip(int positionMs, bool playing, String reason) async {
@@ -460,13 +466,12 @@ class VideoPlayerController extends SuperController {
     _pipRestoreWaiter = waiter;
     _pendingPipRestore = pending;
     try {
-      if (_background) {
-        await _saveProgress();
-      } else {
-        await _resumePendingPipRestore(pending);
-      }
-      // Keep the handoff lock until foreground restore actually settles.
-      await waiter.future;
+      // Listen for restore errors immediately, including synchronous failures
+      // during the initial foreground rebuild.
+      await Future.wait([
+        waiter.future,
+        _background ? _saveProgress() : _resumePendingPipRestore(pending),
+      ]);
     } finally {
       if (identical(_pipRestoreWaiter, waiter)) {
         _pipRestoreWaiter = null;
@@ -553,11 +558,50 @@ class VideoPlayerController extends SuperController {
     }
   }
 
+  Future<void> _sampleEnded(int positionMs, bool playing, String reason) async {
+    if (isClosed || reason == 'restore') return;
+    if (reason == 'closed') {
+      currentPos.value = Duration(milliseconds: positionMs);
+      await _saveProgress();
+      return;
+    }
+    final generation = _sourceGeneration;
+    if (reason == 'completed') {
+      await _finishPlayback(generation, sample: true);
+      return;
+    }
+
+    // Every active sample failure loses the video surface. Stop live audio
+    // before waiting for the foreground, retaining the lease and native intent.
+    _acceptPlayerSignals = false;
+    videoSuspended.value = true;
+    currentPos.value = Duration(milliseconds: positionMs);
+    unawaited(Wakelock.disable());
+    if (player.isPlayable()) {
+      try {
+        await player.pause();
+      } catch (error) {
+        if (isClosed || generation != _sourceGeneration) return;
+        DiagnosticLog.instance.record(
+            'video.pip_pause_failed', {'failure': classifyFailure(error).name});
+        await player.reset();
+      }
+    }
+    if (isClosed || generation != _sourceGeneration) return;
+    await _restorePip(positionMs, playing, reason);
+    if (!isClosed && generation == _sourceGeneration && !videoSuspended.value) {
+      sourceError.value = '';
+    }
+  }
+
   late final pictureInPicture = PictureInPictureSession(
       play: () => player.start(),
       pause: () => player.pause(),
       generation: () => _sourceGeneration,
       restore: _restorePip,
+      sampleEnded: _sampleEnded,
+      currentPositionMs: () => currentPos.value.inMilliseconds,
+      isPlaying: () => player.state == FijkState.started,
       failureNotice: (reason) {
         if (!isClosed) {
           SmartDialog.showToast(PictureInPictureSession.reasonText(reason));
@@ -567,9 +611,15 @@ class VideoPlayerController extends SuperController {
 
   Future<void> enterPictureInPicture([Rect? source]) async {
     if (isClosed ||
-        pictureInPicture.nativeOwnsPlayback ||
+        _pipBusy ||
+        pictureInPicture.ios &&
+            (_selectingTrack ||
+                _background ||
+                isLoading.value ||
+                videoSuspended.value) ||
         _changingPlaylist ||
         _changingDecoder) return;
+    _requestingPip = pictureInPicture.ios;
     _resumeTimer?.cancel();
     try {
       if (source == null) {
@@ -583,6 +633,10 @@ class VideoPlayerController extends SuperController {
           playing: player.state == FijkState.started,
           size: player.value.size);
       await pictureInPicture.enter(
+          playerId: player.idSync,
+          hasFirstFrame: player.value.videoRenderStart,
+          durationMs: player.value.duration.inMilliseconds,
+          speed: player.value.speed,
           url: mediaUrl,
           headers: DriverHelper.nativeHeaders(_playerHeaders),
           positionMs: currentPos.value.inMilliseconds,
@@ -601,6 +655,15 @@ class VideoPlayerController extends SuperController {
             : error is StateError
                 ? error.message.toString()
                 : '无法进入小窗播放，请稍后重试');
+      }
+    } finally {
+      _requestingPip = false;
+      await _consumeSampleCompletion();
+      if (pictureInPicture.ios &&
+          _background &&
+          !pictureInPicture.keepPlaying &&
+          pictureInPicture.failureReported) {
+        await _suspendVideo();
       }
     }
   }
@@ -621,7 +684,7 @@ class VideoPlayerController extends SuperController {
   }
 
   Future<void> retrySource() async {
-    if (isClosed || isLoading.value) return;
+    if (isClosed || _pipBusy || isLoading.value) return;
     isLoading.value = true;
     try {
       if (_initialOpened && videoSuspended.value) {
@@ -852,6 +915,7 @@ class VideoPlayerController extends SuperController {
     final value = player.value;
     _observePlayer(value);
     if (value.exception.code != FijkException.ok) {
+      if (_pipBusy && !_restoringPip) return;
       unawaited(_localAccess.releaseActive());
       _sourceFailure(value.exception, 'toast_get_object_fail'.tr,
           recordDiagnostic: false);
@@ -888,23 +952,31 @@ class VideoPlayerController extends SuperController {
             RuntimeEvent.track_loaded, {'count': parsed['audio']!.length});
         audioTracks.value = parsed['audio']!;
         timedTextTracks.value = parsed['subtitles']!;
-      } catch (error, stack) {
+      } catch (error) {
         if (isClosed || sourceGeneration != _sourceGeneration) return;
-        DiagnosticLog.instance.error('video.track_info_failed', error, stack);
+        DiagnosticLog.instance.record('video.track_info_failed',
+            {'failure': classifyFailure(error).name});
         _runtime.failure(RuntimeEvent.track_loaded, error,
             stage: PlaybackStage.track);
       }
     }
 
-    if (value.state != FijkState.completed) return;
+    if (value.state == FijkState.completed && !_pipBusy && !_background) {
+      await _finishPlayback(sourceGeneration);
+    }
+  }
+
+  Future<int>? _pendingSampleCompletion;
+
+  Future<void> _finishPlayback(int sourceGeneration,
+      {bool sample = false}) async {
     // Several player events can carry the same completed state.
     if (_completed ||
-        _background ||
+        sourceGeneration != _sourceGeneration ||
         isClosed ||
         _changingPlaylist ||
         _changingDecoder) return;
     _completed = true;
-    final generation = _generation;
     unawaited(Wakelock.disable());
     if (_disc.missingBytes > 0) {
       sourceWarning.value = '已播完当前可读取部分；镜像末尾缺失，播放已停止。';
@@ -912,8 +984,40 @@ class VideoPlayerController extends SuperController {
       return;
     }
     currentPos.value = Duration.zero;
+    if (sample) {
+      // Save the zero position immediately. Only playback needs the foreground.
+      _pendingSampleCompletion = _saveProgress().then((_) => sourceGeneration);
+      await _consumeSampleCompletion();
+      return;
+    }
+    final generation = _generation;
     await _saveProgress();
-    if (_cancelled(generation) || player.state != FijkState.completed) return;
+    if (player.state != FijkState.completed) return;
+    await _advanceAfterCompletion(generation);
+  }
+
+  Future<void> _consumeSampleCompletion() async {
+    final pending = _pendingSampleCompletion;
+    if (pending == null || _background || _pipBusy) return;
+    final sourceGeneration = await pending;
+    if (pending != _pendingSampleCompletion || _background || _pipBusy) return;
+    _pendingSampleCompletion = null;
+    if (isClosed || sourceGeneration != _sourceGeneration || !_completed) {
+      return;
+    }
+    try {
+      await _advanceAfterCompletion(_generation);
+    } catch (error) {
+      if (isClosed || sourceGeneration != _sourceGeneration) return;
+      DiagnosticLog.instance.record('video.pip_completion_failed',
+          {'failure': classifyFailure(error).name});
+      SmartDialog.showToast(
+          PictureInPictureSession.reasonText('PIP_RESTORE_FAILED'));
+    }
+  }
+
+  Future<void> _advanceAfterCompletion(int generation) async {
+    if (_cancelled(generation) || _changingPlaylist || _changingDecoder) return;
     if (playMode.val == PlayMode.SINGLE_LOOP) {
       await player.seekTo(0);
       if (!_cancelled(generation)) await player.start();
@@ -987,7 +1091,7 @@ class VideoPlayerController extends SuperController {
   // swipe and notification button must not advance the same clip twice.
   Future<bool> _switch(int index,
       {int? direction, bool automatic = false, bool retry = false}) async {
-    if (pictureInPicture.nativeOwnsPlayback ||
+    if (_pipBusy ||
         _changingPlaylist ||
         _changingDecoder ||
         _cancelled(_generation) ||
@@ -1156,7 +1260,7 @@ class VideoPlayerController extends SuperController {
   bool _selectingTrack = false;
   Future<bool> _selectNativeTrack(
       String value, int type, int generation, PlaybackAttempt? attempt) async {
-    if (_selectingTrack) return false;
+    if (_pipBusy || _selectingTrack) return false;
     bool current() =>
         !isClosed &&
         !_background &&
@@ -1214,6 +1318,7 @@ class VideoPlayerController extends SuperController {
 
   /// 切换音轨
   Future<void> changeAudioTrack({String? value}) async {
+    if (_pipBusy) return;
     final generation = _sourceGeneration;
     final attempt = _attempt;
     if (value == null) {
@@ -1458,6 +1563,7 @@ class VideoPlayerController extends SuperController {
     if (pending != null) {
       unawaited(_resumePendingPipRestore(pending));
     }
+    unawaited(_consumeSampleCompletion());
   }
 
   @override
@@ -1477,6 +1583,7 @@ class VideoPlayerController extends SuperController {
     final waiter = _pipRestoreWaiter;
     if (waiter != null && !waiter.isCompleted) waiter.complete();
     _pendingPipRestore = null;
+    _pendingSampleCompletion = null;
     ++_sourceGeneration;
     _runtime.playback(_candidateAttempt, RuntimeEvent.playback_cancelled);
     _runtime.playback(_attempt, RuntimeEvent.playback_cancelled);

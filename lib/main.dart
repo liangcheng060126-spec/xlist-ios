@@ -21,6 +21,10 @@ import 'package:xlist/services/diagnostic_log.dart';
 void main() {
   runZonedGuarded(() async {
     WidgetsFlutterBinding.ensureInitialized();
+    if (Platform.isIOS) {
+      PaintingBinding.instance.imageCache.maximumSize = 200;
+      PaintingBinding.instance.imageCache.maximumSizeBytes = 64 * 1024 * 1024;
+    }
     final log = DiagnosticLog.instance;
     await log.init();
     if (log.directoryPath.isNotEmpty) {

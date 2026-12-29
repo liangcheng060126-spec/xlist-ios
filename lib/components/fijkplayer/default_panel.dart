@@ -7,7 +7,6 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:fijkplayer/fijkplayer.dart';
-import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:subtitle_wrapper_package/subtitle_wrapper_package.dart';
 
 import 'package:xlist/common/index.dart';
@@ -20,7 +19,7 @@ import 'package:xlist/components/fijkplayer/slider.dart';
 import 'package:xlist/components/fijkplayer/error_state.dart';
 
 double speed = 1.0;
-const double barHeight = 50.0;
+const double barHeight = 64.0;
 
 class FijkDefaultPanel extends StatefulWidget {
   final FijkPlayer player;
@@ -596,8 +595,8 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
     _duration = player.value.duration;
     _currentPos = player.currentPos;
     _bufferPos = player.bufferPos;
-    _prepared = player.state.index >= FijkState.prepared.index;
-    _playing = player.state == FijkState.started;
+    _prepared = player.value.prepared;
+    _playing = player.value.state == FijkState.started;
     _exception = player.value.exception.message;
     _buffering = player.isBuffering;
 
@@ -646,16 +645,14 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
     player.addListener(_playerValueChanged);
 
     _currentPosSubs = player.onCurrentPosUpdate.listen((v) {
+      if (!mounted) return;
       setState(() {
         _currentPos = v;
-        // 后加入，处理fijkplay reset后状态对不上的bug，
-        _playing = true;
-        _prepared = true;
-        _buffering = false;
       });
     });
 
     _bufferPosSubs = player.onBufferPosUpdate.listen((v) {
+      if (!mounted) return;
       setState(() {
         _bufferPos = v;
       });
@@ -678,6 +675,7 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
   }
 
   void _playerValueChanged() async {
+    if (!mounted) return;
     FijkValue value = player.value;
     if (value.duration != _duration) {
       setState(() {
@@ -905,298 +903,125 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
     });
   }
 
-  // 底部控制栏 - 播放按钮
-  Widget _buildPlayStateBtn(IconData iconData, Function cb) {
-    return Ink(
-      child: InkWell(
-        onTap: () => cb(),
-        child: Container(
-          height: 30,
-          child: Padding(
-            padding: EdgeInsets.only(left: 5, right: 5),
-            child: Icon(
-              iconData,
-              color: Colors.white,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget _buildPlayStateBtn(IconData iconData, Function cb) => SizedBox.square(
+      dimension: 48,
+      child: IconButton(
+          iconSize: 30,
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+          color: Colors.white,
+          onPressed: () => cb(),
+          icon: Icon(iconData)));
 
-  // 控制器ui 底部
+  Widget _labelButton(String label, VoidCallback onTap, {double width = 56}) =>
+      TextButton(
+          style: TextButton.styleFrom(
+              foregroundColor: Colors.white,
+              minimumSize: Size(width, 48),
+              padding: const EdgeInsets.symmetric(horizontal: 8)),
+          onPressed: onTap,
+          child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis));
+
   Widget _buildBottomBar(BuildContext context) {
-    // 计算进度时间
-    double duration = _duration.inMilliseconds.toDouble();
-    double currentValue = _seekPos > 0
-        ? _seekPos
-        : (_isHorizontalMove
-            ? _dargPos.inMilliseconds.toDouble()
-            : _currentPos.inMilliseconds.toDouble());
-    currentValue = min(currentValue, duration);
-    currentValue = max(currentValue, 0);
-
-    // 计算缓存进度
-    double cacheValue = _bufferPos.inMilliseconds.toDouble();
-    cacheValue = min(cacheValue, duration);
-    cacheValue = max(cacheValue, 0);
-
-    // 计算底部吸底进度
-    double curConWidth = MediaQuery.of(context).size.width;
-    if (CommonUtils.isPad &&
-        MediaQuery.of(context).orientation == Orientation.landscape) {
-      curConWidth = 780.w;
-    }
-
-    double curTimePro = (currentValue / duration) * 100;
-    double curBottomProW = (curConWidth / 100) * curTimePro;
-
-    return Container(
-      height: barHeight,
-      child: Stack(
-        children: [
-          // 底部UI控制器
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: 0,
-            child: AnimatedOpacity(
-              opacity: _hideStuff ? 0.0 : 0.8,
-              duration: Duration(milliseconds: 400),
-              child: Container(
-                height: barHeight,
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomLeft,
-                    colors: [
-                      Color.fromRGBO(0, 0, 0, 0),
-                      Color.fromRGBO(0, 0, 0, 0.4),
-                    ],
-                  ),
-                ),
-                child: Row(
-                  children: <Widget>[
-                    SizedBox(width: 7),
-                    // 按钮 - 播放/暂停
-                    _buildPlayStateBtn(
+    final duration = max(0.0, _duration.inMilliseconds.toDouble());
+    final currentValue = (_seekPos >= 0
+            ? _seekPos
+            : _isHorizontalMove
+                ? _dargPos.inMilliseconds.toDouble()
+                : _currentPos.inMilliseconds.toDouble())
+        .clamp(0.0, duration);
+    final cacheValue =
+        _bufferPos.inMilliseconds.toDouble().clamp(0.0, duration);
+    return LayoutBuilder(builder: (context, constraints) {
+      if (_hideStuff) {
+        return SizedBox(
+            height: 2,
+            child: Align(
+                alignment: Alignment.centerLeft,
+                child: Container(
+                    height: 2,
+                    color: Get.theme.primaryColor,
+                    width: !player.value.fullScreen && duration > 0
+                        ? constraints.maxWidth *
+                            (currentValue / duration).clamp(0.0, 1.0)
+                        : 0)));
+      }
+      final extras = <Widget>[
+        if (player.value.fullScreen && widget.showSubtitleDrawerBtn)
+          _labelButton('fijkplayer_subtitle'.tr,
+              () => widget.changeSubtitleDrawerState(true)),
+        if (player.value.fullScreen && widget.showAudioDrawerBtn)
+          _labelButton('fijkplayer_audio_track'.tr,
+              () => widget.changeAudioDrawerState(true)),
+        if (player.value.fullScreen && widget.showNextEpisodeBtn)
+          _labelButton('fijkplayer_next'.tr, () async {
+            if (await widget.onSwitchVideo?.call(1) != true)
+              _hint('已到列表末尾，或正在切换');
+          }),
+        if (player.value.fullScreen)
+          _labelButton(
+              '$_speed X', () => setState(() => _hideSpeedStu = !_hideSpeedStu),
+              width: 64),
+      ];
+      return SafeArea(
+          top: false,
+          child: DecoratedBox(
+              decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Colors.transparent, Colors.black54])),
+              child: VideoPanelControls(
+                  play: _buildPlayStateBtn(
                       _playing
                           ? CupertinoIcons.pause_fill
                           : CupertinoIcons.play_fill,
-                      _playOrPause,
-                    ),
-                    // 已播放时间
-                    Padding(
-                      padding: EdgeInsets.only(right: 5.0, left: 5),
-                      child: Text(
-                        '${FijkHelper.formatDuration(_currentPos)}',
-                        style: TextStyle(
-                          fontSize: 14.0,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ),
-                    // 播放进度 if 没有开始播放 占满，空ui， else fijkSlider widget
-                    _duration.inMilliseconds == 0
-                        ? Expanded(
-                            child: Padding(
-                              padding: EdgeInsets.only(right: 5, left: 5),
-                              child: NewFijkSlider(
-                                colors: NewFijkSliderColors(
-                                  cursorColor: Get.theme.primaryColor,
-                                  playedColor: Get.theme.primaryColor,
-                                ),
-                                onChangeEnd: (double value) {},
-                                value: 0,
-                                onChanged: (double value) {},
-                              ),
-                            ),
-                          )
-                        : Expanded(
-                            child: Padding(
-                              padding: EdgeInsets.only(right: 5, left: 5),
-                              child: NewFijkSlider(
-                                colors: NewFijkSliderColors(
-                                  cursorColor: Get.theme.primaryColor,
-                                  playedColor: Get.theme.primaryColor,
-                                ),
-                                value: currentValue,
-                                cacheValue: cacheValue,
-                                min: 0.0,
-                                max: duration,
-                                onChanged: (v) {
-                                  _startHideTimer();
-                                  setState(() {
-                                    _seekPos = v;
-                                  });
-                                },
-                                onChangeEnd: (v) {
-                                  setState(() {
-                                    player.seekTo(v.toInt());
-                                    print("seek to $v");
-                                    _currentPos = Duration(
-                                        milliseconds: _seekPos.toInt());
-                                    _seekPos = -1;
-                                  });
-                                },
-                              ),
-                            ),
-                          ),
-                    // 总播放时间
-                    _duration.inMilliseconds == 0
-                        ? Container(
-                            child: const Text(
-                              "00:00",
-                              style: TextStyle(color: Colors.white),
-                            ),
-                          )
-                        : Padding(
-                            padding: EdgeInsets.only(right: 5.0, left: 5),
-                            child: Text(
-                              '${FijkHelper.formatDuration(_duration)}',
-                              style: TextStyle(
-                                fontSize: 14.0,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ),
-                    // 切换字幕按钮
-                    widget.player.value.fullScreen &&
-                            widget.showSubtitleDrawerBtn
-                        ? Ink(
-                            padding: EdgeInsets.all(5),
-                            child: InkWell(
-                              onTap: () {
-                                widget.changeSubtitleDrawerState(true);
-                              },
-                              child: Container(
-                                alignment: Alignment.center,
-                                width: 40,
-                                height: 30,
-                                child: Text(
-                                  'fijkplayer_subtitle'.tr,
-                                  style: TextStyle(color: Colors.white),
-                                ),
-                              ),
-                            ),
-                          )
-                        : Container(),
-                    // 切换音轨按钮
-                    widget.player.value.fullScreen && widget.showAudioDrawerBtn
-                        ? Ink(
-                            padding: EdgeInsets.all(5),
-                            child: InkWell(
-                              onTap: () {
-                                widget.changeAudioDrawerState(true);
-                              },
-                              child: Container(
-                                alignment: Alignment.center,
-                                width: 40,
-                                height: 30,
-                                child: Text(
-                                  'fijkplayer_audio_track'.tr,
-                                  style: TextStyle(color: Colors.white),
-                                ),
-                              ),
-                            ),
-                          )
-                        : Container(),
-                    // 下一集
-                    widget.showNextEpisodeBtn && widget.player.value.fullScreen
-                        ? Ink(
-                            padding: EdgeInsets.all(5),
-                            child: InkWell(
-                              onTap: () async {
-                                if (await widget.onSwitchVideo?.call(1) != true) {
-                                  _hint('已到列表末尾，或正在切换');
-                                }
-                              },
-                              child: Container(
-                                alignment: Alignment.center,
-                                width: 45,
-                                height: 30,
-                                child: Text(
-                                  'fijkplayer_next'.tr,
-                                  style: TextStyle(color: Colors.white),
-                                ),
-                              ),
-                            ),
-                          )
-                        : Container(),
-                    // 倍数按钮
-                    widget.player.value.fullScreen
-                        ? Ink(
-                            padding: EdgeInsets.all(5),
-                            child: InkWell(
-                              onTap: () {
-                                setState(() {
-                                  _hideSpeedStu = !_hideSpeedStu;
-                                });
-                              },
-                              child: Container(
-                                alignment: Alignment.center,
-                                width: 40,
-                                height: 30,
-                                child: Text(
-                                  _speed.toString() + " X",
-                                  style: TextStyle(color: Colors.white),
-                                ),
-                              ),
-                            ),
-                          )
-                        : Container(),
-                    // 按钮 - 全屏/退出全屏
-                    _buildPlayStateBtn(
-                      widget.player.value.fullScreen
+                      _playOrPause),
+                  fullscreen: _buildPlayStateBtn(
+                      player.value.fullScreen
                           ? Icons.fullscreen_exit
-                          : Icons.fullscreen,
-                      () {
-                        if (widget.player.value.fullScreen) {
-                          player.exitFullScreen();
-                        } else {
-                          player.enterFullScreen();
-                          widget.changeSubtitleDrawerState(false);
-                          widget.changeAudioDrawerState(false);
-                          widget.changePlaylistDrawerState(false);
-                        }
+                          : Icons.fullscreen, () {
+                    if (player.value.fullScreen) {
+                      player.exitFullScreen();
+                    } else {
+                      player.enterFullScreen();
+                      widget.changeSubtitleDrawerState(false);
+                      widget.changeAudioDrawerState(false);
+                      widget.changePlaylistDrawerState(false);
+                    }
+                  }),
+                  current: FijkHelper.formatDuration(_currentPos),
+                  total: FijkHelper.formatDuration(_duration),
+                  extras: extras,
+                  slider: NewFijkSlider(
+                      value: currentValue,
+                      cacheValue: cacheValue,
+                      max: duration,
+                      colors: NewFijkSliderColors(
+                          cursorColor: Get.theme.primaryColor,
+                          playedColor: Get.theme.primaryColor),
+                      onChanged: (value) {
+                        _startHideTimer();
+                        setState(() => _seekPos = value);
                       },
-                    ),
-                    SizedBox(width: 7),
-                    //
-                  ],
-                ),
-              ),
-            ),
-          ),
-          // 隐藏进度条，ui隐藏时出现
-          Positioned(
-            bottom: 0,
-            left: 0,
-            right: 0,
-            child: _hideStuff &&
-                    _duration.inMilliseconds != 0 &&
-                    !player.value.fullScreen
-                ? Container(
-                    alignment: Alignment.bottomLeft,
-                    height: 1.5,
-                    color: Colors.transparent,
-                    child: Container(
-                      color: Get.theme.primaryColor,
-                      width: curBottomProW is double ? curBottomProW : 0,
-                      height: 1.5,
-                    ),
-                  )
-                : Container(),
-          )
-        ],
-      ),
-    );
+                      onChangeCancel: () => setState(() => _seekPos = -1),
+                      onChangeEnd: (value) {
+                        if (duration <= 0) return;
+                        player.seekTo(value.toInt());
+                        setState(() {
+                          _currentPos = Duration(milliseconds: value.toInt());
+                          _seekPos = -1;
+                        });
+                      }))));
+    });
   }
 
   // 返回按钮
   Widget _buildTopBackBtn() {
     return IconButton(
       icon: Icon(CupertinoIcons.chevron_back),
+      iconSize: 28,
+      constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
       padding: EdgeInsets.only(
         left: 10.0,
         right: 10.0,
@@ -1213,51 +1038,56 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
     return AnimatedOpacity(
       opacity: _hideStuff ? 0.0 : 0.8,
       duration: Duration(milliseconds: 400),
-      child: Container(
-        height: barHeight,
-        alignment: Alignment.bottomLeft,
-        decoration: BoxDecoration(
-          gradient: const LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomLeft,
-            colors: [
-              Color.fromRGBO(0, 0, 0, 0.5),
-              Color.fromRGBO(0, 0, 0, 0),
-            ],
-          ),
-        ),
-        child: Container(
-          height: barHeight,
-          child: Row(
-            children: <Widget>[
-              _buildTopBackBtn(),
-              Expanded(
-                child: Container(
-                  child: Text(
-                    widget.playerTitle,
-                    overflow: TextOverflow.ellipsis,
-                    maxLines: 1,
-                    textAlign: TextAlign.left,
-                    style: TextStyle(color: Colors.white),
-                  ),
-                ),
+      child: SafeArea(
+          bottom: false,
+          child: Container(
+            height: barHeight,
+            alignment: Alignment.bottomLeft,
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomLeft,
+                colors: [
+                  Color.fromRGBO(0, 0, 0, 0.5),
+                  Color.fromRGBO(0, 0, 0, 0),
+                ],
               ),
-              if (widget.onEnterPip != null)
-                IconButton(
-                  tooltip: '小窗播放',
-                  color: Colors.white,
-                  icon: const Icon(Icons.picture_in_picture_alt_rounded),
-                  onPressed: () {
-                    final render = context.findRenderObject();
-                    widget.onEnterPip!(render is RenderBox && render.hasSize
-                        ? render.localToGlobal(Offset.zero) & render.size
-                        : null);
-                  },
-                ),
-            ],
-          ),
-        ),
-      ),
+            ),
+            child: Container(
+              height: barHeight,
+              child: Row(
+                children: <Widget>[
+                  _buildTopBackBtn(),
+                  Expanded(
+                    child: Container(
+                      child: Text(
+                        widget.playerTitle,
+                        overflow: TextOverflow.ellipsis,
+                        maxLines: 1,
+                        textAlign: TextAlign.left,
+                        style: TextStyle(color: Colors.white),
+                      ),
+                    ),
+                  ),
+                  if (widget.onEnterPip != null)
+                    IconButton(
+                      tooltip: '小窗播放',
+                      iconSize: 28,
+                      constraints:
+                          const BoxConstraints(minWidth: 48, minHeight: 48),
+                      color: Colors.white,
+                      icon: const Icon(Icons.picture_in_picture_alt_rounded),
+                      onPressed: () {
+                        final render = context.findRenderObject();
+                        widget.onEnterPip!(render is RenderBox && render.hasSize
+                            ? render.localToGlobal(Offset.zero) & render.size
+                            : null);
+                      },
+                    ),
+                ],
+              ),
+            ),
+          )),
     );
   }
 
@@ -1275,8 +1105,8 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
                 duration: Duration(milliseconds: 400),
                 child: GestureDetector(
                   child: Container(
-                    height: 50.0,
-                    width: 50.0,
+                    height: 72.0,
+                    width: 72.0,
                     alignment: Alignment.center,
                     decoration: BoxDecoration(
                       color: Colors.grey[800]?.withOpacity(0.6),
@@ -1287,7 +1117,7 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
                           ? CupertinoIcons.pause_fill
                           : CupertinoIcons.play_fill,
                       color: Colors.white,
-                      size: 30.0,
+                      size: 40.0,
                     ),
                   ),
                   onTap: _playOrPause,
@@ -1399,8 +1229,7 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
             },
             child: Container(
               alignment: Alignment.center,
-              width: 50,
-              height: 30,
+              constraints: const BoxConstraints(minWidth: 88, minHeight: 48),
               child: Text(
                 mapKey + " X",
                 style: TextStyle(
@@ -1525,14 +1354,20 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
                       // 倍数选择
                       Positioned(
                         right: 35,
+                        top: 0,
                         bottom: 0,
                         child: !_hideSpeedStu
                             ? Container(
                                 child: Padding(
                                   padding: EdgeInsets.all(10),
-                                  child: Column(
-                                    children: _buildSpeedListWidget(),
-                                  ),
+                                  child: ConstrainedBox(
+                                      constraints:
+                                          const BoxConstraints(minWidth: 88),
+                                      child: SingleChildScrollView(
+                                          child: Column(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children:
+                                                  _buildSpeedListWidget()))),
                                 ),
                                 decoration: BoxDecoration(
                                   color: Colors.black45,
@@ -1556,4 +1391,95 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
   Widget build(BuildContext context) {
     return _buildGestureDetector();
   }
+}
+
+/// Uses the actual panel width, including a player's split-view constraints.
+/// Extra actions scroll horizontally on compact screens instead of overflowing.
+class VideoPanelControls extends StatelessWidget {
+  const VideoPanelControls(
+      {super.key,
+      required this.play,
+      required this.fullscreen,
+      required this.slider,
+      required this.current,
+      required this.total,
+      this.extras = const []});
+  final Widget play, fullscreen, slider;
+  final String current, total;
+  final List<Widget> extras;
+  @override
+  Widget build(BuildContext context) =>
+      LayoutBuilder(builder: (context, constraints) {
+        const timeStyle = TextStyle(fontSize: 14, color: Colors.white);
+        final scaler = MediaQuery.textScalerOf(context);
+        double timeWidth(String label) {
+          final painter = TextPainter(
+              text: TextSpan(
+                  text: label,
+                  style: DefaultTextStyle.of(context).style.merge(timeStyle)),
+              textDirection: Directionality.of(context),
+              textScaler: scaler,
+              maxLines: 1)
+            ..layout();
+          final width = min(96.0, painter.width);
+          painter.dispose();
+          return width;
+        }
+
+        final labelsWidth = timeWidth(current) + timeWidth(total);
+        // The slider itself reserves 12 points on either side of its track.
+        const minimumSliderWidth = 144.0;
+        final remaining =
+            constraints.maxWidth - 96 - labelsWidth - extras.length * 96;
+        final compact = remaining < minimumSliderWidth ||
+            (extras.isNotEmpty &&
+                (constraints.maxWidth < 720 || scaler.scale(14) > 20));
+        Widget time(String label) => ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 96),
+            child: Text(label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: timeStyle));
+        final progress = Row(
+            children: [time(current), Expanded(child: slider), time(total)]);
+        if (compact) {
+          return Column(mainAxisSize: MainAxisSize.min, children: [
+            if (constraints.maxWidth - 16 - labelsWidth < minimumSliderWidth)
+              Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    slider,
+                    Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [time(current), time(total)])
+                  ]))
+            else
+              SizedBox(
+                  height: 48,
+                  child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: progress)),
+            SizedBox(
+                height: 64,
+                child: Row(children: [
+                  play,
+                  Expanded(
+                      child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: extras))),
+                  fullscreen
+                ])),
+          ]);
+        }
+        return SizedBox(
+            height: 64,
+            child: Row(children: [
+              play,
+              Expanded(child: progress),
+              ...extras,
+              fullscreen
+            ]));
+      });
 }

@@ -27,6 +27,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@class FijkPipSubscription;
+@protocol FijkPipFrameConsumer;
+
 @interface FijkPlayer : NSObject <FlutterStreamHandler, IJKMPEventHandler,
                                   FlutterTexture, IJKCVPBViewProtocol>
 
@@ -35,6 +38,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithRegistrar:(id<FlutterPluginRegistrar>)registrar;
 
 - (instancetype)initJustTexture;
+
+- (nullable FijkPipSubscription *)subscribePip:(id<FijkPipFrameConsumer>)consumer;
 
 - (void)shutdown;
 

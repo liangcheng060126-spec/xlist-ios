@@ -2,6 +2,7 @@ import 'package:xlist/common/platform_capabilities.dart';
 import 'runtime_diagnostics.dart';
 import 'package:xlist/common/capability_channel.dart';
 import 'dart:convert';
+import 'package:image_gallery_saver/image_gallery_saver.dart';
 import 'dart:typed_data';
 import 'package:collection/collection.dart' show compareNatural;
 import 'package:flutter/services.dart';
@@ -214,6 +215,43 @@ class LocalFilesApi {
   Future<void> releaseMedia(String token) =>
       _ios<void>('releaseMedia', {'accessToken': token});
 
+  Future<void> saveImage(LocalEntry entry,
+      {Future<dynamic> Function(String)? saveFile}) async {
+    LocalMediaLease? lease;
+    try {
+      String path;
+      if (ios) {
+        lease = await acquireMedia(entry.uri);
+        final uri = Uri.parse(lease.url);
+        if (uri.scheme != 'file') throw StateError('Invalid media lease');
+        path = uri.toFilePath(windows: false);
+      } else {
+        final uri = Uri.parse(entry.uri);
+        if (uri.scheme != 'file') throw UnsupportedError('File path required');
+        path = uri.toFilePath();
+      }
+      final result = saveFile != null
+          ? await saveFile(path)
+          : ios
+              ? await _ios<Map>('saveImageFile',
+                  {'url': lease!.url, 'accessToken': lease.token})
+              : await ImageGallerySaver.saveFile(path);
+      if (result is! Map || result['isSuccess'] != true)
+        throw StateError('Save failed');
+      RuntimeDiagnostics.instance
+          .record(RuntimeEvent.image_save, {'status': 'success'});
+    } catch (error) {
+      RuntimeDiagnostics.instance.failure(RuntimeEvent.image_save, error);
+      rethrow;
+    } finally {
+      await lease?.release();
+    }
+  }
+
+  Future<dynamic> saveManagedImage(String path) => ios
+      ? _ios<Map>('saveImageFile', {'url': Uri.file(path).toString()})
+      : ImageGallerySaver.saveFile(path);
+
   Future<void> open(LocalEntry entry) =>
       channel.invokeMethod<void>('open', {'uri': entry.uri});
   Future<Uint8List> image(LocalEntry entry,
@@ -292,8 +330,8 @@ class LocalBatchResult {
         failed.add(entry);
       }
     }
-    return LocalBatchResult(List.unmodifiable(succeeded),
-        List.unmodifiable(failed),
+    return LocalBatchResult(
+        List.unmodifiable(succeeded), List.unmodifiable(failed),
         partial: List.unmodifiable(partial));
   }
 }

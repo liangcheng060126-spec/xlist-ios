@@ -68,12 +68,17 @@ class FijkLogLevel {
 /// [FijkLog.w(msg)], and [FijkLog.e(msg)] methods to write logs.
 /// You can then view the logs in console/logcat.
 ///
-/// The order in terms of verbosity, from least to most is ERROR, WARN, INFO, DEBUG, VERBOSE.
-/// Verbose should always be skipped in an application except during development.
-/// Debug logs are compiled in but stripped at runtime.
-/// Error, warning and info logs are always kept.
+/// Only fixed error events are emitted. Native and Dart logs are capped at
+/// Error because player options, plugin events and errors can contain credentials.
 class FijkLog {
-  static FijkLogLevel _level = FijkLogLevel.Info;
+  static FijkLogLevel _level = FijkLogLevel.Error;
+  static const _events = {
+    'failed to create native player',
+    'failed to set surface',
+    'invalid option',
+    'invalid source',
+    'playback failed',
+  };
 
   /// Make constructor private
   const FijkLog._();
@@ -83,21 +88,20 @@ class FijkLog {
   /// Call this method on Android platform will load natvie shared libraries.
   /// If you care about app boot performance,
   /// you should call this method as late as possiable. Call this method before the first time you consturctor new [FijkPlayer]
-  static setLevel(final FijkLogLevel level) {
-    assert(level != null);
-    _level = level;
-    log(FijkLogLevel.Silent, "set log level $level", "fijk");
-    FijkPlugin._setLogLevel(level.level).then((_) {
-      log(FijkLogLevel.Silent, "native log level ${level.level}", "fijk");
-    });
+  static Future<void> setLevel(FijkLogLevel level) {
+    _level =
+        level.level < FijkLogLevel.Error.level ? FijkLogLevel.Error : level;
+    return applyNativeLevel();
   }
 
-  /// log [msg] with [level] and [tag] to console
+  static Future<void> applyNativeLevel() =>
+      FijkPlugin._setLogLevel(_level.level);
+
+  /// Caller-supplied tags and arbitrary messages never reach the console.
   static log(FijkLogLevel level, String msg, String tag) {
-    if (level.level >= _level.level) {
-      DateTime now = DateTime.now();
-      print("[${level.name}] ${now.toLocal()} [$tag] $msg");
-    }
+    if (level.level < _level.level || level == FijkLogLevel.Silent) return;
+    final event = _events.contains(msg) ? msg : 'player error';
+    print("[${level.name}] [fijk] $event");
   }
 
   /// log [msg] with [FijkLogLevel.Verbose] level

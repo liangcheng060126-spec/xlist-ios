@@ -1,6 +1,6 @@
 # Xlist Android→iOS 映射与渐进适配大纲
 
-更新：2026-12-29。Revision 2 已在工作区实现，Swift 尚未通过 Xcode 编译与真机验收。本文区分已实施的 Stage 0 基础设施与尚待云构建、真机验收的原生能力。Android 现有行为及回归测试是适配基线，不能以适配为由删除测试或跳过守卫。
+更新：2026-12-29。Revision 3 已在工作区实现，Swift 尚未通过 Xcode 编译与真机验收。本文区分已实施的 Stage 0 基础设施与尚待云构建、真机验收的原生能力。Android 现有行为及回归测试是适配基线，不能以适配为由删除测试或跳过守卫。
 
 ## 架构契约
 
@@ -10,16 +10,16 @@
 
 ### 能力映射表
 
-根目录 YAML 的 `schema_version: 1` 与 `revision: 2` 是当前契约；28 行能力逐项登记 Android/iOS 策略、Stage、通道归属、实现、降级、验证和运行期信号。每行采用标准 YAML 支持的内联 JSON mapping，便于无额外 Python 依赖校验。Dart 常量矩阵必须逐项一致；增加能力或通道必须同时修改映射、实现、验证脚本和测试。`shared` 为共享实现，`native` 为插件/宿主实现，`fallback` 为显式降级，`disabled` 为暂不开放。
+根目录 YAML 的 `schema_version: 1` 与 `revision: 3` 是当前契约；28 行能力逐项登记 Android/iOS 策略、Stage、通道归属、实现、降级、验证和运行期信号。每行采用标准 YAML 支持的内联 JSON mapping，便于无额外 Python 依赖校验。Dart 常量矩阵必须逐项一致；增加能力或通道必须同时修改映射、实现、验证脚本和测试。`shared` 为共享实现，`native` 为插件/宿主实现，`fallback` 为显式降级，`disabled` 为暂不开放。
 
-| 应用通道 | 能力 | iOS Revision 2 策略 |
+| 应用通道 | 能力 | iOS Revision 3 策略 |
 | --- | --- | --- |
 | `io.xlist/cache_storage` | cacheStorage | disabled：应用沙盒缓存 |
-| `io.xlist/video_thumbnail` | videoThumbnails | native：AVAssetImageGenerator，服务器图优先、失败回退图标 |
+| `io.xlist/video_thumbnail` | videoThumbnails | native：服务器图 → 沙盒/NAS 缓存 → AVAssetImageGenerator；已浏览图片由 ImageIO 生成小 JPEG，失败回退图标；NAS 仅私网 Local 挂载，真实解码校验且可取消 |
 | `io.xlist/reader_display` | readerDisplay | fallback：Flutter 阅读布局 |
 | `io.xlist/proxy` / `io.xlist/proxy_events` | proxy | disabled：直接连接 |
 | `io.xlist/disc_media` | discMedia | disabled：普通媒体可用，拒绝 ISO |
-| `io.xlist/picture_in_picture` | pictureInPicture | native：可见 AVPlayerLayer + 系统 PiP，不支持则恢复 Fijk |
+| `io.xlist/picture_in_picture` | pictureInPicture | native：iOS 15+ 通用 SampleBuffer PiP，共享 Fijk 解码与播放状态；iOS 12–14 或帧桥不可用时按媒体支持性降级 AVPlayerLayer / 普通播放，交接失败恢复 Fijk |
 | `io.xlist/local_files` | localFiles | native：两个沙盒子目录、选择器授权目录与只读检查器 |
 | `io.xlist/diagnostics` | processDiagnostics | fallback：共享运行期摘要 |
 | `io.xlist/lan_share` | lanShare | disabled：系统分享 |
@@ -121,3 +121,12 @@ PiP 交接经过 preparing / starting / active / restoring；AVPlayer 的可见�
 - 检查器：UTF-8 截断/BOM/Latin1、超大文本/Hex 分页、XML/binary Plist/深层/大 Data 截断、SQLite 表名引号/分页/大单元格/损坏库/WAL/执行超时，均无编辑和原始 SQL 入口。
 
 本机静态检查不能证明 Swift 能编译或原生交互正确；上述项目必须在云端 Xcode 构建和 iPhone/iPad 真机分别记录结果。
+
+## Revision 3 原生增强与低存储优化
+
+28 项能力与 11 个唯一通道不变，契约升级至 `revision: 3`；不改 `pubspec.lock`、`ios/Podfile`、`ios/Podfile.lock`。
+
+- **通用多格式与在线挂载地址系统小窗（iOS 15+ SampleBuffer + iOS 12–14 AVPlayerLayer 双引擎）**：本地 `packages/fijkplayer`（`FijkPlugin.h/.m`、`FijkPlayer.h/.m`）提供线程安全单槽位 `CVPixelBuffer` 订阅、暂停快照、旋转角与直接播放/暂停/seek 控制；`PictureInPictureBridge.swift` 在 iOS 15+ 优先走 `AVSampleBufferDisplayLayer` + `AVPictureInPictureController.ContentSource`（iOS 17+ 优先 `sampleBufferRenderer`），直接复用 `fijkplayer` 正在播放的解码器、音频与在线挂载鉴权/重定向连接，覆盖 MKV/AVI/FLV/WebM/TS 及 OpenList/WebDAV/网盘流；帧桥接不可用时完整清理后最多回退一次到 `AVPlayerLayer`。SampleBuffer 路径下不暂停 Fijk、`nativeOwnsPlayback == false`、`keepPlaying == true`。
+- **图片浏览长按快捷分享**：连续条漫与单页模式均稳定触发长按菜单；远程图片提供「快捷分享 / 保存到相册 / 复制链接」，优先复用磁盘缓存原图并自动清理临时文件，iPad 在下载完成后重算 `sharePositionOrigin`，上下文变化或越界时退回当前可见区域中点的 1×1pt 锚点；iOS 本地图片提供「快捷分享 / 保存到相册 / 使用其他应用打开」，原生保存与分享严格持有并在 `finally` 释放 security-scoped lease；Android 本地图片长按保持原 URI 的系统打开流程。
+- **NAS 缩略图写回与手机轻量化缓存**：iOS 开放局域网 `.xlist-thumbnails/` 读写开关（默认关闭，连接层解析结果必须全为私网地址，原文件与缩略图目录/读取条目的真实 provider 均须为 Local，关闭重定向；视频 `frame-v1` 与打开图片后按需生成的 `image-v1` 独立命名，最长边 480px JPEG ≤512 KiB，受限尺寸真实解码、原子重命名、损坏/目录失败退避，不触发 Android `cache_storage`）。清缓存推进 generation、取消在途 NAS 下载并等待旧发布退出；原图租约仅覆盖本地小 JPEG 生成，释放后串行裁剪，再由独立小图写回。iOS 本地缩略图缓存增加 **48 MiB / 300 文件** 串行磁盘 LRU 淘汰，iOS 全局图片内存预算收敛至 64 MiB / 200 项，阅读器收敛至 6 页 / 并发 2，设置页新增「清理手机缩略图与图片缓存」。
+- **视频播放器触控大按键**：按 Apple HIG（核心按钮 ≥48×48pt、居中大播放键 72×72pt、进度条 48pt 触控高度、可滚动倍速菜单、响应式 `LayoutBuilder` 布局）全面放大触控热区，覆盖 320～1024pt 宽度与文字放大零溢出。

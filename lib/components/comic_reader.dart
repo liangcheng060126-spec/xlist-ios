@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'dart:collection';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
@@ -16,11 +17,13 @@ class ComicPicture {
       required this.name,
       required this.load,
       this.retry,
-      this.onLongPress});
+      this.onLongPress,
+      this.onLoaded});
   final String id, name;
   final Future<ImageProvider> Function(int pixels) load;
   final Future<void> Function()? retry;
   final VoidCallback? onLongPress;
+  final VoidCallback? onLoaded;
 }
 
 /// One vertical strip of individual lazy images, rather than a giant bitmap.
@@ -151,8 +154,11 @@ class _ComicReaderState extends State<ComicReader> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) _display.refresh();
-    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
-      _scaleSave?.cancel();_flushScale();
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _scaleSave?.cancel();
+      _flushScale();
     }
   }
 
@@ -245,6 +251,7 @@ class _ComicReaderState extends State<ComicReader> with WidgetsBindingObserver {
           picture: picture,
           width: width,
           decodeScale: decodeScale,
+          active: picture.id == _active,
           queue: _queue,
           pages: _pages,
           initialAspect: _aspects[picture.id] ?? .7,
@@ -681,52 +688,61 @@ class _ComicGalleryState extends State<_ComicGallery>
   @override
   Widget build(BuildContext context) => Listener(
       onPointerDown: (_) => _zoomAnimation.stop(),
-      child: PhotoViewGallery.builder(
-          pageController: controller,
-          itemCount: widget.pictures.length,
-          onPageChanged: (index) {
-            _zoomAnimation.stop();
-            _current = index;
-            widget.onChanged(index);
-            final firstVisit = _visited.add(index);
-            if ((widget.fit != null &&
-                    _fitRequests[index] != widget.zoomRequest) ||
-                (firstVisit && widget.inheritZoom && widget.fit == null))
-              _apply(index);
-            _report();
+      child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onLongPress: () {
+            if (_current >= 0 && _current < widget.pictures.length) {
+              widget.pictures[_current].onLongPress?.call();
+            }
           },
-          builder: (_, index) {
-            final layout = _layout(index), photo = _photo(index);
-
-            return PhotoViewGalleryPageOptions.customChild(
-              controller: photo,
-              childSize: layout.content,
-              initialScale: photo.scale ?? 1,
-              minScale: layout.minimum,
-              maxScale: layout.maximum,
-              basePosition: Alignment.center,
-              onTapUp: (_, __, ___) => widget.onTap(),
-              onScaleEnd: (_, __, value) {
-                final fit = widget.fit;
-                if (fit != null &&
-                    ((value.scale ?? 1) - layout.fit(fit)).abs() > .01) {
-                  widget.onManualZoom();
-                }
+          child: PhotoViewGallery.builder(
+              pageController: controller,
+              itemCount: widget.pictures.length,
+              onPageChanged: (index) {
+                _zoomAnimation.stop();
+                _current = index;
+                widget.onChanged(index);
+                final firstVisit = _visited.add(index);
+                if ((widget.fit != null &&
+                        _fitRequests[index] != widget.zoomRequest) ||
+                    (firstVisit && widget.inheritZoom && widget.fit == null))
+                  _apply(index);
+                _report();
               },
-              child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onDoubleTapDown: (details) =>
-                      _tapPoints[index] = details.localPosition,
-                  onDoubleTap: () => _doubleTap(index,
-                      _tapPoints[index] ?? layout.content.center(Offset.zero)),
-                  child: SizedBox(
-                      width: layout.content.width,
-                      height: layout.content.height,
-                      child: widget.tile(widget.pictures[index],
-                          index == _current ? photo.scale ?? 1 : 1))),
-            );
-          },
-          backgroundDecoration: const BoxDecoration(color: Colors.black)));
+              builder: (_, index) {
+                final layout = _layout(index), photo = _photo(index);
+
+                return PhotoViewGalleryPageOptions.customChild(
+                  controller: photo,
+                  childSize: layout.content,
+                  initialScale: photo.scale ?? 1,
+                  minScale: layout.minimum,
+                  maxScale: layout.maximum,
+                  basePosition: Alignment.center,
+                  onTapUp: (_, __, ___) => widget.onTap(),
+                  onScaleEnd: (_, __, value) {
+                    final fit = widget.fit;
+                    if (fit != null &&
+                        ((value.scale ?? 1) - layout.fit(fit)).abs() > .01) {
+                      widget.onManualZoom();
+                    }
+                  },
+                  child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onDoubleTapDown: (details) =>
+                          _tapPoints[index] = details.localPosition,
+                      onDoubleTap: () => _doubleTap(
+                          index,
+                          _tapPoints[index] ??
+                              layout.content.center(Offset.zero)),
+                      child: SizedBox(
+                          width: layout.content.width,
+                          height: layout.content.height,
+                          child: widget.tile(widget.pictures[index],
+                              index == _current ? photo.scale ?? 1 : 1))),
+                );
+              },
+              backgroundDecoration: const BoxDecoration(color: Colors.black))));
 }
 
 class _ComicCancelled implements Exception {}
@@ -743,7 +759,9 @@ class _ComicPage {
 class _ComicPageCache {
   final _items = LinkedHashMap<String, _ComicPage>();
   int _bytes = 0;
-  static const _maxBytes = 48 * 1024 * 1024;
+  int get _maxBytes => defaultTargetPlatform == TargetPlatform.iOS
+      ? 24 * 1024 * 1024
+      : 48 * 1024 * 1024;
 
   _ComicPage? get(String id, int pixels) {
     final page = _items[id];
@@ -758,7 +776,9 @@ class _ComicPageCache {
     if (page.bytes > _maxBytes) return;
     _items[id] = page;
     _bytes += page.bytes;
-    while (_items.length > 8 || _bytes > _maxBytes) {
+    while (
+        _items.length > (defaultTargetPlatform == TargetPlatform.iOS ? 6 : 8) ||
+            _bytes > _maxBytes) {
       remove(_items.keys.first);
     }
   }
@@ -794,7 +814,9 @@ class _ComicQueue {
   }
 
   void _drain() {
-    while (!_closed && _running < 3 && _pending.isNotEmpty) {
+    while (!_closed &&
+        _running < (defaultTargetPlatform == TargetPlatform.iOS ? 2 : 3) &&
+        _pending.isNotEmpty) {
       final job = _pending.removeFirst();
       if (!job.active()) {
         job.done.completeError(_ComicCancelled());
@@ -824,6 +846,7 @@ class _ComicTile extends StatefulWidget {
       required this.picture,
       required this.width,
       this.decodeScale = 1,
+      required this.active,
       required this.queue,
       required this.pages,
       required this.initialAspect,
@@ -834,6 +857,7 @@ class _ComicTile extends StatefulWidget {
       required this.onTap});
   final ComicPicture picture;
   final double width, decodeScale;
+  final bool active;
   final _ComicQueue queue;
   final _ComicPageCache pages;
   final double initialAspect;
@@ -851,6 +875,16 @@ class _ComicTileState extends State<_ComicTile> {
   late double _aspect;
   bool _error = false;
   bool _ready = false;
+  bool _reportedLoaded = false;
+  void _notifyLoaded() {
+    if (!_ready || !widget.active || _reportedLoaded) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_ready || !widget.active || _reportedLoaded) return;
+      _reportedLoaded = true;
+      widget.picture.onLoaded?.call();
+    });
+  }
+
   int _generation = 0;
   int _decodePixels = 0;
   VoidCallback? _cancel;
@@ -872,12 +906,13 @@ class _ComicTileState extends State<_ComicTile> {
           widget.decodeScale *
           MediaQuery.devicePixelRatioOf(context))
       .round()
-      .clamp(64, 1536);
+      .clamp(64, defaultTargetPlatform == TargetPlatform.iOS ? 1024 : 1536);
 
   @override
   void didUpdateWidget(_ComicTile oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_ready && _wantedPixels > _decodePixels * 1.2) _load();
+    _notifyLoaded();
   }
 
   Future<void> _load() async {
@@ -898,6 +933,7 @@ class _ComicTileState extends State<_ComicTile> {
         if (mounted && generation == _generation) widget.onAspect(_aspect);
       });
       widget.onLayout();
+      _notifyLoaded();
       return;
     }
     setState(() {
@@ -915,7 +951,7 @@ class _ComicTileState extends State<_ComicTile> {
         final raw = await widget.picture.load(pixels);
         final provider = ResizeImage(raw,
             width: pixels,
-            height: 8192,
+            height: defaultTargetPlatform == TargetPlatform.iOS ? 6144 : 8192,
             policy: ResizeImagePolicy.fit,
             allowUpscaling: false);
         if (!mounted || generation != _generation) return;
@@ -952,6 +988,7 @@ class _ComicTileState extends State<_ComicTile> {
         return;
       }
       setState(() => _ready = true);
+      _notifyLoaded();
       widget.onAspect(_aspect);
       widget.onLayout();
     } catch (error) {
@@ -988,7 +1025,7 @@ class _ComicTileState extends State<_ComicTile> {
       key: _key,
       behavior: HitTestBehavior.opaque,
       onTap: widget.onTap,
-      onLongPress: widget.picture.onLongPress,
+      onLongPress: widget.onTap == null ? null : widget.picture.onLongPress,
       child: AspectRatio(
           aspectRatio: _aspect,
           child: _error

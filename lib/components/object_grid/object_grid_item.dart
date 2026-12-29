@@ -1,3 +1,4 @@
+import 'package:xlist/services/video_thumbnail_cache.dart';
 import 'package:get/get.dart';
 import 'package:jiffy/jiffy.dart';
 import 'package:flutter/material.dart';
@@ -42,7 +43,9 @@ class _ObjectGridItemState extends State<ObjectGridItem>
         ((object.thumb?.isNotEmpty ?? false) ||
             widget.previewFallback != null ||
             (widget.parentPath != null &&
-                PreviewHelper.isVideo(object.name ?? '')))) {
+                (PreviewHelper.isVideo(object.name ?? '') ||
+                    (PreviewHelper.isImage(object.name ?? '') &&
+                        VideoThumbnailCache.instance.imageStoreEnabled))))) {
       return Stack(
         alignment: Alignment.center,
         children: [

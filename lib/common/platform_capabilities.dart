@@ -43,7 +43,7 @@ class CapabilityStrategy {
 }
 
 const capabilitySchemaVersion = 1;
-const capabilityRevision = 2;
+const capabilityRevision = 3;
 const capabilityMatrix = <PlatformCapability, CapabilityStrategy>{
   PlatformCapability.remoteBrowse: CapabilityStrategy(
       CapabilityPolicy.shared, CapabilityPolicy.shared, 0, []),

@@ -1,4 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:fijkplayer/fijkplayer.dart';
+import 'package:xlist/helper/fijk_helper.dart';
+import 'package:xlist/services/diagnostic_log.dart';
 import 'package:flutter/foundation.dart';
 import 'package:xlist/services/runtime_diagnostics.dart';
 import 'package:flutter/material.dart';
@@ -10,6 +15,8 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  // File writes need a real async zone even when the first session is a widget test.
+  setUpAll(() => DiagnosticLog.instance.flush());
   final calls = <MethodCall>[];
   var available = true, accepted = true, plays = 0, pauses = 0;
   PictureInPictureSession session() => PictureInPictureSession(play: () async {
@@ -83,6 +90,8 @@ void main() {
       expect(args['rect'], [10.0, 20.0, 310.0, 200.0]);
       expect(args['sourceGeneration'], 7);
       expect(args['positionMs'], 1234);
+      expect(args['engine'], 'avPlayer');
+      expect(args['attempt'], 1);
       await event(
           tester, pip, 'state', {'sourceGeneration': 6, 'active': true});
       expect(pip.presenting.value, false);
@@ -95,6 +104,9 @@ void main() {
         [9999, true, 'restore']
       ]);
       expect(pip.keepPlaying, false);
+      await event(tester, pip, 'state',
+          {'sourceGeneration': 7, 'active': true, 'attempt': 1});
+      expect(pip.presenting.value, false);
       generation = 8;
       await event(
           tester, pip, 'closed', {'sourceGeneration': 7, 'positionMs': 11111});
@@ -188,12 +200,19 @@ void main() {
     await pip.update(ready: true, playing: true, size: const Size(1920, 1080));
     await pip.update(ready: true, playing: true, size: const Size(1920, 1080));
     expect(calls.where((c) => c.method == 'update').length, 1);
-    final enter =
-        pip.enter(source: const Rect.fromLTWH(10, 20, 300, 180), pixelRatio: 3);
+    final enter = pip.enter(
+        source: const Rect.fromLTWH(10, 20, 300, 180),
+        pixelRatio: 3,
+        playerId: 9,
+        hasFirstFrame: true,
+        speed: 1.5);
     expect(pip.presenting.value, true);
     await tester.pump();
     await enter;
     expect((calls.last.arguments as Map)['rect'], [30, 60, 930, 600]);
+    expect((calls.last.arguments as Map).keys, unorderedEquals(['id', 'rect']));
+    expect(calls.first.arguments, isNull);
+    expect(pip.busy, false);
     expect(pip.keepPlaying, true);
     await event(tester, pip, 'state', {'active': true});
     await event(tester, pip, 'control', {'command': 'pause'});
@@ -268,6 +287,96 @@ void main() {
     expect(plays, 1);
     await next.dispose();
   });
+  const signedUrl = 'https://private.example/hidden.mp4?sig=fake-signature';
+  const localUri = 'xlist-local://external/hidden-id';
+  const filename = 'private-recording.mkv';
+  const credential = 'Bearer fake-credential';
+  const subtitle = 'private-subtitle-line';
+  const sensitive = 'Authorization: $credential Referer: $signedUrl '
+      '$localUri /private/$filename $subtitle';
+
+  void expectPrivate(String output) {
+    for (final literal in [
+      'Authorization',
+      'fake-credential',
+      'Referer',
+      'private.example',
+      'hidden.mp4',
+      'fake-signature',
+      'xlist-local://',
+      'hidden-id',
+      filename,
+      subtitle,
+    ]) {
+      expect(output, isNot(contains(literal)));
+    }
+  }
+
+  test('Fijk logs exclude options, sources, subtitles and native errors',
+      () async {
+    const root = MethodChannel('befovy.com/fijk');
+    const native = MethodChannel('befovy.com/fijkplayer/903');
+    const events = MethodChannel('befovy.com/fijkplayer/event/903');
+    final levels = <int>[];
+    final lines = <String>[];
+    final sources = <String>[];
+    messenger.setMockMethodCallHandler(root, (call) async {
+      if (call.method == 'createPlayer') return 903;
+      if (call.method == 'logLevel') levels.add(call.arguments['level'] as int);
+      return null;
+    });
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method == 'setDataSource') {
+        sources.add(call.arguments['url'] as String);
+        if (sources.last == localUri) {
+          throw PlatformException(code: 'native', message: sensitive);
+        }
+      }
+      return null;
+    });
+    try {
+      await runZoned(() async {
+        await FijkLog.setLevel(FijkLogLevel.All);
+        final player = FijkPlayer();
+        try {
+          await FijkHelper.setFijkOption(player,
+              hardwareDecode: false,
+              headers: const {
+                'Authorization': credential,
+                'Referer': signedUrl
+              });
+          await player.setDataSource(signedUrl);
+          await player.setDataSource('/private/$filename');
+          await messenger.handlePlatformMessage(
+              events.name,
+              const StandardMethodCodec().encodeSuccessEnvelope(
+                  {'event': 'timed_text', 'content': subtitle}),
+              null);
+          expect(player.value.timedText, subtitle);
+          await player.setDataSource(localUri);
+          expect(player.value.exception.code, isNot(FijkException.ok));
+          FijkLog.e(sensitive, tag: localUri);
+        } finally {
+          await player.release();
+          await FijkLog.setLevel(FijkLogLevel.Error);
+        }
+      },
+          zoneSpecification: ZoneSpecification(
+              print: (_, __, ___, message) => lines.add(message)));
+      expect(sources, [signedUrl, '/private/$filename', localUri]);
+      expect(levels, isNotEmpty);
+      expect(
+          levels, everyElement(greaterThanOrEqualTo(FijkLogLevel.Error.level)));
+      expect(lines.join(), contains('playback failed'));
+      expectPrivate(lines.join());
+    } finally {
+      for (final channel in [root, native, events]) {
+        messenger.setMockMethodCallHandler(channel, null);
+      }
+    }
+  });
+
   testWidgets('restore failure is caught, unlocks handoff and reports once',
       (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
@@ -277,7 +386,9 @@ void main() {
         pause: () async {},
         generation: () => 4,
         restore: (_, __, ___) async {
-          throw StateError('restore failed');
+          Error.throwWithStackTrace(
+              PlatformException(code: 'restore', message: sensitive),
+              StackTrace.fromString(sensitive));
         },
         failureNotice: notices.add);
     try {
@@ -287,10 +398,33 @@ void main() {
       final entering = pip.enter(url: 'file:///sandbox/movie.mp4');
       await tester.pump();
       await entering;
-      await event(
-          tester, pip, 'error', {'sourceGeneration': 4, 'reason': 'TIMEOUT'});
-      await event(
-          tester, pip, 'error', {'sourceGeneration': 4, 'reason': 'TIMEOUT'});
+      final output = await tester.runAsync(() async {
+        final directory = await Directory.systemTemp.createTemp('pip-log-');
+        try {
+          await DiagnosticLog.instance.init(directory: directory);
+          for (var i = 0; i < 2; i++) {
+            await messenger.handlePlatformMessage(
+                PictureInPictureSession.channel.name,
+                const StandardMethodCodec()
+                    .encodeMethodCall(MethodCall('error', {
+                  'id': pip.id,
+                  'sourceGeneration': 4,
+                  'reason': 'TIMEOUT',
+                })),
+                null);
+          }
+          return await DiagnosticLog.instance.read();
+        } finally {
+          await directory.delete(recursive: true);
+        }
+      });
+      final failure = const LineSplitter()
+          .convert(output!)
+          .map((line) => jsonDecode(line) as Map)
+          .singleWhere((row) => row['event'] == 'video.pip_restore_error');
+      expect(failure.keys, unorderedEquals(['time', 'event', 'failure']));
+      expect(failure['failure'], 'platform_exception');
+      expectPrivate(output);
       expect(pip.nativeOwnsPlayback, false);
       expect(notices, ['PIP_RESTORE_FAILED']);
       expect(pip.failureReported, true);

@@ -19,7 +19,7 @@ def require(condition, message):
 def check():
     source = read('platform_capabilities.yaml')
     require(re.search(r'^schema_version: 1$', source, re.M), 'Capability schema must be 1')
-    require(re.search(r'^revision: 2$', source, re.M), 'Capability revision must be 2')
+    require(re.search(r'^revision: 3$', source, re.M), 'Capability revision must be 3')
     entries = [json.loads(line.strip()[2:]) for line in source.splitlines() if line.strip().startswith('- {')]
     dart = read('lib/common/platform_capabilities.dart')
     pattern = (r'PlatformCapability\.(\w+):\s*CapabilityStrategy\(\s*'
@@ -27,7 +27,7 @@ def check():
     matrix = {name: (android, ios, int(stage), re.findall(r"'([^']+)'", channels))
               for name, android, ios, stage, channels in re.findall(pattern, dart)}
     require(len(matrix) == len(entries) == 28, 'Expected 28 capabilities with unique IDs')
-    require('const capabilityRevision = 2;' in dart, 'Dart capability revision must be 2')
+    require('const capabilityRevision = 3;' in dart, 'Dart capability revision must be 3')
     require({e['id'] for e in entries if e['ios'] == 'native' and e['channels']} == {'videoThumbnails', 'pictureInPicture', 'localFiles'}, 'Unexpected native iOS channel owner')
     channels = []
     for entry in entries:
@@ -91,20 +91,33 @@ def check_ios12_apis(text, name):
         (r'\.seek\s*\(\s*toOffset\s*:', 13),
         (r'UIColor\.(?:systemBackground|secondarySystemBackground|label|secondaryLabel)\b', 13),
         (r'\.seekToEnd\s*\(\s*\)|\.offset\s*\(\s*\)', 13),
+        (r'\bPHPhotoLibrary\.(?:requestAuthorization|authorizationStatus)\s*\(\s*for\s*:', 14),
+        (r'\bAVPictureInPictureSampleBufferPlaybackDelegate\b|AVPictureInPictureController\.ContentSource\b', 15),
+        (r'\.sampleBufferRenderer\b', 17),
     ]
     scopes = [12]
+    pending_attr = None
     position = 0
-    for token in re.finditer(r'#available\s*\(\s*iOS\s+(\d+)(?:\.\d+)*\s*,\s*\*\s*\)\s*\{|[{}]', clean):
+    for token in re.finditer(r'[@#]available\s*\(\s*iOS\s+(\d+)(?:\.\d+)*\s*,\s*\*\s*\)\s*(\{)?|[{}]', clean):
         segment = clean[position:token.start()]
         for pattern, minimum in apis:
-            require(not re.search(pattern, segment) or max(scopes) >= minimum,
+            effective = max(scopes[-1], pending_attr or 12)
+            require(not re.search(pattern, segment) or effective >= minimum,
                     f'Unguarded iOS {minimum}+ API in {name}: {pattern}')
-        if token[0].startswith('#available'):
-            scopes.append(max(scopes[-1], int(token[1])))
-        elif token[0] == '{':
-            scopes.append(scopes[-1])
+        raw = token[0]
+        if raw.startswith('#available'):
+            if token[2] == '{':
+                scopes.append(max(scopes[-1], int(token[1])))
+            else:
+                pending_attr = max(pending_attr or 12, int(token[1]))
+        elif raw.startswith('@available'):
+            pending_attr = max(pending_attr or 12, int(token[1]))
+        elif raw == '{':
+            scopes.append(max(scopes[-1], pending_attr or 12))
+            pending_attr = None
         elif len(scopes) > 1:
             scopes.pop()
+            pending_attr = None
         position = token.end()
     for pattern, minimum in apis:
         require(not re.search(pattern, clean[position:]) or max(scopes) >= minimum,
@@ -151,6 +164,18 @@ def check_swift():
     require(targets and set(targets) == {'12.0'}, 'iOS target must stay 12.0')
     plist = plistlib.loads((ROOT/'ios/Runner/Info.plist').read_bytes())
     require(not plist.get('UIFileSharingEnabled') and not plist.get('LSSupportsOpeningDocumentsInPlace'), 'Documents sharing is deferred')
+    bridging = read('ios/Runner/Runner-Bridging-Header.h')
+    require('#import <fijkplayer/FijkPlugin.h>' in bridging, 'Runner bridging header must import FijkPlugin.h for SampleBuffer PiP')
+    for objc_file in sorted((ROOT/'packages/fijkplayer/ios/Classes').glob('Fijk*.[hm]')):
+        objc_text = objc_file.read_text(encoding='utf-8-sig')
+        objc_tokens = re.sub(r'@?"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/', '', objc_text, flags=re.S)
+        objc_stack = []
+        pairs = {')':'(', ']':'[', '}':'{'}
+        for token in objc_tokens:
+            if token in '([{': objc_stack.append(token)
+            elif token in ')]}':
+                require(objc_stack and objc_stack.pop() == pairs[token], f'Unbalanced ObjC delimiters: {objc_file.name}')
+        require(not objc_stack, f'Unclosed ObjC delimiters: {objc_file.name}')
     print('PASS: Swift/PBX registration, SQLite linking, iOS 12 API compatibility, safe I/O, privacy and delimiters')
 
 if __name__ == '__main__':

@@ -17,9 +17,12 @@ class FijkHelper {
     bool? hardwareDecode,
     Map<String, String>? headers,
   }) async {
+    // Apply the privacy threshold before passing headers or media URLs.
+    await FijkLog.applyNativeLevel();
     final hardware =
         hardwareDecode ?? Get.find<PreferencesStorage>().isHardwareDecode.val;
-    RuntimeDiagnostics.instance.record(RuntimeEvent.decoder_request, {'decoder': hardware ? 'hardware' : 'software'});
+    RuntimeDiagnostics.instance.record(RuntimeEvent.decoder_request,
+        {'decoder': hardware ? 'hardware' : 'software'});
     // Finish every native option before prepareAsync / setDataSource can start.
     final options = <String, dynamic>{
       'framedrop': 5,

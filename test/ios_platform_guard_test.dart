@@ -268,11 +268,13 @@ void main() {
     expect(Get.isRegistered<ProxyService>(), isFalse);
     await tester.pumpWidget(_app(const SettingPage(embedded: true)));
     await tester.pumpAndSettle();
-    for (final title in ['本地缩略图缓存', '局域网目录缩略图缓存', '内置代理', '局域网网页端', '局域网分享']) {
+    for (final title in ['本地缩略图缓存', '内置代理', '局域网网页端', '局域网分享']) {
       expect(find.text(title, skipOffstage: false), findsNothing);
     }
     expect(find.text('本地文件', skipOffstage: false), findsOneWidget);
     expect(find.text('手势设置', skipOffstage: false), findsOneWidget);
+    expect(find.text('局域网目录缩略图缓存', skipOffstage: false), findsOneWidget);
+    expect(find.text('清理手机缩略图与图片缓存', skipOffstage: false), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });

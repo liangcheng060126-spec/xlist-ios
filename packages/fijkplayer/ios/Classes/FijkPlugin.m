@@ -73,6 +73,12 @@ static FijkPlugin *_instance = nil;
     return _instance;
 }
 
++ (FijkPipSubscription *)subscribePipForPlayerId:(NSInteger)playerId
+                                       consumer:(id<FijkPipFrameConsumer>)consumer {
+    if (![NSThread isMainThread] || !_instance) return nil;
+    return [_instance->_fijkPlayers[@(playerId)] subscribePip:consumer];
+}
+
 - (instancetype)initWithRegistrar:
     (NSObject<FlutterPluginRegistrar> *)registrar {
     self = [super init];

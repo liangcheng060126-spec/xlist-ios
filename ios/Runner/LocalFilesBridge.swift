@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import ImageIO
+import Photos
 import Flutter
 
 /// Only opaque root IDs and relative paths cross this bridge. Documents itself is never a root.
@@ -227,7 +228,50 @@ final class LocalFilesBridge: NSObject, UIDocumentPickerDelegate, UIDocumentInte
         }
         return name
     }
+    /// Photos imports the original file without a full UIImage allocation.
+    private func saveImageFile(_ args: [String: Any], reply: NativeReply) throws {
+        guard let raw = args["url"] as? String, let url = URL(string: raw), url.isFileURL else { throw NativeFailure("INVALID_ARGS") }
+        let safe = url.resolvingSymlinksInPath().standardizedFileURL
+        var retained: Lease?
+        if let token = args["accessToken"] as? String {
+            lock.lock(); retained = leases[token]; lock.unlock()
+            guard let lease = retained, lease.url.resolvingSymlinksInPath().standardizedFileURL == safe else { throw NativeFailure("ACCESS_FAILED") }
+        } else {
+            let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
+                appropriateFor: nil, create: false)
+            let managed = caches.appendingPathComponent("xlist_image_previews", isDirectory: true)
+                .resolvingSymlinksInPath().standardizedFileURL.path + "/"
+            guard safe.path.hasPrefix(managed) else { throw NativeFailure("ACCESS_FAILED") }
+        }
+        let values = try safe.resourceValues(forKeys: [.isRegularFileKey])
+        guard values.isRegularFile == true,
+              CGImageSourceCreateWithURL(safe as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) != nil else { throw NativeFailure("UNSUPPORTED_FORMAT") }
+        let save: (PHAuthorizationStatus) -> Void = { status in
+            let allowed: Bool
+            if #available(iOS 14.0, *) { allowed = status == .authorized || status == .limited }
+            else { allowed = status == .authorized }
+            guard allowed else { reply.fail(NativeFailure("PERMISSION_DENIED")); return }
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: safe, options: nil)
+            }, completionHandler: { success, error in
+                _ = retained // Keep the security scope until Photos finishes its read.
+                if success { reply.send(["isSuccess": true]) }
+                else { reply.fail(error ?? NativeFailure("ACCESS_FAILED")) }
+            })
+        }
+        if #available(iOS 14.0, *) {
+            let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+            if status == .notDetermined { PHPhotoLibrary.requestAuthorization(for: .addOnly, handler: save) }
+            else { save(status) }
+        } else {
+            let status = PHPhotoLibrary.authorizationStatus()
+            if status == .notDetermined { PHPhotoLibrary.requestAuthorization(save) }
+            else { save(status) }
+        }
+    }
+
     private func handle(_ method: String, args: [String: Any], reply: NativeReply) throws {
+        if method == "saveImageFile" { try saveImageFile(args, reply: reply); return }
         if method == "roots" {
             lock.lock(); defer { lock.unlock() }
             let rows: [[String: Any]] = rootsById.values.sorted { $0.id < $1.id }.map { root in
@@ -324,8 +368,12 @@ final class LocalFilesBridge: NSObject, UIDocumentPickerDelegate, UIDocumentInte
                     activity.popoverPresentationController?.sourceView = controller.view
                     activity.popoverPresentationController?.sourceRect = CGRect(x: controller.view.bounds.midX,
                         y: controller.view.bounds.midY, width: 1, height: 1)
-                    activity.completionWithItemsHandler = { _, _, _, _ in retained.releaseAccess() }
-                    controller.present(activity, animated: true) { reply.send(nil) }
+                    activity.completionWithItemsHandler = { _, _, _, error in
+                        retained.releaseAccess()
+                        if let error = error { reply.fail(error) }
+                        else { reply.send(nil) }
+                    }
+                    controller.present(activity, animated: true)
                 } else {
                     self.documentAccess?.releaseAccess()
                     self.documentAccess = retained

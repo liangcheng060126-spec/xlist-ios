@@ -1,4 +1,7 @@
 import 'dart:ui' as ui;
+import 'package:flutter/painting.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:xlist/storages/preferences_storage.dart';
 import 'runtime_diagnostics.dart';
 import 'package:xlist/common/capability_channel.dart';
 import 'dart:async';
@@ -34,10 +37,12 @@ class _ThumbnailJob {
   final String key;
   final completer = Completer<String?>();
   late Future<void> Function() run;
-  bool cancelled = false, generating = false;
+  bool cancelled = false, generating = false, sharedRead = false;
 }
 
 class _ThumbnailLoad {
+  _ThumbnailLoad(this.task);
+  final LanThumbnailReadTask task;
   bool cancelled = false;
 }
 
@@ -56,6 +61,9 @@ class VideoThumbnailCache {
   final _queue = Queue<_ThumbnailJob>();
   Future<String>? _directory;
   int _active = 0;
+  int _generation = 0;
+  final _running = <Future<void>>{};
+  Future<void>? _clearing;
 
   VideoThumbnailCache(
       {this.channel = const CapabilityMethodChannel('io.xlist/video_thumbnail'),
@@ -64,7 +72,9 @@ class VideoThumbnailCache {
 
   Future<String?> load(
           String identity, Future<MediaRequest?> Function() resolve,
-          {Future<String?> Function(String directory, String key)? sharedRead,
+          {Future<String?> Function(
+                  String directory, String key, LanThumbnailReadTask task)?
+              sharedRead,
           String? format}) =>
       _load(identity, () async {
         final request = await resolve();
@@ -130,9 +140,11 @@ class VideoThumbnailCache {
           ? Future<void>.value()
           : _cancelKey(_key(_localIdentity(uri, name, size, modified)));
 
-  Future<void> _cancelKey(String key) async {
+  Future<void> _cancelKey(String key, {_ThumbnailLoad? keep}) async {
     for (final load in _loads[key] ?? <_ThumbnailLoad>{}) {
+      if (identical(load, keep)) continue;
       load.cancelled = true;
+      load.task.cancel();
     }
     _failures.remove(key);
     final job = _pending.remove(key);
@@ -152,13 +164,22 @@ class VideoThumbnailCache {
 
   Future<String?> _load(
       String identity, Future<Map<String, dynamic>?> Function() resolve,
-      {Future<String?> Function(String directory, String key)?
-          sharedRead}) async {
+      {Future<String?> Function(
+              String directory, String key, LanThumbnailReadTask task)?
+          sharedRead,
+      bool preferLocal = false}) async {
     final key = _key(identity);
-    final ticket = _ThumbnailLoad();
+    final generation = _generation;
+    final ticket = _ThumbnailLoad(LanThumbnailReadTask(
+        generation: generation, isCurrent: () => generation == _generation));
     (_loads[key] ??= <_ThumbnailLoad>{}).add(ticket);
-    bool obsolete() => ticket.cancelled;
+    bool obsolete() => ticket.cancelled || !ticket.task.valid;
     try {
+      final clearing = _clearing;
+      if (clearing != null) {
+        await clearing;
+        if (obsolete()) return null;
+      }
       _directory ??= channel.invokeMethod<String>('cacheDirectory').then((v) {
         if (v == null) throw StateError('No thumbnail cache');
         return v;
@@ -167,18 +188,31 @@ class VideoThumbnailCache {
       if (obsolete()) return null;
       final cached = File('$directory/$key.jpg');
       if (await _validCache(cached)) {
+        if (obsolete()) return null;
         RuntimeDiagnostics.instance.record(RuntimeEvent.thumbnail_cache_hit);
+        if (supportsIosChannel(PlatformCapability.videoThumbnails)) {
+          unawaited(channel
+              .invokeMethod<void>('touch', {'key': key}).catchError((_) {}));
+        }
         return cached.path;
       }
       if (obsolete()) return null;
       final existing = _pending[key];
-      if (existing != null) return await existing.completer.future;
+      if (existing != null) {
+        if (preferLocal && existing.sharedRead) {
+          // Do not hold an original-image lease while joining a NAS download.
+          unawaited(_cancelKey(key, keep: ticket));
+          if (obsolete()) return null;
+        } else {
+          return await existing.completer.future;
+        }
+      }
       final failed = _failures[key];
       if (failed != null && DateTime.now().difference(failed).inSeconds < 30) {
         return null;
       }
       if (_pending.length >= maxPending) return null;
-      final job = _ThumbnailJob(key);
+      final job = _ThumbnailJob(key)..sharedRead = sharedRead != null;
       _pending[key] = job;
       job.run = () async {
         if (job.cancelled || obsolete()) return;
@@ -192,8 +226,10 @@ class VideoThumbnailCache {
                   .invokeMethod<String>('restore', {'key': key});
             }
           } catch (_) {}
-          output ??= await sharedRead?.call(directory, key);
-          var request = output == null ? await resolve() : null;
+          output ??= await sharedRead?.call(directory, key, ticket.task);
+          var request = output == null && !job.cancelled && !obsolete()
+              ? await resolve()
+              : null;
           if (job.cancelled || obsolete()) {
             request = null;
             output = null;
@@ -207,7 +243,8 @@ class VideoThumbnailCache {
             generated = true;
             RuntimeDiagnostics.instance
                 .record(RuntimeEvent.thumbnail_generate_attempt);
-            output = await channel.invokeMethod<String>('generate', {
+            output = await channel.invokeMethod<String>(
+                request['_image'] == true ? 'generateImage' : 'generate', {
               'key': key,
               ...request,
             }).timeout(const Duration(seconds: 20));
@@ -226,6 +263,12 @@ class VideoThumbnailCache {
         if (job.cancelled || obsolete()) {
           output = null;
           retryable = true;
+        }
+        if (output != null &&
+            supportsIosChannel(PlatformCapability.videoThumbnails)) {
+          try {
+            await channel.invokeMethod<void>('touch', {'key': key});
+          } catch (_) {}
         }
         if (output != null && generated) {
           RuntimeDiagnostics.instance.record(RuntimeEvent.thumbnail_generated);
@@ -252,10 +295,14 @@ class VideoThumbnailCache {
     while (_active < concurrency && _queue.isNotEmpty) {
       _active++;
       final task = _queue.removeFirst();
-      unawaited(task.run().whenComplete(() {
+      late Future<void> running;
+      running = task.run().whenComplete(() {
+        _running.remove(running);
         _active--;
         _drain();
-      }));
+      });
+      _running.add(running);
+      unawaited(running);
     }
   }
 
@@ -274,6 +321,7 @@ class VideoThumbnailCache {
     }
     final user = Get.find<UserStorage>();
     final server = user.serverUrl.val;
+    final serverId = user.serverId.val;
     final token = user.token.val;
     final account = '${user.serverId.val}:${user.id.val}';
     bool accountChanged() =>
@@ -289,9 +337,10 @@ class VideoThumbnailCache {
         server: server,
         token: token,
         account: account,
-        serverId: user.serverId.val,
+        serverId: serverId,
         parent: path,
-        detail: detail);
+        detail: () => LanThumbnailStore.localDetail(
+            server: server, serverId: serverId, parent: path, object: object));
     final file = await load(identityFor(path, object), () async {
       if (accountChanged()) return null;
       final item = await detail();
@@ -302,18 +351,121 @@ class VideoThumbnailCache {
           account: account,
           provider: item.provider);
     },
-        sharedRead: supportsAndroidChannel(PlatformCapability.videoThumbnails)
+        sharedRead: supportsPlatformChannel(PlatformCapability.videoThumbnails)
             ? shared.read
             : null,
         format: _format(object.name ?? ''));
     if (accountChanged()) return null;
     if (file != null &&
+        supportsPlatformChannel(PlatformCapability.videoThumbnails)) {
+      unawaited(shared.save(file));
+    }
+    if (file != null &&
         supportsAndroidChannel(PlatformCapability.cacheStorage)) {
-      shared.save(file);
       unawaited(storageChannel.invokeMethod('save',
           {'name': File(file).uri.pathSegments.last}).catchError((_) => null));
     }
     return file;
+  }
+
+  LanThumbnailStore _imageStore(String path, ObjectModel object) {
+    final user = Get.find<UserStorage>();
+    final server = user.serverUrl.val;
+    final serverId = user.serverId.val;
+    return LanThumbnailStore(
+        server: server,
+        token: user.token.val,
+        account: '${user.serverId.val}:${user.id.val}',
+        serverId: serverId,
+        parent: path,
+        detail: () => LanThumbnailStore.localDetail(
+            server: server, serverId: serverId, parent: path, object: object));
+  }
+
+  bool get imageStoreEnabled =>
+      supportsPlatformChannel(PlatformCapability.videoThumbnails) &&
+      Get.isRegistered<PreferencesStorage>() &&
+      Get.find<PreferencesStorage>().lanThumbnailStore.val;
+  Future<String?> imageForObject(String path, ObjectModel object) async {
+    if (!imageStoreEnabled) return null;
+    final store = _imageStore(path, object);
+    final identity = 'image-v1|${identityFor(path, object)}';
+    final result =
+        await _load(identity, () async => null, sharedRead: store.readImage);
+    _failures.remove(_key(identity));
+    return store.enabled ? result : null;
+  }
+
+  /// Only the local ImageIO phase holds a lease on the original image.
+  Future<String?> generateViewedImage(
+      String path, ObjectModel object, String original) async {
+    if (!supportsIosChannel(PlatformCapability.videoThumbnails) ||
+        !imageStoreEnabled) return null;
+    final identity = 'image-v1|${identityFor(path, object)}';
+    final key = _key(identity);
+    _failures.remove(key);
+    return _load(identity, () async => {'path': original, '_image': true},
+        preferLocal: true);
+  }
+
+  Future<void> saveViewedImage(
+          String path, ObjectModel object, String thumbnail) =>
+      _imageStore(path, object).saveImage(thumbnail);
+
+  Future<Map<String, int>> cacheStats() async {
+    if (!supportsIosChannel(PlatformCapability.videoThumbnails))
+      return {'bytes': 0, 'count': 0};
+    final stats =
+        await channel.invokeMapMethod<String, dynamic>('cacheStats') ?? {};
+    var bytes = (stats['bytes'] as num?)?.toInt() ?? 0;
+    var count = (stats['count'] as num?)?.toInt() ?? 0;
+    for (final directory in await _imageDirectories()) {
+      if (!await directory.exists()) continue;
+      await for (final file
+          in directory.list(recursive: true, followLinks: false)) {
+        if (file is File) {
+          bytes += await file.length();
+          count++;
+        }
+      }
+    }
+    return {'bytes': bytes, 'count': count};
+  }
+
+  Future<List<Directory>> _imageDirectories() async {
+    final temporary = await getTemporaryDirectory();
+    return [
+      Directory('${temporary.path}/xlist_image_previews'),
+      Directory('${temporary.path}/libCachedImageData')
+    ];
+  }
+
+  Future<void> clearCache() {
+    final existing = _clearing;
+    if (existing != null) return existing;
+    late Future<void> clearing;
+    clearing = _clearCache().whenComplete(() {
+      if (identical(_clearing, clearing)) _clearing = null;
+    });
+    _clearing = clearing;
+    return clearing;
+  }
+
+  Future<void> _clearCache() async {
+    if (!supportsIosChannel(PlatformCapability.videoThumbnails)) return;
+    _generation++;
+    await Future.wait({..._loads.keys, ..._pending.keys}.map(_cancelKey));
+    // Cancellation completes consumer futures early. Wait for old NAS writes
+    // and renames themselves before removing any cache directory.
+    await Future.wait(_running.toList());
+    _directory = null;
+    _failures.clear();
+    await channel.invokeMethod<void>('clearCache');
+    for (final directory in await _imageDirectories()) {
+      if (await directory.exists()) await directory.delete(recursive: true);
+    }
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
   }
 
   static String _format(String name) => name.split('.').last.toLowerCase();

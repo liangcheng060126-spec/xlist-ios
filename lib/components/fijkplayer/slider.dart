@@ -13,6 +13,7 @@ class NewFijkSlider extends StatefulWidget {
   final ValueChanged<double> onChanged;
   final ValueChanged<double>? onChangeStart;
   final ValueChanged<double> onChangeEnd;
+  final VoidCallback? onChangeCancel;
 
   final double min;
   final double max;
@@ -25,11 +26,12 @@ class NewFijkSlider extends StatefulWidget {
     required this.onChanged,
     this.cacheValue = 0.0,
     this.onChangeStart,
+    this.onChangeCancel,
     required this.onChangeEnd,
     this.min = 0.0,
     this.max = 1.0,
     this.colors = const NewFijkSliderColors(),
-  });
+  }) : super(key: key);
 
   @override
   State<StatefulWidget> createState() {
@@ -39,57 +41,72 @@ class NewFijkSlider extends StatefulWidget {
 
 class _NewFijkSliderState extends State<NewFijkSlider> {
   bool dragging = false;
+  double dragValue = 0;
+  static const double inset = 12;
+  bool get enabled =>
+      widget.min.isFinite && widget.max.isFinite && widget.max > widget.min;
+  double fraction(double value) => enabled && value.isFinite
+      ? ((value - widget.min) / (widget.max - widget.min))
+          .clamp(0.0, 1.0)
+          .toDouble()
+      : 0;
+  double valueAt(double x, double width) {
+    final track = max(0.0, width - 2 * inset);
+    return track == 0
+        ? widget.min
+        : widget.min +
+            ((x - inset) / track).clamp(0.0, 1.0) * (widget.max - widget.min);
+  }
 
-  late double dragValue;
-
-  static const double margin = 2.0;
+  void update(double x, double width) {
+    setState(() => dragValue = valueAt(x, width));
+    widget.onChanged(dragValue);
+  }
 
   @override
-  Widget build(BuildContext context) {
-    double v = widget.value / (widget.max - widget.min);
-    double cv = widget.cacheValue / (widget.max - widget.min);
-
-    return GestureDetector(
-      child: Container(
-        margin: EdgeInsets.only(left: margin, right: margin),
-        height: double.infinity,
-        width: double.infinity,
-        color: Colors.transparent,
-        child: CustomPaint(
-          painter: _SliderPainter(v, cv, dragging, colors: widget.colors),
-        ),
-      ),
-      onHorizontalDragStart: (DragStartDetails details) {
-        setState(() {
-          dragging = true;
-        });
-        dragValue = widget.value;
-        if (widget.onChangeStart != null) {
-          widget.onChangeStart!(dragValue);
-        }
-      },
-      onHorizontalDragUpdate: (DragUpdateDetails details) {
-        final box = context.findRenderObject() as RenderBox;
-        final dx = details.localPosition.dx;
-        dragValue = (dx - margin) / (box.size.width - 2 * margin);
-        dragValue = max(0, min(1, dragValue));
-        dragValue = dragValue * (widget.max - widget.min) + widget.min;
-        // ignore: unnecessary_null_comparison
-        if (widget.onChanged != null) {
-          widget.onChanged(dragValue);
-        }
-      },
-      onHorizontalDragEnd: (DragEndDetails details) {
-        setState(() {
-          dragging = false;
-        });
-        // ignore: unnecessary_null_comparison
-        if (widget.onChangeEnd != null) {
-          widget.onChangeEnd(dragValue);
-        }
-      },
-    );
-  }
+  Widget build(BuildContext context) => SizedBox(
+      height: 48,
+      child: LayoutBuilder(builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: !enabled
+                ? null
+                : (details) {
+                    final value = valueAt(details.localPosition.dx, width);
+                    widget.onChangeStart?.call(value);
+                    widget.onChanged(value);
+                    widget.onChangeEnd(value);
+                  },
+            onHorizontalDragStart: !enabled
+                ? null
+                : (details) {
+                    dragValue = widget.value;
+                    setState(() => dragging = true);
+                    widget.onChangeStart?.call(dragValue);
+                    update(details.localPosition.dx, width);
+                  },
+            onHorizontalDragUpdate: !enabled
+                ? null
+                : (details) => update(details.localPosition.dx, width),
+            onHorizontalDragEnd: !enabled
+                ? null
+                : (_) {
+                    setState(() => dragging = false);
+                    widget.onChangeEnd(dragValue);
+                  },
+            onHorizontalDragCancel: () {
+              setState(() => dragging = false);
+              widget.onChangeCancel?.call();
+            },
+            child: CustomPaint(
+                size: Size(width, 48),
+                painter: _SliderPainter(
+                    fraction(dragging ? dragValue : widget.value),
+                    fraction(widget.cacheValue),
+                    dragging,
+                    colors: widget.colors)));
+      }));
 }
 
 /// Colors for the FijkSlider
@@ -132,61 +149,24 @@ class _SliderPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    double lineHeight = min(size.height / 2, 2);
-    pt.color = colors.baselineColor;
-
-    double radius = min(size.height / 2, 20);
-    // draw background
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromPoints(
-          Offset(0, size.height / 2 - lineHeight),
-          Offset(size.width, size.height / 2 + lineHeight),
-        ),
-        Radius.circular(radius),
-      ),
-      pt,
-    );
-
-    final double value = v * size.width;
-
-    // draw played part
-    pt.color = colors.playedColor;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromPoints(
-          Offset(0, size.height / 2 - lineHeight),
-          Offset(value, size.height / 2 + lineHeight),
-        ),
-        Radius.circular(radius),
-      ),
-      pt,
-    );
-
-    // draw cached part
-    final double cacheValue = cv * size.width;
-    if (cacheValue > value && cacheValue > 0) {
-      pt.color = colors.bufferedColor;
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-          Rect.fromPoints(
-            Offset(value, size.height / 2 - lineHeight),
-            Offset(cacheValue, size.height / 2 + lineHeight),
-          ),
-          Radius.circular(radius),
-        ),
-        pt,
-      );
+    final inset = min(12.0, size.width / 2);
+    final track = max(0.0, size.width - inset * 2);
+    final y = size.height / 2;
+    void line(double from, double to, Color color) {
+      pt
+        ..color = color
+        ..strokeWidth = 6
+        ..strokeCap = StrokeCap.round;
+      canvas.drawLine(Offset(from, y), Offset(to, y), pt);
     }
 
-    // draw circle cursor
+    final value = inset + v * track;
+    final cached = inset + cv * track;
+    line(inset, inset + track, colors.baselineColor);
+    if (cv > 0) line(inset, cached, colors.bufferedColor);
+    if (v > 0) line(inset, value, colors.playedColor);
     pt.color = colors.cursorColor;
-    pt.color = pt.color.withAlpha(max(0, pt.color.alpha - 50));
-    radius = min(size.height / 2, dragging ? 12 : 8);
-    canvas.drawCircle(Offset(value, size.height / 2), radius, pt);
-    pt.color = colors.cursorColor;
-    radius = min(size.height / 2, dragging ? 12 : 6);
-    canvas.drawCircle(Offset(value, size.height / 2), radius, pt);
+    canvas.drawCircle(Offset(value, y), dragging ? 12 : 8, pt);
   }
 
   @override

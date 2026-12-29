@@ -62,7 +62,11 @@ class SettingPage extends GetView<SettingController> {
     return CupertinoListTile(
       title: Row(
         children: [
-          Text(title, style: Get.textTheme.bodyLarge),
+          Expanded(
+              child: Text(title,
+                  style: Get.textTheme.bodyLarge,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis)),
           SizedBox(width: 10),
         ],
       ),
@@ -76,7 +80,7 @@ class SettingPage extends GetView<SettingController> {
       additionalInfo: additionalInfo.isEmpty
           ? SizedBox()
           : Container(
-              width: 400.w,
+              width: 82,
               alignment: Alignment.centerRight,
               child: Text(
                 additionalInfo,
@@ -119,7 +123,7 @@ class SettingPage extends GetView<SettingController> {
             title: '本地缩略图缓存',
             icon: Icons.storage_rounded,
             onTap: () => Get.to(() => const CacheStoragePage())),
-      if (supportsAndroidChannel(PlatformCapability.videoThumbnails))
+      if (supportsPlatformChannel(PlatformCapability.videoThumbnails))
         _buildListTile(
             title: '局域网目录缩略图缓存',
             icon: Icons.folder_copy_outlined,
@@ -128,7 +132,7 @@ class SettingPage extends GetView<SettingController> {
                 builder: (context) => CupertinoAlertDialog(
                         title: const Text('局域网目录缩略图缓存'),
                         content: const Text(
-                            '仅对局域网服务器的 Local 本地挂载生效。开启后在视频所在目录创建 .xlist-thumbnails 隐藏缓存文件夹，复用已生成的视频封面。公网与网盘挂载不写入；需目录写入权限，失败时继续使用手机缓存。关闭不会删除已有缓存。'),
+                            '仅对局域网服务器的 Local 本地挂载生效。默认关闭。开启后在图片或视频所在目录创建 .xlist-thumbnails 隐藏缓存文件夹；查看图片后生成小图并复用已生成的视频封面。公网与网盘挂载不写入；需目录写入权限，失败时继续使用手机缓存。关闭不会删除已有缓存。'),
                         actions: [
                           CupertinoDialogAction(
                               onPressed: () => Navigator.pop(context),
@@ -140,6 +144,16 @@ class SettingPage extends GetView<SettingController> {
                   controller.lanThumbnailStore.value = value;
                   Get.find<PreferencesStorage>().lanThumbnailStore.val = value;
                 }))),
+      if (supportsIosChannel(PlatformCapability.videoThumbnails))
+        Obx(() => _buildListTile(
+            title: '清理手机缩略图与图片缓存',
+            icon: Icons.cleaning_services_outlined,
+            additionalInfo: controller.clearingImageCache.value
+                ? '清理中'
+                : controller.imageCacheError.value
+                    ? '请重试'
+                    : '${(controller.imageCacheBytes.value / (1024 * 1024)).toStringAsFixed(1)} MiB',
+            onTap: () => controller.clearImageCache(context))),
       _buildListTile(
         title: 'setting_preview_image'.tr,
         icon: Icons.perm_media_rounded,

@@ -62,7 +62,9 @@ class ObjectThumbnail extends StatelessWidget {
                 PlatformCapability.videoThumbnails) &&
             enabled &&
             parentPath != null &&
-            PreviewHelper.isVideo(object.name ?? '')
+            (PreviewHelper.isVideo(object.name ?? '') ||
+                (PreviewHelper.isImage(object.name ?? '') &&
+                    VideoThumbnailCache.instance.imageStoreEnabled))
         ? _VideoFrameThumbnail(
             key: ValueKey(
                 '${VideoThumbnailCache.identityFor(parentPath!, object)}:${identityHashCode(object)}'),
@@ -79,7 +81,8 @@ class ObjectThumbnail extends StatelessWidget {
         runtime.thumbnail(memoryKey, RuntimeEvent.thumbnail_icon);
       return videoFallback;
     }
-    final pixels = (size * MediaQuery.devicePixelRatioOf(context)).round();
+    final pixels =
+        (size * MediaQuery.devicePixelRatioOf(context)).round().clamp(1, 384);
     Widget image(MediaRequest source, Widget error) => CachedNetworkImage(
           key: ValueKey('${source.cacheKey}:${identityHashCode(object)}'),
           imageUrl: source.url,
@@ -105,8 +108,18 @@ class ObjectThumbnail extends StatelessWidget {
             return error;
           },
         );
-    final backup =
-        fallbackRequest == null || fallbackRequest.url == request?.url
+    final backup = PreviewHelper.isImage(object.name ?? '') &&
+            VideoThumbnailCache.instance.imageStoreEnabled &&
+            parentPath != null
+        ? _ImageFallbackThumbnail(
+            object: object,
+            path: parentPath!,
+            size: size,
+            fallback:
+                fallbackRequest == null || fallbackRequest.url == request?.url
+                    ? fallback
+                    : image(fallbackRequest, fallback))
+        : fallbackRequest == null || fallbackRequest.url == request?.url
             ? videoFallback
             : image(fallbackRequest, videoFallback);
     return SizedBox.square(
@@ -135,7 +148,10 @@ class _VideoFrameThumbnail extends StatefulWidget {
 
 class _VideoFrameThumbnailState extends State<_VideoFrameThumbnail> {
   late final Future<String?> _frame =
-      VideoThumbnailCache.instance.forObject(widget.path, widget.object);
+      PreviewHelper.isImage(widget.object.name ?? '')
+          ? VideoThumbnailCache.instance
+              .imageForObject(widget.path, widget.object)
+          : VideoThumbnailCache.instance.forObject(widget.path, widget.object);
   @override
   Widget build(BuildContext context) => FutureBuilder<String?>(
         future: _frame,
@@ -154,7 +170,13 @@ class _VideoFrameThumbnailState extends State<_VideoFrameThumbnail> {
               height: widget.size,
               fit: BoxFit.cover,
               cacheWidth: (widget.size * MediaQuery.devicePixelRatioOf(context))
-                  .round(), frameBuilder: (context, child, frame, synchronous) {
+                  .round()
+                  .clamp(1, 384),
+              cacheHeight:
+                  (widget.size * MediaQuery.devicePixelRatioOf(context))
+                      .round()
+                      .clamp(1, 384),
+              frameBuilder: (context, child, frame, synchronous) {
             if (frame != null)
               RuntimeDiagnostics.instance
                   .thumbnail(widget.memoryKey, RuntimeEvent.thumbnail_loaded);
@@ -166,4 +188,25 @@ class _VideoFrameThumbnailState extends State<_VideoFrameThumbnail> {
           });
         },
       );
+}
+
+class _ImageFallbackThumbnail extends StatelessWidget {
+  const _ImageFallbackThumbnail(
+      {required this.object,
+      required this.path,
+      required this.size,
+      required this.fallback});
+  final ObjectModel object;
+  final String path;
+  final double size;
+  final Widget fallback;
+  @override
+  Widget build(BuildContext context) => _VideoFrameThumbnail(
+      key: ValueKey(
+          'nas-image:${VideoThumbnailCache.identityFor(path, object)}'),
+      object: object,
+      path: path,
+      memoryKey: VideoThumbnailCache.identityFor(path, object),
+      size: size,
+      fallback: fallback);
 }

@@ -122,11 +122,14 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
       buttonBuilder: (context, showMenu) => CupertinoButton(
         onPressed: showMenu,
         padding: EdgeInsets.zero,
-        alignment: Alignment.centerRight,
-        child: Icon(
-          CupertinoIcons.ellipsis_circle,
-          size: CommonUtils.navIconSize,
-        ),
+        alignment: Alignment.center,
+        minSize: 44,
+        child: SizedBox.square(
+            dimension: 44,
+            child: Icon(
+              CupertinoIcons.ellipsis_circle,
+              size: 26,
+            )),
       ),
     );
   }
@@ -497,8 +500,9 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
   Widget _buildLandscapeInfo(Widget videoPlayer) {
     return Row(
       children: [
-        Container(width: 780.w, child: videoPlayer),
+        Expanded(flex: 3, child: videoPlayer),
         Expanded(
+          flex: 2,
           child: Column(
             children: [
               SizedBox(height: 30.h),
