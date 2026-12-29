@@ -84,10 +84,12 @@ void main() {
       await tester.pump();
       await entering;
       expect(pauses, 1);
+      expect(calls.where((call) => call.method == 'update'), isEmpty);
       expect(pip.presenting.value, false);
       final args =
           calls.singleWhere((call) => call.method == 'enter').arguments as Map;
       expect(args['rect'], [10.0, 20.0, 310.0, 200.0]);
+      expect(args['remainingMs'], inInclusiveRange(1, 10000));
       expect(args['sourceGeneration'], 7);
       expect(args['positionMs'], 1234);
       expect(args['engine'], 'avPlayer');

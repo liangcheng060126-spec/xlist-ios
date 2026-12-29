@@ -21,6 +21,7 @@ void main() {
     directory = await Directory.systemTemp.createTemp('xlist-thumbnail-test-');
   });
   tearDown(() async {
+    debugDefaultTargetPlatformOverride = null;
     messenger.setMockMethodCallHandler(channel, null);
     await directory.delete(recursive: true);
   });
@@ -100,6 +101,7 @@ void main() {
   test(
       'local consumers share work; only the last release cancels native generation',
       () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     final started = Completer<void>(), frame = Completer<String?>();
     var cancels = 0, generates = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
@@ -176,6 +178,47 @@ void main() {
       messenger.setMockMethodCallHandler(paths, null);
       debugDefaultTargetPlatformOverride = null;
     }
+  });
+
+  test(
+      'Android last release keeps an active decoder available for a returning row',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    final started = Completer<void>(), frame = Completer<String?>();
+    var generates = 0, cancels = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cacheDirectory') return directory.path;
+      if (call.method == 'cancel') {
+        cancels++;
+        return null;
+      }
+      if (call.method != 'generate') return null;
+      generates++;
+      if (!started.isCompleted) started.complete();
+      return frame.future;
+    });
+    final cache = VideoThumbnailCache(channel: channel);
+    LocalThumbnailRequest consumer() => cache.requestLocal(
+        uri: 'content://files/return',
+        name: 'return.mp4',
+        size: 1,
+        modified: 1);
+    final first = consumer();
+    await started.future;
+    first.cancel();
+    expect(await first.future, isNull);
+    final next = consumer();
+    // Ensure the returning consumer has passed the asynchronous cache lookup.
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(generates, 1);
+    expect(cancels, 0);
+    final file =
+        await File('${directory.path}/decoded.jpg').writeAsBytes(_jpeg);
+    frame.complete(file.path);
+    expect(await next.future, file.path);
+    expect(generates, 1);
+    next.cancel();
+    expect(cancels, 0);
   });
 
   test(

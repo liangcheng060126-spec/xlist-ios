@@ -29,8 +29,7 @@ class ObjectListItem extends StatefulWidget {
   _ObjectListItemState createState() => _ObjectListItemState();
 }
 
-class _ObjectListItemState extends State<ObjectListItem>
-    with AutomaticKeepAliveClientMixin {
+class _ObjectListItemState extends State<ObjectListItem> {
   ObjectModel get object => widget.object;
 
   /// 构建图标
@@ -41,7 +40,8 @@ class _ObjectListItemState extends State<ObjectListItem>
             (widget.parentPath != null &&
                 (PreviewHelper.isVideo(object.name ?? '') ||
                     (PreviewHelper.isImage(object.name ?? '') &&
-                        VideoThumbnailCache.instance.imageStoreEnabled))))) {
+                        VideoThumbnailCache
+                            .instance.imageThumbnailEnabled))))) {
       return Stack(
         alignment: Alignment.center,
         children: [
@@ -93,7 +93,7 @@ class _ObjectListItemState extends State<ObjectListItem>
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Container(
-          width: object.isDir! ? 750.w : 800.w,
+          width: (object.isDir == true) ? 750.w : 800.w,
           child: Text(
             object.name ?? '',
             maxLines: 2,
@@ -103,7 +103,7 @@ class _ObjectListItemState extends State<ObjectListItem>
         ),
         SizedBox(height: 7.h),
         Text(
-          '${modified}${object.isDir! ? '∞' : CommonUtils.formatFileSize(object.size!)}',
+          '${modified}${(object.isDir == true) ? '∞' : CommonUtils.formatFileSize((object.size ?? 0))}',
           style: Get.textTheme.bodySmall,
         ),
       ],
@@ -121,8 +121,6 @@ class _ObjectListItemState extends State<ObjectListItem>
 
   @override
   Widget build(BuildContext context) {
-    super.build(context); // AutomaticKeepAliveClientMixin
-
     return Container(
       padding: EdgeInsets.only(
           top: CommonUtils.isPad ? 5 : 20.r,
@@ -145,7 +143,4 @@ class _ObjectListItemState extends State<ObjectListItem>
       ),
     );
   }
-
-  @override
-  bool get wantKeepAlive => true;
 }

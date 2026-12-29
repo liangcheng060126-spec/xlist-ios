@@ -14,6 +14,7 @@ import 'package:xlist/database/dao/index.dart';
 import 'package:xlist/database/entity/index.dart';
 import 'package:xlist/models/object.dart';
 import 'package:xlist/pages/setting/controller.dart';
+import 'package:xlist/pages/image_preview/controller.dart';
 import 'package:xlist/services/database_service.dart';
 import 'package:xlist/services/dio_service.dart';
 import 'package:xlist/services/lan_thumbnail_store.dart';
@@ -24,7 +25,14 @@ class _Passwords extends Fake implements PasswordManagerDao {
   @override
   Future<List<PasswordManagerEntity>?> findPasswordManagerByPath(
           int serverId, String path) async =>
-      [];
+      path == '/private-directory'
+          ? [
+              PasswordManagerEntity(
+                  serverId: serverId,
+                  path: path,
+                  password: 'directory-secret-$serverId')
+            ]
+          : [];
 }
 
 class _Db extends Fake implements XlistDatabase {
@@ -53,6 +61,8 @@ class _Adapter implements HttpClientAdapter {
   bool existing = false, redirect = false, deny = false;
   String? directoryProvider = 'Local', thumbnailProvider = 'Local';
   bool corrupt = false, readCancelled = false;
+  bool oversized = false, metadataCancelled = false, readerMetadata = false;
+  Completer<void>? metadataStarted, metadataGate;
   void Function(RequestOptions)? afterRequest;
   Completer<void>? putGate, putStarted;
   Completer<void>? readGate, readStarted;
@@ -62,6 +72,25 @@ class _Adapter implements HttpClientAdapter {
       Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
     calls.add(options);
     afterRequest?.call(options);
+    if (options.uri.path == '/api/fs/get' &&
+        !(options.data as Map)['path']
+            .toString()
+            .contains('/.xlist-thumbnails') &&
+        metadataGate != null) {
+      if (metadataStarted?.isCompleted == false) metadataStarted!.complete();
+      await Future.any<void>([
+        metadataGate!.future,
+        if (cancelFuture != null)
+          cancelFuture.then((_) {
+            metadataCancelled = true;
+          }),
+      ]);
+      return ResponseBody.fromString(
+          jsonEncode({'code': 503, 'data': null}), 200,
+          headers: {
+            'content-type': ['application/json']
+          });
+    }
     if (options.method == 'PUT') {
       activePuts++;
       if (activePuts > maxPuts) maxPuts = activePuts;
@@ -85,14 +114,34 @@ class _Adapter implements HttpClientAdapter {
                 })
             ]));
       return ResponseBody.fromBytes(
-          corrupt ? [255, 216, 0, 0, 255, 217] : _jpeg, 200,
+          oversized
+              ? List.filled(512 * 1024 + 1, 0)
+              : corrupt
+                  ? [255, 216, 0, 0, 255, 217]
+                  : _jpeg,
+          200,
           headers: {
-            'content-type': ['image/jpeg']
+            'content-type': ['image/jpeg'],
+            if (oversized) 'content-length': ['${512 * 1024 + 1}'],
           });
     }
     var code = 200;
     Map<String, dynamic>? data;
-    if (options.uri.path.endsWith('/get')) {
+    if (readerMetadata && options.uri.path == '/api/me') {
+      data = {'role': 2, 'permission': 0};
+    } else if (readerMetadata &&
+        options.uri.path == '/api/fs/get' &&
+        !(options.data as Map)['path']
+            .toString()
+            .contains('/.xlist-thumbnails')) {
+      data = {
+        'name': 'large.jpg',
+        'size': 1234,
+        'type': 2,
+        'provider': 'Local',
+        'raw_url': 'http://192.168.1.2/original.jpg'
+      };
+    } else if (options.uri.path.endsWith('/get')) {
       final directory = (options.data as Map)['path']
           .toString()
           .endsWith('/.xlist-thumbnails');
@@ -193,6 +242,104 @@ void main() {
     expect(
         adapter.calls.every((call) => call.followRedirects == false), isTrue);
     expect(androidCalls, 0);
+  });
+  test(
+      'NAS disabled still generates a phone image thumbnail from a remote original',
+      () async {
+    Get.find<PreferencesStorage>().lanThumbnailStore.val = false;
+    final folder = await Directory('${root.path}/nas-disabled').create();
+    var generations = 0;
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method == 'cacheDirectory') return folder.path;
+      if (call.method == 'generateImage') {
+        generations++;
+        expect(call.arguments['url'], object().rawUrl);
+        expect(call.arguments['path'], isNull);
+        return (await File('${folder.path}/${call.arguments['key']}.jpg')
+                .writeAsBytes(_jpeg))
+            .path;
+      }
+      return null;
+    });
+    final cache = VideoThumbnailCache();
+    expect(cache.imageStoreEnabled, isFalse);
+    expect(await cache.imageForObject('/no-nas', object()), isNotNull);
+    expect(generations, 1);
+    expect(adapter.calls, isEmpty);
+  });
+  test('a NAS miss generates locally and asynchronously publishes image-v1',
+      () async {
+    final folder = await Directory('${root.path}/nas-miss').create();
+    var generations = 0;
+    final published = Completer<void>();
+    adapter.afterRequest = (request) {
+      if (request.uri.path.endsWith('/rename') && !published.isCompleted)
+        published.complete();
+    };
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method == 'cacheDirectory') return folder.path;
+      if (call.method == 'generateImage') {
+        generations++;
+        return (await File('${folder.path}/${call.arguments['key']}.jpg')
+                .writeAsBytes(_jpeg))
+            .path;
+      }
+      return null;
+    });
+    final cache = VideoThumbnailCache();
+    final output = await cache.imageForObject('/nas-miss', object());
+    expect(output, isNotNull);
+    await published.future.timeout(const Duration(seconds: 5));
+    expect(generations, 1);
+    expect(adapter.calls.any((call) => call.method == 'PUT'), isTrue);
+    expect((adapter.calls.last.data as Map)['name'],
+        '${LanThumbnailPolicy.imageKey(object())}.jpg');
+    adapter.calls.clear();
+    expect(await cache.imageForObject('/nas-miss', object()), output);
+    expect(generations, 1);
+  });
+  test('NAS policy checks, reads and writes share one metadata detail future',
+      () async {
+    adapter.existing = true;
+    var resolutions = 0;
+    final shared = LanThumbnailStore(
+        server: user.serverUrl.val,
+        token: user.token.val,
+        account: '4:one',
+        serverId: 4,
+        parent: '/metadata-once',
+        detail: () async {
+          resolutions++;
+          return object();
+        });
+    expect(await shared.allowed(), isTrue);
+    expect(await shared.readImage(root.path, 'c' * 64), isNotNull);
+    await shared.saveImage(jpeg.path);
+    expect(resolutions, 1);
+  });
+  test(
+      'a retired cache epoch cannot rename an old NAS upload and removes staging',
+      () async {
+    var current = true;
+    final shared = LanThumbnailStore(
+        server: user.serverUrl.val,
+        token: user.token.val,
+        account: '4:one',
+        serverId: 4,
+        parent: '/retired-upload',
+        detail: () async => object(),
+        isCurrent: () => current);
+    adapter.putGate = Completer<void>();
+    adapter.putStarted = Completer<void>();
+    final saving = shared.saveImage(jpeg.path);
+    await adapter.putStarted!.future;
+    current = false;
+    adapter.putGate!.complete();
+    await saving;
+    expect(adapter.calls.any((call) => call.uri.path.endsWith('/rename')),
+        isFalse);
+    expect(
+        adapter.calls.any((call) => call.uri.path.endsWith('/remove')), isTrue);
   });
   test('iOS video NAS reads are enabled without Android restore or save',
       () async {
@@ -305,12 +452,415 @@ void main() {
       expect(generations, 1);
       expect(adapter.readGate!.isCompleted, isFalse);
       expect(adapter.readCancelled, isTrue);
-      expect(await reading, isNull);
+      expect(await reading, file);
+      expect(await File((await reading)!).readAsBytes(), _jpeg);
       expect(adapter.calls.any((call) => call.method == 'PUT'), isFalse);
     } finally {
       adapter.readGate!.complete();
     }
   });
+  for (final image in [true, false]) {
+    for (final switchServer in [true, false]) {
+      test(
+          '${image ? 'image' : 'video'} metadata ${switchServer ? 'account switch' : 'scroll cancel'} releases its execution slot without retrying a new server',
+          () async {
+        Get.find<PreferencesStorage>().lanThumbnailStore.val = false;
+        adapter.metadataStarted = Completer<void>();
+        adapter.metadataGate = Completer<void>();
+        final folder =
+            await Directory('${root.path}/metadata-$image-$switchServer')
+                .create();
+        messenger.setMockMethodCallHandler(native, (call) async {
+          if (call.method == 'cacheDirectory') return folder.path;
+          if (call.method == 'generateImage' || call.method == 'generate') {
+            return (await File('${folder.path}/${call.arguments['key']}.jpg')
+                    .writeAsBytes(_jpeg))
+                .path;
+          }
+          return null;
+        });
+        final cache = VideoThumbnailCache(concurrency: 1);
+        final missing = object()..rawUrl = null;
+        if (!image) missing.name = 'movie.mp4';
+        final old = cache.requestObject('/private-directory', missing);
+        await adapter.metadataStarted!.future
+            .timeout(const Duration(seconds: 2));
+        final sent = adapter.calls.single;
+        expect(sent.uri.toString(), 'http://192.168.1.2/api/fs/get');
+        expect(sent.headers['Authorization'], 'token');
+        expect(sent.data['path'], '/private-directory/${missing.name}');
+        expect(sent.data['password'], 'directory-secret-4');
+        expect(sent.followRedirects, isFalse);
+        expect(sent.receiveTimeout, const Duration(seconds: 10));
+        if (switchServer) {
+          user.serverUrl.val = 'http://192.168.1.99';
+          user.token.val = 'replacement';
+          user.serverId.val = 99;
+          user.id.val = 'two';
+        } else {
+          old.cancel();
+        }
+        expect(await old.future.timeout(const Duration(seconds: 1)), isNull);
+        final next = cache.requestObject('/next', object()..name = 'next.jpg');
+        expect(
+            await next.future.timeout(const Duration(seconds: 2)), isNotNull);
+        expect(adapter.metadataCancelled, isTrue);
+        expect(adapter.metadataGate!.isCompleted, isFalse);
+        expect(adapter.calls, hasLength(1));
+        adapter.metadataGate!.complete();
+        old.cancel();
+        next.cancel();
+      });
+    }
+  }
+
+  test(
+      'oversized NAS download cancels only its child token and falls back to ImageIO',
+      () async {
+    adapter.existing = true;
+    adapter.oversized = true;
+    final folder = await Directory('${root.path}/oversized-nas').create();
+    var generated = 0;
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method == 'cacheDirectory') return folder.path;
+      if (call.method == 'generateImage') {
+        generated++;
+        return (await File('${folder.path}/${call.arguments['key']}.jpg')
+                .writeAsBytes(_jpeg))
+            .path;
+      }
+      return null;
+    });
+    final task = LanThumbnailReadTask(generation: 1, isCurrent: () => true);
+    expect(
+        await store('/oversize-parent').readImage(folder.path, 'e' * 64, task),
+        isNull);
+    expect(task.valid, isTrue);
+    expect(task.cancelToken.isCancelled, isFalse);
+    final nas = adapter.calls.last;
+    expect(nas.cancelToken!.isCancelled, isTrue);
+    expect(identical(nas.cancelToken, task.cancelToken), isFalse);
+    final output = await VideoThumbnailCache()
+        .imageForObject('/oversize-fallback', object());
+    expect(output, isNotNull);
+    expect(await File(output!).readAsBytes(), _jpeg);
+    expect(generated, 1);
+  });
+
+  test(
+      'a new NAS publication requests immediate native maintenance; cache hits do not',
+      () async {
+    adapter.existing = true;
+    final folder =
+        await Directory('${root.path}/published-maintenance').create();
+    final touches = <Map>[];
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method == 'cacheDirectory') return folder.path;
+      if (call.method == 'touch') touches.add(call.arguments as Map);
+      return null;
+    });
+    final cache = VideoThumbnailCache();
+    final first = await cache.imageForObject('/published', object());
+    expect(first, isNotNull);
+    expect(touches.single['published'], isTrue);
+    expect(await cache.imageForObject('/published', object()), first);
+    await Future<void>.delayed(Duration.zero);
+    expect(touches, hasLength(2));
+    expect(touches.last['published'], isNull);
+  });
+
+  test(
+      'reader joins an active native generation without replacing it or acquiring an original lease',
+      () async {
+    Get.find<PreferencesStorage>().lanThumbnailStore.val = false;
+    final folder = await Directory('${root.path}/native-join').create();
+    final started = Completer<void>(), gate = Completer<void>();
+    var generations = 0, leases = 0, cancels = 0;
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method == 'cacheDirectory') return folder.path;
+      if (call.method == 'cancel') cancels++;
+      if (call.method == 'generateImage') {
+        generations++;
+        started.complete();
+        await gate.future;
+        return (await File('${folder.path}/${call.arguments['key']}.jpg')
+                .writeAsBytes(_jpeg))
+            .path;
+      }
+      return null;
+    });
+    final cache = VideoThumbnailCache();
+    final list = cache.requestObject('/native-join', object());
+    await started.future;
+    final reader =
+        cache.requestViewedImage('/native-join', object(), (generate) {
+      leases++;
+      return generate(jpeg.path);
+    });
+    gate.complete();
+    expect(await reader.future, await list.future);
+    expect(generations, 1);
+    expect(leases, 0);
+    expect(cancels, 0);
+    reader.cancel();
+    list.cancel();
+  });
+
+  test(
+      'viewed originals acquire leases only after a slot and cancelled queued tasks never acquire',
+      () async {
+    Get.find<PreferencesStorage>().lanThumbnailStore.val = false;
+    final folder = await Directory('${root.path}/queued-reader').create();
+    final started = Completer<void>(), gate = Completer<void>();
+    var leases = 0, activeLeases = 0, generations = 0;
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method == 'cacheDirectory') return folder.path;
+      if (call.method == 'generateImage') {
+        generations++;
+        if (generations == 1) {
+          started.complete();
+          await gate.future;
+        }
+        if (call.arguments['path'] != null) expect(activeLeases, 1);
+        return (await File('${folder.path}/${call.arguments['key']}.jpg')
+                .writeAsBytes(_jpeg))
+            .path;
+      }
+      return null;
+    });
+    final cache = VideoThumbnailCache(concurrency: 1);
+    final blocker = cache.requestObject('/occupied', object());
+    await started.future;
+    Future<String?> lease(Future<String?> Function(String) generate) async {
+      leases++;
+      activeLeases++;
+      try {
+        return await generate(jpeg.path);
+      } finally {
+        activeLeases--;
+      }
+    }
+
+    final cancelled =
+        cache.requestViewedImage('/cancelled-reader', object(), lease);
+    final waiting =
+        cache.requestViewedImage('/waiting-reader', object(), lease);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(leases, 0);
+    cancelled.cancel();
+    expect(await cancelled.future, isNull);
+    gate.complete();
+    expect(await blocker.future, isNotNull);
+    expect(await waiting.future, isNotNull);
+    expect(leases, 1);
+    expect(activeLeases, 0);
+    expect(generations, 2);
+    blocker.cancel();
+    waiting.cancel();
+  });
+
+  testWidgets(
+      'closing the reader cancels queued viewed work before acquiring or downloading an original',
+      (tester) async {
+    Get.find<PreferencesStorage>().lanThumbnailStore.val = false;
+    adapter.readerMetadata = true;
+    final folder = (await tester
+        .runAsync(() => Directory('${root.path}/controller-queue').create()))!;
+    final gate = Completer<void>();
+    var generations = 0;
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method == 'cacheDirectory') return folder.path;
+      if (call.method == 'generateImage') {
+        generations++;
+        await gate.future;
+        return (await File('${folder.path}/${call.arguments['key']}.jpg')
+                .writeAsBytes(_jpeg))
+            .path;
+      }
+      return null;
+    });
+    await tester.runAsync(() => VideoThumbnailCache.instance.clearCache());
+    await tester
+        .pumpWidget(const GetMaterialApp(home: Scaffold(body: Text('home'))));
+    unawaited(
+        Get.to<void>(() => const Scaffold(body: Text('reader')), arguments: {
+      'path': '/controller-reader',
+      'name': 'large.jpg',
+      'objects': [object()],
+    }));
+    await tester.pumpAndSettle();
+    final controller = ImagePreviewController();
+    final blockers = <LocalThumbnailRequest>[];
+    try {
+      await tester.runAsync(controller.loadImages);
+      expect(controller.ready.value, isTrue);
+      expect(controller.pictures, hasLength(1));
+      blockers.add(
+          VideoThumbnailCache.instance.requestObject('/block-1', object()));
+      blockers.add(
+          VideoThumbnailCache.instance.requestObject('/block-2', object()));
+      for (var i = 0; i < 40 && generations < 2; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)));
+      }
+      expect(generations, 2);
+      controller.pictures.single.onLoaded!();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(generations, 2);
+      expect(adapter.calls.any((call) => call.uri.path == '/original.jpg'),
+          isFalse);
+      controller.onDelete();
+      gate.complete();
+      var completed = false;
+      final results = Future.wait(blockers.map((request) => request.future))
+          .then((_) => completed = true);
+      for (var i = 0; i < 40 && !completed; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)));
+      }
+      expect(completed, isTrue);
+      await results;
+      expect(generations, 2);
+      expect(adapter.calls.any((call) => call.uri.path == '/original.jpg'),
+          isFalse);
+      expect(tester.takeException(), isNull);
+    } finally {
+      if (!gate.isCompleted) gate.complete();
+      if (!controller.isClosed) controller.onDelete();
+      for (final request in blockers) {
+        request.cancel();
+      }
+      await tester.runAsync(() => VideoThumbnailCache.instance.clearCache());
+      await tester.pumpWidget(const SizedBox());
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  test('closing a queued reader preserves a list subscription for the same key',
+      () async {
+    Get.find<PreferencesStorage>().lanThumbnailStore.val = false;
+    final folder = await Directory('${root.path}/cancel-reader-list').create();
+    final started = Completer<void>(), gate = Completer<void>();
+    var generations = 0, leases = 0;
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method == 'cacheDirectory') return folder.path;
+      if (call.method == 'generateImage') {
+        generations++;
+        if (generations == 1) {
+          started.complete();
+          await gate.future;
+        }
+        expect(call.arguments['path'], isNull);
+        return (await File('${folder.path}/${call.arguments['key']}.jpg')
+                .writeAsBytes(_jpeg))
+            .path;
+      }
+      return null;
+    });
+    final cache = VideoThumbnailCache(concurrency: 1);
+    final blocker = cache.requestObject('/block-reader-list', object());
+    await started.future;
+    final reader =
+        cache.requestViewedImage('/reader-list', object(), (generate) {
+      leases++;
+      return generate(jpeg.path);
+    });
+    final list = cache.requestObject('/reader-list', object());
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    reader.cancel();
+    expect(await reader.future, isNull);
+    gate.complete();
+    expect(await blocker.future, isNotNull);
+    expect(await list.future, isNotNull);
+    expect(leases, 0);
+    expect(generations, 2);
+    blocker.cancel();
+    list.cancel();
+  });
+
+  test(
+      'reader takeover during fallback metadata preserves all waiting list results',
+      () async {
+    Get.find<PreferencesStorage>().lanThumbnailStore.val = false;
+    adapter.metadataStarted = Completer<void>();
+    adapter.metadataGate = Completer<void>();
+    final folder = await Directory('${root.path}/fallback-takeover').create();
+    var nativeCancels = 0, localGenerations = 0;
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method == 'cacheDirectory') return folder.path;
+      if (call.method == 'cancel') nativeCancels++;
+      if (call.method == 'generateImage') {
+        if (call.arguments['url'] != null) {
+          throw PlatformException(code: 'DOWNLOAD_REJECTED');
+        }
+        localGenerations++;
+        expect(call.arguments['path'], jpeg.path);
+        return (await File('${folder.path}/${call.arguments['key']}.jpg')
+                .writeAsBytes(_jpeg))
+            .path;
+      }
+      return null;
+    });
+    final item = object()
+      ..rawUrl = null
+      ..thumb = '/unavailable-thumb';
+    final cache = VideoThumbnailCache(concurrency: 1);
+    final first = cache.requestObject('/fallback-takeover', item);
+    final second = cache.requestObject('/fallback-takeover', item);
+    await adapter.metadataStarted!.future.timeout(const Duration(seconds: 2));
+    final reader = cache.requestViewedImage(
+        '/fallback-takeover', item, (generate) => generate(jpeg.path));
+    final file = await reader.future.timeout(const Duration(seconds: 2));
+    expect(file, isNotNull);
+    expect(await first.future, file);
+    expect(await second.future, file);
+    expect(localGenerations, 1);
+    expect(nativeCancels, 0);
+    expect(adapter.metadataCancelled, isTrue);
+    expect(adapter.metadataGate!.isCompleted, isFalse);
+    adapter.metadataGate!.complete();
+    first.cancel();
+    second.cancel();
+    reader.cancel();
+  });
+
+  test(
+      'failed explicit thumb without raw_url resolves original metadata only for native fallback',
+      () async {
+    Get.find<PreferencesStorage>().lanThumbnailStore.val = false;
+    adapter.readerMetadata = true;
+    final folder = await Directory('${root.path}/missing-raw-thumb').create();
+    final urls = <String>[];
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method == 'cacheDirectory') return folder.path;
+      if (call.method == 'generateImage') {
+        urls.add(call.arguments['url'] as String);
+        if (urls.length == 1) {
+          throw PlatformException(code: 'DOWNLOAD_REJECTED');
+        }
+        return (await File('${folder.path}/${call.arguments['key']}.jpg')
+                .writeAsBytes(_jpeg))
+            .path;
+      }
+      return null;
+    });
+    final item = object()
+      ..rawUrl = null
+      ..thumb = '/thumb?sign=explicit';
+    final output =
+        await VideoThumbnailCache().imageForObject('/missing-raw', item);
+    expect(output, isNotNull);
+    expect(urls, [
+      'http://192.168.1.2/thumb?sign=explicit',
+      'http://192.168.1.2/original.jpg'
+    ]);
+    expect(adapter.calls, hasLength(1));
+    expect(
+        await Directory('${root.path}/libCachedImageData').exists(), isFalse);
+  });
+
   test('damaged NAS JPEG falls back to local generation and briefly backs off',
       () async {
     adapter.existing = true;

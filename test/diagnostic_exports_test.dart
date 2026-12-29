@@ -29,12 +29,41 @@ void main() {
           'headers',
           'path'
         ])
-          key: secrets
+          key: secrets,
+        'events': [
+          {
+            'event': 'pip_failed',
+            'data': {
+              'engine': 'sampleBuffer',
+              'framePath': 'direct',
+              'reason': 'renderer_failed',
+              'phase': 'active',
+              'appState': 'background',
+              'elapsed': 'lt5000',
+              'id': secrets[3],
+              'headers': {'Authorization': secrets[5]},
+              'NSError.userInfo': secrets,
+              'attempt': 817711,
+              'generation': 817712,
+              'playerId': 817713,
+              'fallbackReason': 'https://10.0.2.1/media-private.mp4',
+            }
+          }
+        ],
       });
       final file = await service.export(report, generation: service.generation);
       expect(file, isNotNull);
       final output = await file!.readAsString();
-      for (final secret in secrets) {
+      expect(output, contains('renderer_failed'));
+      for (final secret in [
+        ...secrets,
+        'https://',
+        '10.0.2.1',
+        'media-private.mp4',
+        'playerId',
+        'generation',
+        'userInfo'
+      ]) {
         expect(output, isNot(contains(secret)));
       }
     } finally {

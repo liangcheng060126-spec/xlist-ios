@@ -25,11 +25,15 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Delivery and controls run on main. Finish after rendering (or dropping) the
-// frame so the decoder can coalesce all intervening frames into one slot.
+// Controls and state changes run on main. Only consumePipFrame runs on the
+// subscription's serial queue. Finish once after enqueue or drop.
 @protocol FijkPipFrameConsumer <NSObject>
-- (void)consumePipFrame:(CVPixelBufferRef)frame completion:(void (^)(void))completion
-    NS_SWIFT_NAME(consumePipFrame(_:completion:));
+@property(nonatomic, readonly, strong) dispatch_queue_t deliveryQueue;
+- (void)updatePipRotation:(NSInteger)rotation playing:(BOOL)playing seeking:(BOOL)seeking
+    NS_SWIFT_NAME(updatePipRotation(_:playing:seeking:));
+- (void)consumePipFrame:(CVPixelBufferRef)frame snapshot:(BOOL)snapshot completion:(void (^)(void))completion
+    NS_SWIFT_NAME(consumePipFrame(_:snapshot:completion:));
+- (void)invalidatePipFrames;
 @end
 
 @interface FijkPipSubscription : NSObject
@@ -49,6 +53,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)pause;
 - (void)seekToMs:(int64_t)position completion:(void (^)(void))completion
     NS_SWIFT_NAME(seek(toMs:completion:));
+@property(atomic, readonly) double lastSourceFrame;
+- (void)suppressTexture:(BOOL)suppress NS_SWIFT_NAME(suppressTexture(_:));
 - (void)requestCurrentFrame;
 - (void)cancel;
 @end

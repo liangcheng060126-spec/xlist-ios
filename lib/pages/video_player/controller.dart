@@ -622,17 +622,26 @@ class VideoPlayerController extends SuperController {
     _requestingPip = pictureInPicture.ios;
     _resumeTimer?.cancel();
     try {
-      if (source == null) {
+      Rect? resolveSource() {
         final render = fijkViewKey.currentContext?.findRenderObject();
-        if (render is RenderBox && render.hasSize) {
-          source = render.localToGlobal(Offset.zero) & render.size;
+        if (render is RenderBox && render.attached && render.hasSize) {
+          return render.localToGlobal(Offset.zero) & render.size;
         }
+        return null;
       }
-      await pictureInPicture.update(
+
+      final update = pictureInPicture.update(
           ready: player.value.prepared,
           playing: player.state == FijkState.started,
           size: player.value.size);
+      if (pictureInPicture.ios) {
+        unawaited(update);
+      } else {
+        await update;
+        source ??= resolveSource();
+      }
       await pictureInPicture.enter(
+          resolveSource: resolveSource,
           playerId: player.idSync,
           hasFirstFrame: player.value.videoRenderStart,
           durationMs: player.value.duration.inMilliseconds,

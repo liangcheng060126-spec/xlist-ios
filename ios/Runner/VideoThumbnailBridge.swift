@@ -14,21 +14,41 @@ final class VideoThumbnailBridge {
     private var jobs: [String: Job] = [:]
     private var waiting: [Job] = []
     private var running = 0
+    // Accessed only on files; hits do not enumerate/sort the cache directory.
+    private var touched: [String: Date] = [:]
+    private var lastMaintenance = Date.distantPast
     private final class Job {
         let key: String
         var generation = 0
         let arguments: [String: Any]
         let reply: NativeReply
+        let publicationLock = NSLock()
+        var image = false
+        var workspace: URL?
+        var download: ThumbnailImageDownload?
         var factory: MediaAssetFactory?
         var generator: AVAssetImageGenerator?
         var timeout: DispatchWorkItem?
-        var done = false
+        private var completed = false
+        var done: Bool { publicationLock.lock(); defer { publicationLock.unlock() }; return completed }
+        func retire() { publicationLock.lock(); completed = true; publicationLock.unlock() }
+        func publish(_ action: () throws -> Void) throws {
+            publicationLock.lock(); defer { publicationLock.unlock() }
+            guard !completed else { throw NativeFailure("CANCELLED") }
+            try action()
+        }
         init(key: String, arguments: [String: Any], reply: NativeReply) {
             self.key = key; self.arguments = arguments; self.reply = reply
         }
     }
     init(messenger: FlutterBinaryMessenger) {
         channel = FlutterMethodChannel(name: "io.xlist/video_thumbnail", binaryMessenger: messenger)
+        files.async {
+            do {
+                try self.cleanWorkspaces()
+                _ = try self.prune(self.directory())
+            } catch { /* Lazy requests report storage failures through NativeReply. */ }
+        }
         channel.setMethodCallHandler { [weak self] call, callback in
             let reply = NativeReply(callback)
             guard let self = self else { reply.fail(NativeFailure("UNAVAILABLE")); return }
@@ -41,6 +61,16 @@ final class VideoThumbnailBridge {
         let url = caches.appendingPathComponent("video_thumbnails", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
         return url
+    }
+    private func workspaceRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("xlist_thumbnail_work", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: nil)
+        return root
+    }
+    private func cleanWorkspaces() throws {
+        for file in try FileManager.default.contentsOfDirectory(at: workspaceRoot(), includingPropertiesForKeys: nil) {
+            try? FileManager.default.removeItem(at: file)
+        }
     }
     private func handle(_ call: FlutterMethodCall, reply: NativeReply) throws {
         if ["supported", "cacheDirectory", "cacheStats", "clearCache"].contains(call.method) {
@@ -55,12 +85,14 @@ final class VideoThumbnailBridge {
                         for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
                             try FileManager.default.removeItem(at: file)
                         }
+                        try self.cleanWorkspaces()
+                        self.touched.removeAll()
                         reply.send(nil)
                     } else if call.method == "cacheStats" {
                         let stats = try self.prune(directory)
                         reply.send(["bytes": stats.0, "count": stats.1])
                     } else if call.method == "supported" { reply.send(true) }
-                    else { _ = try self.prune(directory); reply.send(directory.path) }
+                    else { reply.send(directory.path) }
                 } catch { reply.fail(error) }
             }
             return
@@ -78,38 +110,29 @@ final class VideoThumbnailBridge {
                 do {
                     let directory = try self.directory()
                     let output = directory.appendingPathComponent(key + ".jpg")
-                    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: output.path)
-                    _ = try self.prune(directory)
+                    let now = Date()
+                    if now.timeIntervalSince(self.touched[key] ?? .distantPast) >= 30 {
+                        try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: output.path)
+                        self.touched[key] = now
+                    }
+                    if args["published"] as? Bool == true || now.timeIntervalSince(self.lastMaintenance) >= 60 { _ = try self.prune(directory) }
+                    if self.touched.count > 600 { self.touched = self.touched.filter { now.timeIntervalSince($0.value) < 60 } }
                     reply.send(nil)
                 } catch { reply.fail(error) }
             }
             return
         }
+        guard ["generate", "generateImage"].contains(call.method) else { reply.send(FlutterMethodNotImplemented); return }
         if call.method == "generateImage" {
-            guard let path = args["path"] as? String, path.hasPrefix("/") else { throw NativeFailure("INVALID_ARGS") }
-            let generation = epoch()
-            files.async {
-                do {
-                    guard generation == self.epoch() else { throw NativeFailure("CANCELLED") }
-                    let output = try self.directory().appendingPathComponent(key + ".jpg")
-                    try autoreleasepool {
-                        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL,
-                            [kCGImageSourceShouldCache: false] as CFDictionary),
-                            let image = CGImageSourceCreateThumbnailAtIndex(source, 0,
-                                [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                 kCGImageSourceCreateThumbnailWithTransform: true,
-                                 kCGImageSourceShouldCacheImmediately: true,
-                                 kCGImageSourceThumbnailMaxPixelSize: 480] as CFDictionary) else { throw NativeFailure("DECODE_FAILED") }
-                        try self.write(image, to: output, generation: generation)
-                    }
-                    reply.send(output.path)
-                } catch { reply.fail(error) }
-            }
-            return
-        }
-        guard call.method == "generate", args["url"] is String else { reply.send(FlutterMethodNotImplemented); return }
-        guard jobs[key] == nil, waiting.count < 24 else { throw NativeFailure("BUSY") }
+            let path = args["path"] as? String
+            let remote = args["url"] as? String
+            guard (path != nil) != (remote != nil),
+                  path == nil || (path?.hasPrefix("/") == true && args["headers"] == nil),
+                  remote == nil || ThumbnailImageDownload.validURL(remote!) != nil else { throw NativeFailure("INVALID_ARGS") }
+        } else if !(args["url"] is String) { throw NativeFailure("INVALID_ARGS") }
+        guard jobs[key] == nil, jobs.count < 24 else { throw NativeFailure("BUSY") }
         let job = Job(key: key, arguments: args, reply: reply)
+        job.image = call.method == "generateImage"
         job.generation = epoch()
         jobs[key] = job
         waiting.append(job)
@@ -125,7 +148,7 @@ final class VideoThumbnailBridge {
                 self.finish(job, error: NativeFailure("TIMEOUT"))
             }
             job.timeout = timeout
-            DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: timeout)
+            DispatchQueue.main.asyncAfter(deadline: .now() + (job.image ? 30 : 12), execute: timeout)
             prepare(job)
         }
     }
@@ -141,6 +164,7 @@ final class VideoThumbnailBridge {
                 DispatchQueue.main.async { [weak self, weak job] in
                     guard let self = self, let job = job, !job.done else { return }
                     if valid { self.finish(job, output: output.path); return }
+                    if job.image { self.prepareImage(job, output: output); return }
                     do {
                         let format = (job.arguments["format"] as? String ?? "").lowercased()
                         guard !["mkv", "avi", "flv", "wmv", "rmvb", "iso"].contains(format) else {
@@ -177,22 +201,83 @@ final class VideoThumbnailBridge {
             }
         }
     }
-    // A fresh ImageIO destination carries only pixels, never source EXIF or GPS.
-    private func write(_ image: CGImage, to output: URL, generation: Int) throws {
-        var encoded: Data?
-        for quality in [0.78, 0.6, 0.4, 0.2] {
-            let data = NSMutableData()
-            guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else { throw NativeFailure("DECODE_FAILED") }
-            CGImageDestinationAddImage(destination, image,
-                [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
-            if CGImageDestinationFinalize(destination), data.length > 0, data.length <= 512 * 1024 { encoded = data as Data; break }
+    private func prepareImage(_ job: Job, output: URL) {
+        if let path = job.arguments["path"] as? String {
+            downsample(job, original: URL(fileURLWithPath: path), output: output)
+            return
         }
-        guard let data = encoded else { throw NativeFailure("DECODE_FAILED") }
-        // All disk operations run on files. A clear queued during this write
-        // removes it afterward; later old-generation writes fail this check.
-        guard generation == epoch() else { throw NativeFailure("CANCELLED") }
-        try data.write(to: output, options: .atomic)
+        files.async {
+            do {
+                guard job.generation == self.epoch(), !job.done else { throw NativeFailure("CANCELLED") }
+                let workspace = try self.workspaceRoot().appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true, attributes: nil)
+                DispatchQueue.main.async {
+                    guard !job.done else { self.files.async { try? FileManager.default.removeItem(at: workspace) }; return }
+                    job.workspace = workspace
+                    let download = ThumbnailImageDownload(destination: workspace.appendingPathComponent("original")) { result in
+                        guard !job.done else { return }
+                        switch result {
+                        case .success(let original): self.downsample(job, original: original, output: output)
+                        case .failure(let error): self.finish(job, error: error)
+                        }
+                    }
+                    job.download = download
+                    download.start(job.arguments["url"] as? String ?? "", headers: job.arguments["headers"] as? [String: String] ?? [:])
+                }
+            } catch { DispatchQueue.main.async { self.finish(job, error: error) } }
+        }
+    }
+    private func downsample(_ job: Job, original: URL, output: URL) {
+        files.async {
+            do {
+                defer { if job.arguments["url"] != nil { try? FileManager.default.removeItem(at: original) } }
+                try autoreleasepool {
+                    guard !job.done, job.generation == self.epoch() else { throw NativeFailure("CANCELLED") }
+                    guard let source = CGImageSourceCreateWithURL(original as CFURL,
+                        [kCGImageSourceShouldCache: false] as CFDictionary) else { throw NativeFailure("DECODE_FAILED") }
+                    var chosen: Data?
+                    for pixels in [480, 384] {
+                        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0,
+                            [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                             kCGImageSourceCreateThumbnailWithTransform: true,
+                             kCGImageSourceShouldCacheImmediately: true,
+                             kCGImageSourceThumbnailMaxPixelSize: pixels] as CFDictionary) else { throw NativeFailure("DECODE_FAILED") }
+                        for quality in (pixels == 480 ? [0.76, 0.62, 0.48] : [0.62, 0.48, 0.36]) {
+                            let data = try self.jpeg(image, quality: quality)
+                            if data.count <= 128 * 1024 { chosen = data }
+                            if data.count <= 40 * 1024 { break }
+                        }
+                        if let data = chosen, data.count <= 40 * 1024 { break }
+                    }
+                    guard let data = chosen else { throw NativeFailure("DECODE_FAILED") }
+                    try self.publish(data, to: output, job: job)
+                }
+                DispatchQueue.main.async { self.finish(job, output: output.path) }
+            } catch { DispatchQueue.main.async { self.finish(job, error: error) } }
+        }
+    }
+    // A fresh ImageIO destination carries pixels only, never source EXIF/GPS.
+    private func jpeg(_ image: CGImage, quality: Double) throws -> Data {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else { throw NativeFailure("DECODE_FAILED") }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(destination), data.length > 0 else { throw NativeFailure("DECODE_FAILED") }
+        return data as Data
+    }
+    private func publish(_ data: Data, to output: URL, job: Job) throws {
+        try job.publish {
+            self.generationLock.lock(); defer { self.generationLock.unlock() }
+            guard job.generation == self.generation else { throw NativeFailure("CANCELLED") }
+            try data.write(to: output, options: .atomic)
+        }
         _ = try prune(output.deletingLastPathComponent())
+    }
+    private func write(_ image: CGImage, to output: URL, job: Job) throws {
+        for quality in [0.76, 0.62, 0.48, 0.36] {
+            let data = try jpeg(image, quality: quality)
+            if data.count <= 128 * 1024 { try publish(data, to: output, job: job); return }
+        }
+        throw NativeFailure("DECODE_FAILED")
     }
     @discardableResult private func prune(_ directory: URL) throws -> (Int64, Int) {
         let manager = FileManager.default
@@ -203,9 +288,11 @@ final class VideoThumbnailBridge {
             let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey])
             if values.isRegularFile == true { entries.append((url, Int64(values.fileSize ?? 0), values.contentModificationDate ?? .distantPast)) }
         }
-        entries.sort { $0.2 < $1.2 }
         var bytes = entries.reduce(Int64(0)) { $0 + $1.1 }
         var count = entries.count
+        lastMaintenance = Date()
+        if bytes <= 48 * 1024 * 1024 && count <= 300 { return (bytes, count) }
+        entries.sort { $0.2 < $1.2 }
         for entry in entries {
             if bytes <= 48 * 1024 * 1024 && count <= 300 { break }
             try manager.removeItem(at: entry.0)
@@ -238,7 +325,7 @@ final class VideoThumbnailBridge {
             self.files.async { [weak self, weak job] in
                 guard let self = self, let job = job else { return }
                 let written: Bool = autoreleasepool {
-                    do { try self.write(image, to: output, generation: job.generation); return true }
+                    do { try self.write(image, to: output, job: job); return true }
                     catch { return false }
                 }
                 DispatchQueue.main.async { [weak self, weak job] in
@@ -251,15 +338,125 @@ final class VideoThumbnailBridge {
     }
     private func finish(_ job: Job, output: String? = nil, error: Error? = nil) {
         guard !job.done else { return }
-        job.done = true
+        job.retire()
         let queued = waiting.contains { $0 === job }
         waiting.removeAll { $0 === job }
         job.timeout?.cancel(); job.timeout = nil
+        job.download?.cancel(); job.download = nil
+        if let workspace = job.workspace { files.async { try? FileManager.default.removeItem(at: workspace) } }
+        job.workspace = nil
         job.generator?.cancelAllCGImageGeneration(); job.generator = nil
         job.factory?.invalidate(); job.factory = nil
         jobs.removeValue(forKey: job.key)
         if !queued { running -= 1 }
         if let error = error { job.reply.fail(error) } else { job.reply.send(output) }
         drain()
+    }
+}
+
+/// URLSession streams directly to disk. Delegate callbacks are serialized on main.
+private final class ThumbnailImageDownload: NSObject, URLSessionDownloadDelegate {
+    private static let limit: Int64 = 100 * 1024 * 1024
+    private let destination: URL
+    private let completion: (Result<URL, Error>) -> Void
+    private var session: URLSession?
+    private var task: URLSessionDownloadTask?
+    private var stopped = false
+    private var redirects = 0
+    private var received: Int64 = 0
+    init(destination: URL, completion: @escaping (Result<URL, Error>) -> Void) {
+        self.destination = destination; self.completion = completion
+    }
+    static func validURL(_ raw: String) -> URL? {
+        guard let url = URL(string: raw), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host?.isEmpty == false, url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+    func start(_ raw: String, headers: [String: String]) {
+        guard let url = Self.validURL(raw) else { finish(.failure(NativeFailure("INVALID_ARGS"))); return }
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 15 // Idle budget, separate from the bridge's total 30s.
+        config.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
+        self.session = session
+        var request = URLRequest(url: url)
+        request.allHTTPHeaderFields = headers
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        task = session.downloadTask(with: request)
+        task?.resume()
+    }
+    func cancel() {
+        stopped = true
+        task?.cancel(); task = nil
+        session?.invalidateAndCancel(); session = nil
+    }
+    private func finish(_ result: Result<URL, Error>) {
+        guard !stopped else { return }
+        cancel()
+        completion(result)
+    }
+    private func header(_ name: String, response: HTTPURLResponse) -> String? {
+        // allHeaderFields is compatible with iOS 12, including mixed-case keys.
+        return response.allHeaderFields.first { String(describing: $0.key).caseInsensitiveCompare(name) == .orderedSame }
+            .map { String(describing: $0.value) }
+    }
+    private func checked(_ response: URLResponse?, actual: Int64? = nil) -> Bool {
+        guard let response = response as? HTTPURLResponse, (200...299).contains(response.statusCode) else { return false }
+        if response.expectedContentLength > Self.limit { return false }
+        if let length = header("Content-Length", response: response) {
+            guard let declared = Int64(length), declared >= 0, declared <= Self.limit else { return false }
+            if let actual = actual, declared != actual { return false }
+        }
+        if let actual = actual, (actual <= 0 || actual > Self.limit || (received > 0 && received != actual)) { return false }
+        return true
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard !stopped, redirects < 5, let from = response.url, let to = request.url,
+              Self.validURL(to.absoluteString) != nil,
+              !(from.scheme?.lowercased() == "https" && to.scheme?.lowercased() != "https") else {
+            completionHandler(nil); finish(.failure(NativeFailure("REDIRECT_REJECTED"))); return
+        }
+        redirects += 1
+        var next = request
+        func port(_ url: URL) -> Int { url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80) }
+        if from.scheme?.lowercased() != to.scheme?.lowercased() || from.host?.lowercased() != to.host?.lowercased() || port(from) != port(to) {
+            for name in next.allHTTPHeaderFields?.keys.map({ $0 }) ?? [] {
+                if ["authorization", "cookie", "referer"].contains(name.lowercased()) { next.setValue(nil, forHTTPHeaderField: name) }
+            }
+        }
+        completionHandler(next)
+    }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        received = totalBytesWritten
+        if !stopped && (received > Self.limit || totalBytesExpectedToWrite > Self.limit || !checked(downloadTask.response)) {
+            finish(.failure(NativeFailure("DOWNLOAD_REJECTED")))
+        }
+    }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard !stopped else { return }
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: location.path)
+            guard let size = attributes[.size] as? NSNumber, checked(downloadTask.response, actual: size.int64Value) else {
+                throw NativeFailure("DOWNLOAD_REJECTED")
+            }
+            try FileManager.default.moveItem(at: location, to: destination)
+            finish(.success(destination))
+        } catch { finish(.failure(error)) }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if !stopped { finish(.failure(error ?? NativeFailure("DOWNLOAD_REJECTED"))) }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
+            completionHandler(.performDefaultHandling, nil)
+        } else { completionHandler(.cancelAuthenticationChallenge, nil) }
     }
 }

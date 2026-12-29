@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -79,7 +80,14 @@ class LanThumbnailReadTask {
 class LanThumbnailStore {
   final String server, token, account, parent;
   final int serverId;
-  final Future<ObjectModel> Function() detail;
+  final bool Function()? isCurrent;
+  final Future<ObjectModel> Function() _resolveDetail;
+  Future<ObjectModel>? _metadata;
+  Future<ObjectModel> detail() => _metadata ??=
+          _resolveDetail().catchError((Object error, StackTrace stack) {
+        _metadata = null;
+        Error.throwWithStackTrace(error, stack);
+      });
   static Future<void> _writes = Future.value();
   static final _pending = <String>{};
   static final _denied = <String, DateTime>{};
@@ -120,8 +128,11 @@ class LanThumbnailStore {
       required this.account,
       required this.serverId,
       required this.parent,
-      required this.detail});
-  bool get enabled {
+      this.isCurrent,
+      required Future<ObjectModel> Function() detail})
+      : _resolveDetail = detail;
+  bool get enabled => (isCurrent?.call() ?? true) && _accountEnabled;
+  bool get _accountEnabled {
     final user = Get.find<UserStorage>();
     return Get.find<PreferencesStorage>().lanThumbnailStore.val &&
         user.serverUrl.val == server &&
@@ -265,7 +276,10 @@ class LanThumbnailStore {
       if (request == null ||
           !await LanThumbnailPolicy.privateUrl(request.url) ||
           !await allowed()) return null;
-      final cancel = readTask.cancelToken;
+      final cancel = CancelToken();
+      unawaited(readTask.cancelToken.whenCancel.then((reason) {
+        cancel.cancel(reason);
+      }));
       final result = await dio.get<List<int>>(request.url,
           options: Options(
               responseType: ResponseType.bytes,
@@ -316,7 +330,7 @@ class LanThumbnailStore {
         final source = File(file);
         if (await source.length() > 512 * 1024) return;
         final bytes = await source.readAsBytes();
-        if (!jpeg(bytes)) return;
+        if (!await decodableJpeg(bytes)) return;
         final item = await detail();
         final directory = LanThumbnailPolicy.directory(parent);
         final filename =
@@ -392,7 +406,12 @@ class LanThumbnailStore {
       } finally {
         if (staging != null) {
           try {
-            if (await allowed())
+            // Retiring a cache epoch blocks publication, but the same account
+            // can still remove its staged NAS upload.
+            if (_accountEnabled &&
+                await LanThumbnailPolicy.privateUrl(server) &&
+                await LanThumbnailPolicy.eligible(server, await detail()) &&
+                _accountEnabled)
               await _dio.post('$server/api/fs/remove',
                   data: {
                     'dir': LanThumbnailPolicy.directory(parent),

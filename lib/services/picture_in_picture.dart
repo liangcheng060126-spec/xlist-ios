@@ -31,6 +31,69 @@ class PictureInPictureSession {
   bool _canSample = false, _settled = true, _nativeStarted = false;
   bool _ready = false, _wasPlaying = false;
   bool _failureHandled = false, _noticeSent = false;
+  final _elapsed = Stopwatch();
+  Completer<String>? _startSignal;
+  int? _lastSource;
+  int _renderFailures = 0;
+  String? _fallbackReason;
+
+  void _rememberSampleResult(String? reason, {required bool compatible}) {
+    const rendering = {
+      'renderer_failed',
+      'renderer_stalled',
+      'conversion_failed'
+    };
+    _renderFailures =
+        compatible && rendering.contains(reason) ? _renderFailures + 1 : 0;
+  }
+
+  void _recordResult(RuntimeEvent event, Map data, [String? code]) {
+    if (!ios) {
+      RuntimeDiagnostics.instance.record(event);
+      return;
+    }
+    final raw = data['diagnostics'];
+    final native = raw is Map ? raw : const {};
+    final started = event == RuntimeEvent.pip_started;
+    final elapsed = _elapsed.elapsedMilliseconds;
+    const reasons = {
+      'AUDIO_SESSION': 'audio_session',
+      'TIMEOUT': 'timeout',
+      'PIP_START_FAILED': 'start_failed',
+      'PIP_LAYOUT_FAILED': 'start_failed',
+      'PIP_RENDER_FAILED': 'renderer_failed',
+      'PIP_RENDERER_STALLED': 'renderer_stalled',
+      'PIP_SOURCE_STALLED': 'source_stalled',
+      'PIP_CONVERSION_FAILED': 'conversion_failed',
+      'PIP_SUBSCRIPTION_LOST': 'subscription_lost',
+      'PIP_DECODE_FAILED': 'decoder_failed',
+      'DECODE_FAILED': 'decoder_failed',
+    };
+    final fields = DiagnosticWhitelist.eventData(event, {
+      'engine': _engine?.name,
+      'framePath': native['framePath'] ??
+          (_engine == _Engine.avPlayer ? 'avPlayer' : 'unknown'),
+      'reason':
+          started ? 'started' : reasons[code] ?? native['reason'] ?? 'unknown',
+      'phase':
+          started || _nativeStarted ? 'active' : native['phase'] ?? 'unknown',
+      'appState': native['appState'] ?? 'unknown',
+      'elapsed': elapsed < 250
+          ? 'lt250'
+          : elapsed < 1000
+              ? 'lt1000'
+              : elapsed < 5000
+                  ? 'lt5000'
+                  : 'gte5000',
+      'fallbackReason': _fallbackReason,
+    });
+    if (!started && _engine == _Engine.sampleBuffer) {
+      _rememberSampleResult(fields['reason'] as String?,
+          compatible: data['canFallback'] == true);
+    }
+    RuntimeDiagnostics.instance.record(event, fields);
+  }
+
   bool get failureReported => _failureHandled;
   void _notifyFailure(String reason) {
     _failureHandled = true;
@@ -102,7 +165,8 @@ class PictureInPictureSession {
         if (!ios) _entering = false;
         _returning = true;
         _nativeStarted = true;
-        RuntimeDiagnostics.instance.record(RuntimeEvent.pip_started);
+        _recordResult(RuntimeEvent.pip_started, data);
+        if (ios && _engine != null) _startSignal?.complete(_engine!.name);
       }
       presenting.value = active;
       DiagnosticLog.instance.record('video.pip_state', {'active': active});
@@ -112,7 +176,9 @@ class PictureInPictureSession {
       await _settle(data, 'completed');
     } else if (ios && {'closed', 'restore', 'error'}.contains(call.method)) {
       final reason = call.method == 'error'
-          ? data['reason'] as String? ?? 'PIP_START_FAILED'
+          ? (data['reason'] is String
+              ? data['reason'] as String
+              : 'PIP_START_FAILED')
           : call.method;
       await _settle(data, reason);
     } else if (call.method == 'closed') {
@@ -133,6 +199,9 @@ class PictureInPictureSession {
     final completed = reason == 'completed' && _engine == _Engine.sampleBuffer;
     final failed = !completed && reason != 'closed' && reason != 'restore';
     if (failed) _failureHandled = true;
+    if (_engine == _Engine.sampleBuffer && (!failed || _unsupported(reason))) {
+      _renderFailures = 0;
+    }
     final position = failed && !_nativeStarted
         ? _positionMs
         : (data['positionMs'] as num?)?.toInt() ?? _positionMs;
@@ -145,14 +214,14 @@ class PictureInPictureSession {
       // Playlist changes require the sample handoff to be fully released.
       _releaseHandoff();
       DiagnosticLog.instance.record('video.pip_completed');
+    } else if (failed && !_unsupported(reason)) {
+      _recordResult(RuntimeEvent.pip_failed, data, reason);
     } else {
       RuntimeDiagnostics.instance.record(reason == 'closed'
           ? RuntimeEvent.pip_closed
           : reason == 'restore'
               ? RuntimeEvent.pip_restored
-              : _unsupported(reason)
-                  ? RuntimeEvent.pip_unsupported
-                  : RuntimeEvent.pip_failed);
+              : RuntimeEvent.pip_unsupported);
     }
     try {
       if (!_current) return;
@@ -166,10 +235,13 @@ class PictureInPictureSession {
           } finally {
             if (_current) await sampleEnded?.call(position, false, reason);
           }
-        } else if (!failed || _nativeStarted || reason == 'PIP_DECODE_FAILED') {
+        } else if (!failed ||
+            _nativeStarted ||
+            reason == 'PIP_DECODE_FAILED' ||
+            reason == 'PIP_SUBSCRIPTION_LOST') {
           await sampleEnded?.call(position, playing, reason);
         }
-      } else {
+      } else if (reason != 'PIP_LAYOUT_FAILED') {
         await restore?.call(position, playing, reason);
       }
     } catch (error) {
@@ -201,6 +273,7 @@ class PictureInPictureSession {
         'NO_VIDEO_TRACK': '纯音频文件无法使用视频小窗',
         'PIP_UNSUPPORTED': '当前设备不支持系统小窗',
         'TIMEOUT': '小窗准备超时，已恢复应用内播放',
+        'AUDIO_SESSION': '小窗音频会话启动失败，请稍后重试',
         'PIP_RESTORE_FAILED': '无法恢复应用内播放，请重试',
       }[reason] ??
       '无法进入系统小窗，已恢复应用内播放';
@@ -216,10 +289,9 @@ class PictureInPictureSession {
   Future<void> update(
       {required bool ready, required bool playing, Size? size}) async {
     _ready = ready;
-    if (_disposed || _owner != this || !supported.value) return;
+    if (ios || _disposed || _owner != this || !supported.value) return;
     final data = {
       'id': id,
-      if (ios) 'sourceGeneration': generation?.call() ?? 0,
       'ready': ready,
       'playing': playing,
       'width': size?.width.round() ?? 16,
@@ -239,6 +311,7 @@ class PictureInPictureSession {
 
   Future<void> enter(
       {Rect? source,
+      Rect? Function()? resolveSource,
       double pixelRatio = 1,
       String? url,
       Map<String, String> headers = const {},
@@ -263,9 +336,22 @@ class PictureInPictureSession {
     _wasPlaying = playing;
     _entering = true;
     if (ios) {
-      // A paused, prepared player may already have a native snapshot before
-      // Dart receives rendering_start. The subscriber verifies actual frames.
-      _engine = _canSample && playerId != null
+      _elapsed
+        ..reset()
+        ..start();
+      _fallbackReason = null;
+      final fingerprint = Object.hash(
+          _sourceGeneration,
+          playerId,
+          url,
+          localAccessId,
+          Object.hashAllUnordered(
+              headers.entries.map((e) => Object.hash(e.key, e.value))));
+      if (_lastSource != fingerprint) _renderFailures = 0;
+      _lastSource = fingerprint;
+      final preferAVPlayer = _renderFailures >= 2;
+      if (preferAVPlayer) _renderFailures = 0;
+      _engine = _canSample && playerId != null && !preferAVPlayer
           ? _Engine.sampleBuffer
           : _Engine.avPlayer;
       ++_attempt;
@@ -274,30 +360,67 @@ class PictureInPictureSession {
     _nativeStarted = false;
     if (!ios) presenting.value = true;
     RuntimeDiagnostics.instance.record(RuntimeEvent.pip_attempt);
-    Future<Object?> request() => channel.invokeMethod<Object>('enter', {
-          ..._identity,
-          if (ios) ...{
-            'engine': _engine!.name,
-            'playerId': playerId,
-            'hasFirstFrame': hasFirstFrame,
-            'durationMs': durationMs,
-            'speed': speed,
-            'url': url,
-            'headers': headers,
-            'positionMs': _positionMs,
-            'playing': _wasPlaying,
-            if (localAccessId != null) 'localAccessId': localAccessId
-          },
-          if (source != null)
-            'rect': [source.left, source.top, source.right, source.bottom]
-                .map((value) => ios ? value : (value * pixelRatio).round())
-                .toList(),
-        }).timeout(const Duration(seconds: 14));
+    const budget = Duration(seconds: 10);
+    final expired = Completer<void>();
+    final timer = ios ? Timer(budget, () => expired.complete()) : null;
+    if (ios) _startSignal = Completer<String>();
+    Future<T> withinBudget<T>(Future<T> work) => Future.any([
+          work,
+          expired.future.then<T>((_) => throw TimeoutException('TIMEOUT')),
+        ]);
+    var rect = source;
+    Future<Object?> request() {
+      final remaining = budget - _elapsed.elapsed;
+      if (ios && remaining.inMilliseconds <= 0)
+        throw TimeoutException('TIMEOUT');
+      final bounds = rect;
+      final call = channel.invokeMethod<Object>('enter', {
+        ..._identity,
+        if (ios) ...{
+          'engine': _engine!.name,
+          'remainingMs': remaining.inMilliseconds,
+          'playerId': playerId,
+          'hasFirstFrame': hasFirstFrame,
+          'durationMs': durationMs,
+          'speed': speed,
+          'url': url,
+          'headers': headers,
+          'positionMs': _positionMs,
+          'playing': _wasPlaying,
+          if (localAccessId != null) 'localAccessId': localAccessId
+        },
+        if (bounds != null)
+          'rect': [bounds.left, bounds.top, bounds.right, bounds.bottom]
+              .map((value) => ios ? value : (value * pixelRatio).round())
+              .toList(),
+      });
+      if (!ios) return call.timeout(const Duration(seconds: 14));
+      // A matching didStart is authoritative even if the method reply is late.
+      return withinBudget(Future.any<Object?>([call, _startSignal!.future]));
+    }
 
     try {
-      final frame = WidgetsBinding.instance.endOfFrame;
-      if (nativeOwnsPlayback) await pause();
-      await (ios ? frame.timeout(const Duration(seconds: 2)) : frame);
+      if (!ios) {
+        await WidgetsBinding.instance.endOfFrame;
+      } else {
+        bool valid(Rect? value) =>
+            value != null &&
+            value.isFinite &&
+            value.width >= 2 &&
+            value.height >= 2;
+        if (!valid(rect)) rect = resolveSource?.call();
+        if (!valid(rect)) {
+          await WidgetsBinding.instance.endOfFrame
+              .timeout(const Duration(milliseconds: 80), onTimeout: () {});
+          if (!_current || _settled) return;
+          rect = resolveSource?.call();
+          if (resolveSource != null && !valid(rect)) {
+            throw PlatformException(
+                code: 'PIP_LAYOUT_FAILED', details: const {'phase': 'layout'});
+          }
+        }
+        if (nativeOwnsPlayback) await withinBudget(pause());
+      }
       if (_disposed || ios && (!_current || _settled)) return;
       Object? entered;
       try {
@@ -310,11 +433,18 @@ class PictureInPictureSession {
             !_current) rethrow;
         // Native has already torn down the sample attempt. Snapshot the live
         // position immediately before the only permitted AVPlayer handoff.
+        final details = error.details;
+        if (details is Map) {
+          _fallbackReason = DiagnosticWhitelist.eventData(
+              RuntimeEvent.pip_failed,
+              {'reason': details['reason']})['reason'] as String?;
+        }
+        _rememberSampleResult(_fallbackReason, compatible: true);
         _positionMs = currentPositionMs?.call() ?? _positionMs;
         _wasPlaying = isPlaying?.call() ?? _wasPlaying;
         _engine = _Engine.avPlayer;
         ++_attempt;
-        await pause();
+        await withinBudget(pause());
         if (!_current || _settled) return;
         entered = await request();
       }
@@ -323,13 +453,15 @@ class PictureInPictureSession {
         await channel.invokeMethod<void>('detach', _identity);
         return;
       }
-      if (entered != true && (!ios || entered != _engine?.name)) {
+      final result = ios && entered is Map ? entered['engine'] : entered;
+      if (result != true && (!ios || result != _engine?.name)) {
         throw StateError('无法进入小窗，请检查系统画中画权限');
       }
-      if (ios && entered is String && !_nativeStarted) {
+      if (ios && result is String && !_nativeStarted) {
         _nativeStarted = true;
         presenting.value = true;
-        RuntimeDiagnostics.instance.record(RuntimeEvent.pip_started);
+        _recordResult(
+            RuntimeEvent.pip_started, entered is Map ? entered : const {});
       }
       _returning = true;
       DiagnosticLog.instance.record('video.pip_enter');
@@ -337,11 +469,11 @@ class PictureInPictureSession {
       if (ios && !_disposed) {
         _failureHandled = true;
         if (!_settled) {
-          try {
-            await channel.invokeMethod<void>('detach', _identity);
-          } catch (_) {}
+          unawaited(channel
+              .invokeMethod<void>('detach', _identity)
+              .catchError((Object _) {}));
           await _settle(
-              {},
+              {if (error is PlatformException) 'diagnostics': error.details},
               error is PlatformException
                   ? error.code
                   : error is TimeoutException
@@ -352,6 +484,8 @@ class PictureInPictureSession {
       if (!_disposed) presenting.value = false;
       rethrow;
     } finally {
+      timer?.cancel();
+      _startSignal = null;
       _entering = false;
       if (ios && !_current) {
         _settled = true;
@@ -372,6 +506,8 @@ class PictureInPictureSession {
     final detachAttempt = busy;
     _disposed = true;
     _settled = true;
+    final signal = _startSignal;
+    if (signal != null && !signal.isCompleted) signal.complete('cancelled');
     _engine = null;
     _entering = false;
     presenting.value = false;

@@ -66,8 +66,141 @@ void main() {
   });
   int count(RuntimeEvent event) =>
       ((diagnostics.snapshot()['counters'] as Map)[event.name] as int?) ?? 0;
-  test('adapter events are counts only even for otherwise whitelisted context',
-      () {
+  test('PiP results admit only event-specific enum values', () {
+    const fields = {
+      'engine': 'sampleBuffer',
+      'framePath': 'rotate',
+      'phase': 'active',
+      'appState': 'background',
+      'elapsed': 'lt1000',
+    };
+    const injection = {
+      'url': 'https://media.private/secret.mp4?token=token-value',
+      'headers': {'Authorization': 'Bearer xyz'},
+      'fileName': 'secret.mp4',
+      'address': '10.55.2.1',
+      'token': 'secret',
+      'NSError.userInfo': {'message': 'private'},
+      'id': 'pip-private',
+      'attempt': 515,
+      'sourceGeneration': 516,
+      'generation': 517,
+      'playerId': 518,
+      'count': 519,
+      'status': 'success',
+    };
+    for (final event in [RuntimeEvent.pip_started, RuntimeEvent.pip_failed]) {
+      final reason =
+          event == RuntimeEvent.pip_started ? 'started' : 'renderer_stalled';
+      diagnostics.record(event, {...fields, ...injection, 'reason': reason});
+      expect((diagnostics.snapshot()['events'] as List).last['data'],
+          {...fields, 'reason': reason});
+      diagnostics.record(event, {
+        ...injection,
+        'engine': 'rotate',
+        'framePath': 'sampleBuffer',
+        'phase': 'file.mp4',
+        'elapsed': 999,
+        'appState': '10.55.2.1',
+        'reason':
+            event == RuntimeEvent.pip_started ? 'decoder_failed' : 'started',
+        'fallbackReason': {'message': 'private'},
+      });
+      expect((diagnostics.snapshot()['events'] as List).last['data'], isEmpty);
+    }
+    for (final event in [
+      RuntimeEvent.pip_closed,
+      RuntimeEvent.pip_attempt,
+      RuntimeEvent.local_copy,
+      RuntimeEvent.inspector_hex,
+      RuntimeEvent.thumbnail_generated
+    ]) {
+      diagnostics.record(event, {...fields, 'reason': 'started'});
+      expect((diagnostics.snapshot()['events'] as List).last['data'], isEmpty);
+    }
+    diagnostics.record(
+        RuntimeEvent.app_ready, {...fields, 'reason': 'renderer_failed'});
+    expect((diagnostics.snapshot()['events'] as List).last['data'], isEmpty);
+  });
+
+  test('the bounded ring protects the eight latest PiP results', () {
+    for (var i = 0; i < 12; i++) {
+      diagnostics.record(RuntimeEvent.pip_failed, {
+        'reason': i < 4 ? 'timeout' : 'decoder_failed',
+      });
+    }
+    for (var i = 0; i < 400; i++) {
+      diagnostics.record(RuntimeEvent.thumbnail_generated);
+    }
+    final events = diagnostics.snapshot()['events'] as List;
+    expect(events, hasLength(64));
+    final pip = events.where((row) => row['event'] == 'pip_failed');
+    expect(pip, hasLength(8));
+    expect(pip.map((row) => row['data']['reason']),
+        everyElement('decoder_failed'));
+    expect(count(RuntimeEvent.pip_failed), 12);
+    expect(count(RuntimeEvent.thumbnail_generated), 400);
+  });
+
+  test('untrusted disk history uses the same PiP filter on load and resave',
+      () async {
+    final directory = await Directory.systemTemp.createTemp('pip-history-');
+    try {
+      final file = File('${directory.path}/session-summary.json');
+      const data = {
+        'engine': 'avPlayer',
+        'framePath': 'avPlayer',
+        'fallbackReason': 'renderer_failed',
+        'reason': 'started',
+        'appState': 'private.mp4',
+        'phase': '10.0.0.1',
+        'headers': {'Authorization': 'secret'},
+        'NSError': {'userInfo': 'secret'},
+        'playerId': 1234567,
+        'count': 1234567,
+      };
+      await file.writeAsString(jsonEncode({
+        'current': {
+          'events': [
+            {'event': 'pip_started', 'data': data},
+            {'event': 'pip_closed', 'data': data},
+            {
+              'event': 'pip_failed',
+              'data': {'reason': 'started', 'phase': 42}
+            },
+            {'event': 'thumbnail_generated', 'data': data},
+            {'event': 'invalid', 'data': data},
+          ]
+        }
+      }));
+      await diagnostics.init(directory);
+      final events = diagnostics.previous['events'] as List;
+      expect(events, hasLength(4));
+      expect(events.first['data'], {
+        'engine': 'avPlayer',
+        'framePath': 'avPlayer',
+        'fallbackReason': 'renderer_failed',
+        'reason': 'started',
+      });
+      expect(events.skip(1).map((row) => row['data']), everyElement(isEmpty));
+      final saved = await file.readAsString();
+      for (final value in [
+        'private.mp4',
+        '10.0.0.1',
+        'secret',
+        '1234567',
+        'userInfo',
+        'playerId'
+      ]) {
+        expect(saved, isNot(contains(value)));
+      }
+    } finally {
+      await diagnostics.clear();
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('adapter events discard otherwise whitelisted context', () {
     for (final event in RuntimeEvent.values.where((e) =>
         e.name.startsWith('pip_') ||
         e.name.startsWith('local_') ||

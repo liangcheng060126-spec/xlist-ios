@@ -104,6 +104,10 @@ void main() {
     'sample_PIP_RENDER_FAILED',
     'sample_PIP_FRAME_TIMEOUT',
     'sample_PIP_DECODE_FAILED',
+    'sample_PIP_SOURCE_STALLED',
+    'sample_PIP_RENDERER_STALLED',
+    'sample_PIP_CONVERSION_FAILED',
+    'sample_PIP_SUBSCRIPTION_LOST',
     'sample_failure_paused',
     'video_suspended_retry',
     'audio_second_retry',
@@ -403,6 +407,8 @@ void main() {
             final args = pipCalls
                 .singleWhere((call) => call.method == 'enter')
                 .arguments as Map;
+            expect(pipCalls.where((call) => call.method == 'update'), isEmpty);
+            expect(args['remainingMs'], inInclusiveRange(1, 10000));
             expect(args['engine'], 'sampleBuffer');
             expect(args['playerId'], id);
             expect(args['localAccessId'], 'lease-1');

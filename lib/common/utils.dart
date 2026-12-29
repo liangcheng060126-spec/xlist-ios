@@ -1,5 +1,6 @@
 import 'dart:ui';
 import 'dart:math';
+import 'package:xlist/common/platform_features.dart';
 
 import 'package:collection/collection.dart' show compareNatural;
 import 'package:get/get.dart';
@@ -109,10 +110,17 @@ class CommonUtils {
     return '${serverUrl}/d${encodePath}${sign}';
   }
 
-  /// Small-image fallback when the server cannot supply a thumbnail.
+  /// Android's small-image fallback; on iOS this URL is comparison metadata only.
   static String? imageThumbnailFallback(
       String path, ObjectModel object, UserModel userInfo) {
-    // Do not fetch large originals while scrolling, or fetch videos as images.
+    if (object.isDir == true || !PreviewHelper.isImage(object.name ?? '')) {
+      return null;
+    }
+    // ObjectThumbnail never builds a network image from this URL on iOS.
+    if (supportsIosChannel(PlatformCapability.videoThumbnails)) {
+      return getDownloadLink(path, object: object, userInfo: userInfo);
+    }
+    // Preserve the Android small-original fallback policy.
     if (object.isDir == true ||
         !PreviewHelper.isImage(object.name ?? '') ||
         object.size == null ||

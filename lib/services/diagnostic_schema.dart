@@ -235,6 +235,91 @@ class DiagnosticWhitelist {
     'current',
     'previous',
   };
+  static const _pipReasons = {
+    'renderer_failed',
+    'renderer_stalled',
+    'source_stalled',
+    'conversion_failed',
+    'decoder_failed',
+    'subscription_lost',
+    'audio_session',
+    'timeout',
+    'start_failed',
+    'no_video',
+    'unsupported',
+    'access_failed',
+    'unknown',
+  };
+  static const _pipFields = {
+    'engine': {'sampleBuffer', 'avPlayer'},
+    'framePath': {
+      'direct',
+      'copy',
+      'rotate',
+      'ciFallback',
+      'avPlayer',
+      'unknown'
+    },
+    'appState': {'active', 'inactive', 'background', 'unknown'},
+    'phase': {
+      'layout',
+      'audio_session',
+      'first_frame',
+      'loading',
+      'seeking',
+      'possible',
+      'starting',
+      'active',
+      'restoring',
+      'unknown'
+    },
+    'elapsed': {'lt250', 'lt1000', 'lt5000', 'gte5000'},
+    'fallbackReason': _pipReasons,
+  };
+  static final _eventsByName = {
+    for (final event in RuntimeEvent.values) event.name: event
+  };
+  static final _eventFields = {..._dataKeys}
+    ..removeAll({'current', 'previous', 'elapsed'});
+
+  static Map<String, Object?> eventData(RuntimeEvent event, Map input) {
+    if (event == RuntimeEvent.pip_started || event == RuntimeEvent.pip_failed) {
+      final started = event == RuntimeEvent.pip_started;
+      final result = <String, Object?>{};
+      for (final field in _pipFields.entries) {
+        final candidate = input[field.key];
+        if (candidate is! String || !field.value.contains(candidate)) continue;
+        if (field.key == 'fallbackReason' && input['engine'] != 'avPlayer')
+          continue;
+        if (field.key == 'phase' && started && candidate != 'active') continue;
+        result[field.key] = candidate;
+      }
+      final reason = input['reason'];
+      if (reason is String &&
+          (started ? reason == 'started' : _pipReasons.contains(reason))) {
+        result['reason'] = reason;
+      }
+      return result;
+    }
+    if (event.name.startsWith('pip_') ||
+        event.name.startsWith('local_') ||
+        event.name.startsWith('inspector_') ||
+        const {
+          RuntimeEvent.thumbnail_cache_hit,
+          RuntimeEvent.thumbnail_generate_attempt,
+          RuntimeEvent.thumbnail_generated,
+          RuntimeEvent.thumbnail_unsupported,
+          RuntimeEvent.thumbnail_failed,
+          RuntimeEvent.thumbnail_cancelled,
+        }.contains(event)) {
+      return {};
+    }
+    final keys = event == RuntimeEvent.http_complete
+        ? {..._eventFields, 'elapsed'}
+        : _eventFields;
+    return _object(input, keys, 0);
+  }
+
   static Map<String, Object?> _object(Map input, Set<String> keys, int depth) {
     final result = <String, Object?>{};
     for (final entry in input.entries) {
@@ -275,16 +360,28 @@ class DiagnosticWhitelist {
             name: input[name] as String,
       };
     }
+    if (key == 'events' && input is List) {
+      final events = <Map<String, Object?>>[];
+      for (final row in input.whereType<Map>().take(64)) {
+        final event = _eventsByName[row['event']];
+        if (event == null) continue;
+        final data = row['data'];
+        events.add({
+          'event': event.name,
+          'data': eventData(event, data is Map ? data : const {}),
+        });
+      }
+      return events;
+    }
     final rowKeys = <String, Set<String>>{
       'errors': {'stage', 'failure', 'count'},
-      'events': {'event', 'data'},
       'http': {'api', 'httpStatus', 'status', 'elapsed', 'count'},
       'servers': {'scheme', 'address', 'port', 'hasBasePath', 'count'},
     };
     if (rowKeys.containsKey(key) && input is List) {
       return input
           .whereType<Map>()
-          .take(key == 'events' ? 64 : 32)
+          .take(32)
           .map((row) => _object(row, rowKeys[key]!, depth + 1))
           .toList();
     }
@@ -298,10 +395,9 @@ class DiagnosticWhitelist {
       return null;
     }
     if (input is! String) return null;
+    if (key == 'event') return _eventsByName[input]?.name;
     if (_vocabulary.containsKey(key))
       return _vocabulary[key]!.contains(input) ? input : null;
-    if (key == 'event')
-      return RuntimeEvent.values.any((e) => e.name == input) ? input : null;
     final patterns = <String, String>{
       'gitRevision': r'^[a-f0-9]{7,40}$',
       'version': r'^\d{1,3}(\.\d{1,3}){1,2}$',

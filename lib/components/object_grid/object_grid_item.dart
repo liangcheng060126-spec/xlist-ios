@@ -33,8 +33,7 @@ class ObjectGridItem extends StatefulWidget {
   _ObjectGridItemState createState() => _ObjectGridItemState();
 }
 
-class _ObjectGridItemState extends State<ObjectGridItem>
-    with AutomaticKeepAliveClientMixin {
+class _ObjectGridItemState extends State<ObjectGridItem> {
   ObjectModel get object => widget.object;
 
   /// 构建图标
@@ -45,7 +44,8 @@ class _ObjectGridItemState extends State<ObjectGridItem>
             (widget.parentPath != null &&
                 (PreviewHelper.isVideo(object.name ?? '') ||
                     (PreviewHelper.isImage(object.name ?? '') &&
-                        VideoThumbnailCache.instance.imageStoreEnabled))))) {
+                        VideoThumbnailCache
+                            .instance.imageThumbnailEnabled))))) {
       return Stack(
         alignment: Alignment.center,
         children: [
@@ -121,7 +121,7 @@ class _ObjectGridItemState extends State<ObjectGridItem>
           overflow: TextOverflow.ellipsis,
         ),
         Text(
-          '${object.isDir! ? '∞' : CommonUtils.formatFileSize(object.size!)}',
+          '${(object.isDir == true) ? '∞' : CommonUtils.formatFileSize((object.size ?? 0))}',
           style: detailStyle,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
@@ -132,8 +132,6 @@ class _ObjectGridItemState extends State<ObjectGridItem>
 
   @override
   Widget build(BuildContext context) {
-    super.build(context);
-
     return Column(
       children: [
         _buildIcon(),
@@ -142,7 +140,4 @@ class _ObjectGridItemState extends State<ObjectGridItem>
       ],
     );
   }
-
-  @override
-  bool get wantKeepAlive => true;
 }

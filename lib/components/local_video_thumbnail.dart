@@ -7,6 +7,8 @@ import 'package:get_storage/get_storage.dart';
 import 'package:xlist/storages/preferences_storage.dart';
 import 'package:xlist/services/runtime_diagnostics.dart';
 import 'package:xlist/services/video_thumbnail_cache.dart';
+import 'package:xlist/components/object_thumbnail.dart'
+    show ThumbnailViewportState;
 
 class LocalVideoThumbnail extends StatefulWidget {
   const LocalVideoThumbnail(
@@ -27,7 +29,8 @@ class LocalVideoThumbnail extends StatefulWidget {
   State<LocalVideoThumbnail> createState() => _LocalVideoThumbnailState();
 }
 
-class _LocalVideoThumbnailState extends State<LocalVideoThumbnail> {
+class _LocalVideoThumbnailState extends State<LocalVideoThumbnail>
+    with ThumbnailViewportState<LocalVideoThumbnail> {
   Future<String?>? _frame;
   LocalThumbnailRequest? _request;
   VoidCallback? _removeListener;
@@ -41,6 +44,14 @@ class _LocalVideoThumbnailState extends State<LocalVideoThumbnail> {
   void _cancel() {
     _request?.cancel();
     _request = null;
+  }
+
+  @override
+  void thumbnailVisibilityChanged(bool visible) {
+    if (!visible) {
+      _cancel();
+      _frame = null;
+    }
   }
 
   @override
@@ -83,7 +94,7 @@ class _LocalVideoThumbnailState extends State<LocalVideoThumbnail> {
 
   @override
   Widget build(BuildContext context) {
-    if (!enabled) {
+    if (!enabled || !thumbnailInViewport) {
       _cancel();
       _frame = null;
       return widget.fallback;

@@ -1,6 +1,6 @@
 # Xlist Android→iOS 映射与渐进适配大纲
 
-更新：2026-12-29。Revision 3 已在工作区实现，Swift 尚未通过 Xcode 编译与真机验收。本文区分已实施的 Stage 0 基础设施与尚待云构建、真机验收的原生能力。Android 现有行为及回归测试是适配基线，不能以适配为由删除测试或跳过守卫。
+更新：2026-12-29。Revision 4 已在工作区实现，Swift 尚未通过 Xcode 16.4 编译与真机流畅度/后台验收。本文区分已实施的 Stage 0 基础设施与尚待云构建、真机验收的原生能力。Android 现有行为及回归测试是适配基线，不能以适配为由删除测试或跳过守卫。
 
 ## 架构契约
 
@@ -10,16 +10,16 @@
 
 ### 能力映射表
 
-根目录 YAML 的 `schema_version: 1` 与 `revision: 3` 是当前契约；28 行能力逐项登记 Android/iOS 策略、Stage、通道归属、实现、降级、验证和运行期信号。每行采用标准 YAML 支持的内联 JSON mapping，便于无额外 Python 依赖校验。Dart 常量矩阵必须逐项一致；增加能力或通道必须同时修改映射、实现、验证脚本和测试。`shared` 为共享实现，`native` 为插件/宿主实现，`fallback` 为显式降级，`disabled` 为暂不开放。
+根目录 YAML 的 `schema_version: 1` 与 `revision: 4` 是当前契约；28 行能力逐项登记 Android/iOS 策略、Stage、通道归属、实现、降级、验证和运行期信号。每行采用标准 YAML 支持的内联 JSON mapping，便于无额外 Python 依赖校验。Dart 常量矩阵必须逐项一致；增加能力或通道必须同时修改映射、实现、验证脚本和测试。`shared` 为共享实现，`native` 为插件/宿主实现，`fallback` 为显式降级，`disabled` 为暂不开放。
 
-| 应用通道 | 能力 | iOS Revision 3 策略 |
+| 应用通道 | 能力 | iOS Revision 4 策略 |
 | --- | --- | --- |
 | `io.xlist/cache_storage` | cacheStorage | disabled：应用沙盒缓存 |
-| `io.xlist/video_thumbnail` | videoThumbnails | native：服务器图 → 沙盒/NAS 缓存 → AVAssetImageGenerator；已浏览图片由 ImageIO 生成小 JPEG，失败回退图标；NAS 仅私网 Local 挂载，真实解码校验且可取消 |
+| `io.xlist/video_thumbnail` | videoThumbnails | native：本机 `image-v1` → 独立服务器缩略图 → 可选私网 NAS → 原生 `AVAssetImageGenerator` / `ephemeral URLSession + ImageIO` 轻量化下采样（约 40 KiB），可取消可视区重调度与 48 MiB/300 文件磁盘 LRU |
 | `io.xlist/reader_display` | readerDisplay | fallback：Flutter 阅读布局 |
 | `io.xlist/proxy` / `io.xlist/proxy_events` | proxy | disabled：直接连接 |
 | `io.xlist/disc_media` | discMedia | disabled：普通媒体可用，拒绝 ISO |
-| `io.xlist/picture_in_picture` | pictureInPicture | native：iOS 15+ 通用 SampleBuffer PiP，共享 Fijk 解码与播放状态；iOS 12–14 或帧桥不可用时按媒体支持性降级 AVPlayerLayer / 普通播放，交接失败恢复 Fijk |
+| `io.xlist/picture_in_picture` | pictureInPicture | native：iOS 15+ 专用串行队列 SampleBuffer PiP（iOS 17+ 直投 `sampleBufferRenderer`、`direct`/`copy`/`vImage` 旋转路径、去重恢复与固定枚举诊断）；iOS 12–14 或不可用时按媒体支持性降级 AVPlayerLayer / 普通播放 |
 | `io.xlist/local_files` | localFiles | native：两个沙盒子目录、选择器授权目录与只读检查器 |
 | `io.xlist/diagnostics` | processDiagnostics | fallback：共享运行期摘要 |
 | `io.xlist/lan_share` | lanShare | disabled：系统分享 |
@@ -130,3 +130,19 @@ PiP 交接经过 preparing / starting / active / restoring；AVPlayer 的可见�
 - **图片浏览长按快捷分享**：连续条漫与单页模式均稳定触发长按菜单；远程图片提供「快捷分享 / 保存到相册 / 复制链接」，优先复用磁盘缓存原图并自动清理临时文件，iPad 在下载完成后重算 `sharePositionOrigin`，上下文变化或越界时退回当前可见区域中点的 1×1pt 锚点；iOS 本地图片提供「快捷分享 / 保存到相册 / 使用其他应用打开」，原生保存与分享严格持有并在 `finally` 释放 security-scoped lease；Android 本地图片长按保持原 URI 的系统打开流程。
 - **NAS 缩略图写回与手机轻量化缓存**：iOS 开放局域网 `.xlist-thumbnails/` 读写开关（默认关闭，连接层解析结果必须全为私网地址，原文件与缩略图目录/读取条目的真实 provider 均须为 Local，关闭重定向；视频 `frame-v1` 与打开图片后按需生成的 `image-v1` 独立命名，最长边 480px JPEG ≤512 KiB，受限尺寸真实解码、原子重命名、损坏/目录失败退避，不触发 Android `cache_storage`）。清缓存推进 generation、取消在途 NAS 下载并等待旧发布退出；原图租约仅覆盖本地小 JPEG 生成，释放后串行裁剪，再由独立小图写回。iOS 本地缩略图缓存增加 **48 MiB / 300 文件** 串行磁盘 LRU 淘汰，iOS 全局图片内存预算收敛至 64 MiB / 200 项，阅读器收敛至 6 页 / 并发 2，设置页新增「清理手机缩略图与图片缓存」。
 - **视频播放器触控大按键**：按 Apple HIG（核心按钮 ≥48×48pt、居中大播放键 72×72pt、进度条 48pt 触控高度、可滚动倍速菜单、响应式 `LayoutBuilder` 布局）全面放大触控热区，覆盖 320～1024pt 宽度与文字放大零溢出。
+
+## Revision 4 性能、大目录缩略图与诊断增强
+
+28 项能力与 11 个唯一通道不变，契约升级至 `revision: 4`；继续冻结 `pubspec.lock`、`ios/Podfile`、`ios/Podfile.lock`。
+
+- **SampleBuffer 小窗流畅度、快启与后台稳定**：
+  - 帧投递切换为每订阅独立的 `.userInitiated` 串行队列（最多 1 执行 + 1 待处理最新帧）；iOS 17+ 直接向 `sampleBufferRenderer` 投递，iOS 15–16 在工作队列构造 `CMSampleBuffer` 后上主线程入队。
+  - 建立 `direct`（零拷贝）→ `copy`（同格式 IOSurface 池逐行/逐平面复制）→ `rotate`（`Accelerate/vImage` 先缩后旋，初始长边 864px）→ `ciFallback` 四层可诊断像素路径。
+  - 取消 iOS 进入前冗余 `update` 往返，布局等待收窄至 80ms，共享 10s 单次启动总预算；AVPlayer 播放交接使用 ±250ms 容差定位。
+  - 渲染器 flush 恢复统一去重调度（100/250/500ms 退避），拆分真实来源帧 / 入队帧 / 重放快照监控，补齐 `#available(iOS 14.2, *)` 自动启动与 `willStartPictureInPicture` 衔接；同一兼容源连续两次 SampleBuffer 渲染故障后下一次点击优先 AVPlayer。
+- **全尺寸图片轻量化缩略图与大目录不丢图调度**：
+  - 移除 iOS 图片 10 MiB 截断，并将本机图片缩略图生成能力与默认关闭的 NAS 开关解耦；iOS 列表/网格禁止把原图 URL 交给 `CachedNetworkImage` 落入 `libCachedImageData`。
+  - `VideoThumbnailBridge.swift` 扩展 `generateImage` 同时支持互斥的 `path` 与 `url + headers`（`URLSessionConfiguration.ephemeral` 临时下载 + 100 MiB / 15s 空闲 / 30s 总预算 + 跨源重定向头剥离 + ImageIO 480px/384px 下采样至 ~40 KiB、上限 128 KiB JPEG + 立即清理临时原图）；`touch` 按键节流避免命中时反复全盘扫描。
+  - 移除列表/网格永久 `wantKeepAlive`，引入可取消、容量释放后自动唤醒的可视区消费者调度，彻底解决大目录超过 24 项后永久占位。
+- **PiP 白名单固定枚举诊断**：
+  - 仅对 `pip_started` 与 `pip_failed` 开放事件级固定枚举白名单（`engine`、`framePath`、`reason`、`phase`、`appState`、`elapsed`、`fallbackReason`），运行期、历史导入和报告输出三重校验，并在 64 条事件环中保护最近 8 条 PiP 关键事件不被大量缩略图事件挤出。

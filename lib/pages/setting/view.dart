@@ -132,7 +132,7 @@ class SettingPage extends GetView<SettingController> {
                 builder: (context) => CupertinoAlertDialog(
                         title: const Text('局域网目录缩略图缓存'),
                         content: const Text(
-                            '仅对局域网服务器的 Local 本地挂载生效。默认关闭。开启后在图片或视频所在目录创建 .xlist-thumbnails 隐藏缓存文件夹；查看图片后生成小图并复用已生成的视频封面。公网与网盘挂载不写入；需目录写入权限，失败时继续使用手机缓存。关闭不会删除已有缓存。'),
+                            '仅对局域网服务器的 Local 本地挂载生效，默认关闭。开启后，浏览目录及查看图片时按需在 .xlist-thumbnails 隐藏文件夹读取、生成并复用小图与视频封面。手机图片缩略图默认可用，不受此开关影响。公网与网盘挂载不写入；需目录写入权限，失败时继续使用手机缓存。关闭不会删除已有缓存。'),
                         actions: [
                           CupertinoDialogAction(
                               onPressed: () => Navigator.pop(context),

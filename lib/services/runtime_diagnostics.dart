@@ -101,22 +101,20 @@ class RuntimeDiagnostics {
       group['count'] = (group['count'] as int) + 1;
     }
     _counters.update(event.name, (n) => n + 1, ifAbsent: () => 1);
-    final adapterEvent = event.name.startsWith('pip_') ||
-        event.name.startsWith('local_') ||
-        event.name.startsWith('inspector_') ||
-        const {
-          RuntimeEvent.thumbnail_cache_hit,
-          RuntimeEvent.thumbnail_generate_attempt,
-          RuntimeEvent.thumbnail_generated,
-          RuntimeEvent.thumbnail_unsupported,
-          RuntimeEvent.thumbnail_failed,
-          RuntimeEvent.thumbnail_cancelled,
-        }.contains(event);
     _events.add({
       'event': event.name,
-      'data': adapterEvent ? <String, Object?>{} : DiagnosticWhitelist.map(data)
+      'data': DiagnosticWhitelist.eventData(event, data),
     });
-    if (_events.length > 64) _events.removeAt(0);
+    if (_events.length > 64) {
+      bool pipResult(Map row) =>
+          row['event'] == RuntimeEvent.pip_started.name ||
+          row['event'] == RuntimeEvent.pip_failed.name;
+      // Preserve chronological order and at most eight older PiP results.
+      final protect =
+          pipResult(_events.first) && _events.where(pipResult).length <= 8;
+      _events
+          .removeAt(protect ? _events.indexWhere((row) => !pipResult(row)) : 0);
+    }
     if (_directory != null) {
       _saveTimer ??= Timer(const Duration(milliseconds: 500), () {
         _saveTimer = null;
@@ -234,13 +232,24 @@ class RuntimeDiagnostics {
     _thumbnailKeys.clear();
     _attempts.clear();
     final directory = _directory;
-    _writes = _writes.then((_) async {
-      if (directory == null) return;
+    if (directory == null) {
+      final pending = _writes;
+      if (_pendingWrites > 0) await pending;
+      if (identical(_writes, pending) && _pendingWrites == 0) {
+        _writes = Future<void>.value();
+      }
+      return;
+    }
+    final clearing = _writes.then((_) async {
       for (final name in ['session-summary.json', 'session-summary.json.tmp']) {
         final file = File('${directory.path}/$name');
         if (await file.exists()) await file.delete();
       }
     }).catchError((Object _) {});
-    await _writes;
+    _writes = clearing;
+    await clearing;
+    if (identical(_writes, clearing) && _pendingWrites == 0) {
+      _writes = Future<void>.value();
+    }
   }
 }

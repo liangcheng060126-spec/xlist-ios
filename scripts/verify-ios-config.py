@@ -19,7 +19,7 @@ def require(condition, message):
 def check():
     source = read('platform_capabilities.yaml')
     require(re.search(r'^schema_version: 1$', source, re.M), 'Capability schema must be 1')
-    require(re.search(r'^revision: 3$', source, re.M), 'Capability revision must be 3')
+    require(re.search(r'^revision: 4$', source, re.M), 'Capability revision must be 4')
     entries = [json.loads(line.strip()[2:]) for line in source.splitlines() if line.strip().startswith('- {')]
     dart = read('lib/common/platform_capabilities.dart')
     pattern = (r'PlatformCapability\.(\w+):\s*CapabilityStrategy\(\s*'
@@ -27,7 +27,7 @@ def check():
     matrix = {name: (android, ios, int(stage), re.findall(r"'([^']+)'", channels))
               for name, android, ios, stage, channels in re.findall(pattern, dart)}
     require(len(matrix) == len(entries) == 28, 'Expected 28 capabilities with unique IDs')
-    require('const capabilityRevision = 3;' in dart, 'Dart capability revision must be 3')
+    require('const capabilityRevision = 4;' in dart, 'Dart capability revision must be 4')
     require({e['id'] for e in entries if e['ios'] == 'native' and e['channels']} == {'videoThumbnails', 'pictureInPicture', 'localFiles'}, 'Unexpected native iOS channel owner')
     channels = []
     for entry in entries:
@@ -81,39 +81,42 @@ def check_ios12_apis(text, name):
     clean = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/',
                    lambda match: '\n' * match[0].count('\n'), text, flags=re.S)
     apis = [
-        (r'\.value\s*\(\s*forHTTPHeaderField\s*:', 13),
-        (r'\b(?:UIScene|UIWindowScene|UISceneSession)\b|\.(?:connectedScenes|windowScene|isModalInPresentation)\b', 13),
-        (r'\.withTintColor\s*\(|UIImage\s*\(\s*systemName\s*:', 13),
-        (r'\bAVURLAssetHTTPUserAgentKey\b', 16),
-        (r'\bUTType\b|forOpeningContentTypes\s*:', 14),
-        (r'\.read\s*\(\s*upToCount\s*:', 14), # introduced in 13.4: conservatively require 14
-        (r'\.readToEnd\s*\(\s*\)|\.write\s*\(\s*contentsOf\s*:', 14),
-        (r'\.seek\s*\(\s*toOffset\s*:', 13),
-        (r'UIColor\.(?:systemBackground|secondarySystemBackground|label|secondaryLabel)\b', 13),
-        (r'\.seekToEnd\s*\(\s*\)|\.offset\s*\(\s*\)', 13),
-        (r'\bPHPhotoLibrary\.(?:requestAuthorization|authorizationStatus)\s*\(\s*for\s*:', 14),
-        (r'\bAVPictureInPictureSampleBufferPlaybackDelegate\b|AVPictureInPictureController\.ContentSource\b', 15),
-        (r'\.sampleBufferRenderer\b', 17),
+        (r'\.value\s*\(\s*forHTTPHeaderField\s*:', (13, 0)),
+        (r'\b(?:UIScene|UIWindowScene|UISceneSession)\b|\.(?:connectedScenes|windowScene|isModalInPresentation)\b', (13, 0)),
+        (r'\.withTintColor\s*\(|UIImage\s*\(\s*systemName\s*:', (13, 0)),
+        (r'\bAVURLAssetHTTPUserAgentKey\b', (16, 0)),
+        (r'\bUTType\b|forOpeningContentTypes\s*:', (14, 0)),
+        (r'\.read\s*\(\s*upToCount\s*:', (14, 0)), # introduced in 13.4: conservatively require 14
+        (r'\.readToEnd\s*\(\s*\)|\.write\s*\(\s*contentsOf\s*:', (14, 0)),
+        (r'\.seek\s*\(\s*toOffset\s*:', (13, 0)),
+        (r'UIColor\.(?:systemBackground|secondarySystemBackground|label|secondaryLabel)\b', (13, 0)),
+        (r'\.seekToEnd\s*\(\s*\)|\.offset\s*\(\s*\)', (13, 0)),
+        (r'\bPHPhotoLibrary\.(?:requestAuthorization|authorizationStatus)\s*\(\s*for\s*:', (14, 0)),
+        (r'\.canStartPictureInPictureAutomaticallyFromInline\b', (14, 2)),
+        (r'\bAVPictureInPictureSampleBufferPlaybackDelegate\b|AVPictureInPictureController\.ContentSource\b', (15, 0)),
+        (r'\.sampleBufferRenderer\b', (17, 0)),
     ]
-    scopes = [12]
+    scopes = [(12, 0)]
     pending_attr = None
     position = 0
-    for token in re.finditer(r'[@#]available\s*\(\s*iOS\s+(\d+)(?:\.\d+)*\s*,\s*\*\s*\)\s*(\{)?|[{}]', clean):
+    for token in re.finditer(r'[@#]available\s*\(\s*iOS\s+(\d+)(?:\.(\d+))?(?:\.\d+)*\s*,\s*\*\s*\)\s*(\{)?|[{}]', clean):
         segment = clean[position:token.start()]
         for pattern, minimum in apis:
-            effective = max(scopes[-1], pending_attr or 12)
+            effective = max(scopes[-1], pending_attr or (12, 0))
             require(not re.search(pattern, segment) or effective >= minimum,
-                    f'Unguarded iOS {minimum}+ API in {name}: {pattern}')
+                    f'Unguarded iOS {minimum[0]}.{minimum[1]}+ API in {name}: {pattern}')
         raw = token[0]
         if raw.startswith('#available'):
-            if token[2] == '{':
-                scopes.append(max(scopes[-1], int(token[1])))
+            ver = (int(token[1]), int(token[2] or 0))
+            if token[3] == '{':
+                scopes.append(max(scopes[-1], ver))
             else:
-                pending_attr = max(pending_attr or 12, int(token[1]))
+                pending_attr = max(pending_attr or (12, 0), ver)
         elif raw.startswith('@available'):
-            pending_attr = max(pending_attr or 12, int(token[1]))
+            ver = (int(token[1]), int(token[2] or 0))
+            pending_attr = max(pending_attr or (12, 0), ver)
         elif raw == '{':
-            scopes.append(max(scopes[-1], pending_attr or 12))
+            scopes.append(max(scopes[-1], pending_attr or (12, 0)))
             pending_attr = None
         elif len(scopes) > 1:
             scopes.pop()
@@ -121,7 +124,7 @@ def check_ios12_apis(text, name):
         position = token.end()
     for pattern, minimum in apis:
         require(not re.search(pattern, clean[position:]) or max(scopes) >= minimum,
-                f'Unguarded iOS {minimum}+ API in {name}: {pattern}')
+                f'Unguarded iOS {minimum[0]}.{minimum[1]}+ API in {name}: {pattern}')
 
 def check_swift():
     project = read('ios/Runner.xcodeproj/project.pbxproj')

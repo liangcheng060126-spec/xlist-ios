@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xlist/services/picture_in_picture.dart';
+import 'package:xlist/services/runtime_diagnostics.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -64,6 +65,7 @@ void main() {
         await body(tester);
       } finally {
         await pip.dispose();
+        await RuntimeDiagnostics.instance.clear();
         messenger.setMockMethodCallHandler(
             PictureInPictureSession.channel, null);
         debugDefaultTargetPlatformOverride = null;
@@ -105,6 +107,208 @@ void main() {
         null);
     await tester.pump();
   }
+
+  List<Map> results(RuntimeEvent event) =>
+      (RuntimeDiagnostics.instance.snapshot()['events'] as List)
+          .where((row) => row['event'] == event.name)
+          .map((row) => row['data'] as Map)
+          .toList();
+
+  testPip('valid bounds submit the snapshot request before a frame',
+      (tester) async {
+    await prepare(tester);
+    final entering = enter(playing: false, hasFirstFrame: false);
+    await tester.idle();
+    expect(entries.single['remainingMs'], inInclusiveRange(1, 10000));
+    expect(entries.single['rect'], [0.0, 0.0, 320.0, 180.0]);
+    await entering;
+    expect(controls, isEmpty);
+  });
+
+  testPip('missing bounds are measured again after a single frame',
+      (tester) async {
+    await prepare(tester);
+    var measures = 0;
+    final entering = pip.enter(
+      resolveSource: () =>
+          ++measures == 1 ? Rect.zero : const Rect.fromLTWH(3, 8, 40, 70),
+      playerId: 42,
+      url: 'file:///private/movie.mp4',
+    );
+    await tester.idle();
+    expect(entries, isEmpty);
+    await tester.pump();
+    await entering;
+    expect(measures, 2);
+    expect(entries.single['rect'], [3.0, 8.0, 43.0, 78.0]);
+  });
+
+  testPip('layout timeout does not pause the AVPlayer handoff', (tester) async {
+    sampleAvailable = false;
+    await prepare(tester);
+    final failure = expectLater(
+        pip.enter(resolveSource: () => Rect.zero, playing: true),
+        throwsA(isA<PlatformException>()));
+    await tester.pump(const Duration(milliseconds: 81));
+    await failure;
+    expect(entries, isEmpty);
+    expect(controls, isEmpty);
+    expect(restores, isEmpty);
+    expect(results(RuntimeEvent.pip_failed).single['phase'], 'layout');
+    expect(pip.busy, isFalse);
+  });
+
+  testPip(
+      'startup and AV fallback share a single deadline and discard late success',
+      (tester) async {
+    await prepare(tester);
+    final sample = Completer<Object>();
+    final av = Completer<Object>();
+    respond =
+        (args) => args['engine'] == 'sampleBuffer' ? sample.future : av.future;
+    final failure = expectLater(enter(), throwsA(isA<TimeoutException>()));
+    await tester.pump(const Duration(seconds: 6));
+    sample.completeError(PlatformException(code: 'PIP_USE_AVPLAYER', details: {
+      'reason': 'renderer_failed',
+      'headers': {'Authorization': 'Bearer private'},
+    }));
+    await tester.pump();
+    expect(entries, hasLength(2));
+    expect(entries.last['remainingMs'] as int,
+        lessThanOrEqualTo(entries.first['remainingMs'] as int));
+    await tester.pump(const Duration(seconds: 4));
+    await failure;
+    av.complete('avPlayer');
+    await tester.pump();
+    expect(pip.busy, false);
+    expect(notices, ['TIMEOUT']);
+    expect(restores, [
+      [7123, true, 'TIMEOUT']
+    ]);
+    expect(results(RuntimeEvent.pip_started), isEmpty);
+    final details = results(RuntimeEvent.pip_failed).single;
+    expect(details['fallbackReason'], 'renderer_failed');
+    expect(details['reason'], 'timeout');
+    expect(details['engine'], 'avPlayer');
+    expect(details.containsKey('headers'), isFalse);
+  });
+
+  testPip('automatic didStart wins over the timeout and a late reply',
+      (tester) async {
+    await prepare(tester);
+    final gate = Completer<Object>();
+    respond = (_) => gate.future;
+    final entering = enter();
+    await tester.idle();
+    await event(tester, 'state', overrides: {
+      'diagnostics': {'appState': 'background', 'framePath': 'direct'},
+    });
+    await tester.pump(const Duration(seconds: 11));
+    await entering;
+    expect(pip.presenting.value, true);
+    gate.complete('sampleBuffer');
+    await tester.pump();
+    expect(results(RuntimeEvent.pip_failed), isEmpty);
+    expect(results(RuntimeEvent.pip_started).single['appState'], 'background');
+    await event(tester, 'restore');
+    expect(notices, isEmpty);
+  });
+
+  testPip('native result and didStart record one sanitized event',
+      (tester) async {
+    await prepare(tester);
+    respond = (_) async => {
+          'engine': 'sampleBuffer',
+          'diagnostics': {
+            'engine': 'avPlayer',
+            'phase': 'active',
+            'framePath': 'ciFallback',
+            'appState': 'inactive',
+            'elapsed': 'secret',
+            'id': pip.id,
+            'sourceGeneration': generation,
+            'playerId': 42,
+            'attempt': 1,
+            'url': 'https://10.55.2.1/private.mp4',
+            'headers': {'Authorization': 'secret'},
+            'NSError': {'userInfo': 'private'},
+          },
+        };
+    await enter();
+    await event(tester, 'state');
+    final started = results(RuntimeEvent.pip_started).single;
+    expect(
+        started.keys,
+        unorderedEquals(
+            ['engine', 'phase', 'reason', 'framePath', 'appState', 'elapsed']));
+    expect(started['engine'], 'sampleBuffer');
+    expect(started['framePath'], 'ciFallback');
+    expect(started['appState'], 'inactive');
+    expect(started['reason'], 'started');
+    expect(started['elapsed'], isNot('secret'));
+    await event(tester, 'error', overrides: {
+      'reason': 'PIP_SOURCE_STALLED',
+      'diagnostics': {
+        'framePath': 'secret.mp4',
+        'appState': 'background',
+        'phase': 'active'
+      },
+    });
+    final failed = results(RuntimeEvent.pip_failed).single;
+    expect(failed['reason'], 'source_stalled');
+    expect(failed['appState'], 'background');
+    expect(failed.containsKey('framePath'), isFalse);
+  });
+
+  for (final scenario in [
+    'compatible',
+    'incompatible',
+    'changed',
+    'interrupted'
+  ]) {
+    testPip(
+        'repeated sample renderer failures route the next click only for a compatible source: $scenario',
+        (tester) async {
+      await prepare(tester);
+      for (var i = 0; i < 2; ++i) {
+        await enter();
+        expect(entries.last['engine'], 'sampleBuffer');
+        await event(tester, 'error', overrides: {
+          'reason': 'PIP_RENDER_FAILED',
+          'canFallback': scenario != 'incompatible',
+        });
+        if (i == 0 && scenario == 'interrupted') {
+          await enter();
+          await event(tester, 'restore');
+        }
+      }
+      if (scenario == 'changed') generation++;
+      await enter();
+      expect(entries.last['engine'],
+          scenario == 'compatible' ? 'avPlayer' : 'sampleBuffer');
+      expect(controls, scenario == 'compatible' ? ['pause'] : isEmpty);
+      await event(tester, 'restore');
+      await enter();
+      expect(entries.last['engine'], 'sampleBuffer');
+    });
+  }
+
+  testPip('audio activation failure is distinct and never retries AVPlayer',
+      (tester) async {
+    await prepare(tester);
+    respond =
+        (_) async => throw PlatformException(code: 'AUDIO_SESSION', details: {
+              'phase': 'audio_session',
+              'reason': 'secret',
+              'appState': 'active',
+            });
+    await expectLater(enter(), throwsA(isA<PlatformException>()));
+    expect(entries, hasLength(1));
+    expect(controls, isEmpty);
+    final failed = results(RuntimeEvent.pip_failed).single;
+    expect(failed['reason'], 'audio_session');
+    expect(failed['phase'], 'audio_session');
+  });
 
   testPip('sample playback keeps Fijk live before and after didStart',
       (tester) async {
@@ -286,6 +490,10 @@ void main() {
     'PIP_RENDER_FAILED',
     'PIP_FRAME_TIMEOUT',
     'PIP_DECODE_FAILED',
+    'PIP_SOURCE_STALLED',
+    'PIP_RENDERER_STALLED',
+    'PIP_CONVERSION_FAILED',
+    'PIP_SUBSCRIPTION_LOST',
   ]) {
     testPip('$reason reports the live position and intent once',
         (tester) async {

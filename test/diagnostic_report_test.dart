@@ -4,6 +4,66 @@ import 'package:xlist/services/diagnostic_report.dart';
 import 'package:xlist/services/runtime_diagnostics.dart';
 
 void main() {
+  test('PiP enums survive both renderers without raw native payloads', () {
+    const data = {
+      'reason': 'source_stalled',
+      'engine': 'sampleBuffer',
+      'framePath': 'copy',
+      'phase': 'active',
+      'appState': 'background',
+      'elapsed': 'gte5000',
+      'fallbackReason': 'https://10.0.0.1/private.mp4',
+      'headers': {'Authorization': 'Bearer token'},
+      'NSError': {'userInfo': 'private message'},
+      'id': 'pip-private',
+      'attempt': 74521,
+      'generation': 74522,
+      'playerId': 74523,
+      'count': 74524,
+    };
+    const summary = {
+      'events': [
+        {'event': 'pip_failed', 'data': data},
+        {'event': 'local_share', 'data': data},
+        {
+          'event': 'pip_started',
+          'data': {'reason': 'source_stalled'}
+        },
+      ]
+    };
+    final report = DiagnosticReport(
+        probes: [],
+        current: summary,
+        previous: summary,
+        checkedAt: DateTime.utc(2026));
+    for (final key in ['current', 'previous']) {
+      final rows = (report.toJson()[key] as Map)['events'] as List;
+      expect(rows.first['data'], {
+        'reason': 'source_stalled',
+        'engine': 'sampleBuffer',
+        'framePath': 'copy',
+        'phase': 'active',
+        'appState': 'background',
+        'elapsed': 'gte5000',
+      });
+      expect(rows.skip(1).map((row) => row['data']), everyElement(isEmpty));
+    }
+    for (final output in [report.toMarkdown(), jsonEncode(report.toJson())]) {
+      expect(output, contains('source_stalled'));
+      for (final secret in [
+        'https://',
+        '10.0.0.1',
+        'private.mp4',
+        'Bearer',
+        'userInfo',
+        'pip-private',
+        '7452'
+      ]) {
+        expect(output, isNot(contains(secret)));
+      }
+    }
+  });
+
   test('Revision 2 private material is excluded from JSON and Markdown', () {
     const secrets = [
       'bookmark-private-base64',

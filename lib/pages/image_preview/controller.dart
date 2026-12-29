@@ -78,27 +78,43 @@ class ImagePreviewController extends GetxController {
   // Cache URL requests, never eagerly resolve an entire cloud directory.
   final _requests = <int, Future<MediaRequest>>{};
   final _originals = ImagePreviewFiles();
+  final _viewedTasks = <LocalThumbnailRequest>{};
   BuildContext? shareContext;
   @override
   void onClose() {
     shareContext = null;
+    for (final task in _viewedTasks) {
+      task.cancel();
+    }
+    _viewedTasks.clear();
     unawaited(_originals.close().catchError((_) {}));
     super.onClose();
   }
 
   Future<void> _viewed(int index) async {
-    if (!VideoThumbnailCache.instance.imageStoreEnabled ||
+    if (!VideoThumbnailCache.instance.imageGenerationEnabled ||
         isClosed ||
         !_sameAccount) return;
     try {
       final item = objects[index];
-      final request = await requestAt(index);
-      final thumbnail = await _originals
-          .withFile<String?>(request, item.name ?? '', (file) async {
+      final task = VideoThumbnailCache.instance.requestViewedImage(path, item,
+          (generate) async {
         if (!_sameAccount || isClosed) return null;
-        return VideoThumbnailCache.instance
-            .generateViewedImage(path, item, file.path);
+        final request = await requestAt(index);
+        if (!_sameAccount || isClosed) return null;
+        return _originals.withFile<String?>(request, item.name ?? '', (file) {
+          if (!_sameAccount || isClosed) return Future.value(null);
+          return generate(file.path);
+        });
       });
+      _viewedTasks.add(task);
+      String? thumbnail;
+      try {
+        thumbnail = await task.future;
+      } finally {
+        _viewedTasks.remove(task);
+        task.cancel();
+      }
       if (thumbnail != null && _sameAccount && !isClosed) {
         await VideoThumbnailCache.instance
             .saveViewedImage(path, item, thumbnail);
