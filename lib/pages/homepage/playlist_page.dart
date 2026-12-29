@@ -92,50 +92,61 @@ class _PlaylistPageState extends State<PlaylistPage> {
   }
 
   @override
-  Widget build(BuildContext context) => CupertinoPageScaffold(
-        backgroundColor: CommonUtils.backgroundColor,
-        navigationBar: CupertinoNavigationBar(
-          transitionBetweenRoutes: false,
-          automaticallyImplyLeading: false,
-          middle: const Text('播放列表'),
-          trailing: CupertinoButton(
-              padding: EdgeInsets.zero,
-              onPressed: _loading ? null : _load,
-              child: const Icon(CupertinoIcons.refresh)),
-        ),
-        child: SafeArea(
-            bottom: false,
-            child: _loading
-                ? const Center(child: CupertinoActivityIndicator())
-                : _error != null
-                    ? Center(child: Text(_error!))
-                    : _rows.isEmpty
-                        ? const Center(
-                            child: Text('暂无播放记录\n在首页打开视频或音频后会显示在这里',
-                                textAlign: TextAlign.center))
-                        : ListView(children: [
-                            const Padding(
-                                padding: EdgeInsets.all(20),
-                                child: Text('当前服务器最近播放 · 最多 200 项',
-                                    style: TextStyle(color: Colors.grey))),
-                            for (final row in _rows)
-                              CupertinoListTile(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 20, vertical: 12),
-                                leading: Icon(
-                                    row['type'] == FileType.VIDEO
-                                        ? CupertinoIcons.play_rectangle
-                                        : CupertinoIcons.music_note,
-                                    color: Get.theme.primaryColor),
-                                title: Text(row['name'] as String,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis),
-                                subtitle: Text(row['path'] as String,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis),
-                                trailing: const CupertinoListTileChevron(),
-                                onTap: () => _open(row),
-                              ),
-                          ])),
-      );
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final barColor = dark
+        ? const Color.fromARGB(255, 18, 18, 18)
+        : const Color.fromARGB(255, 242, 242, 247);
+    return CupertinoPageScaffold(
+      backgroundColor: barColor,
+      navigationBar: CupertinoNavigationBar(
+        backgroundColor: barColor,
+        brightness: dark ? Brightness.dark : Brightness.light,
+        border: Border.all(width: 0, color: Colors.transparent),
+        transitionBetweenRoutes: false,
+        automaticallyImplyLeading: false,
+        middle: Text('播放列表',
+            style: TextStyle(color: theme.colorScheme.onSurface)),
+        trailing: CupertinoButton(
+            padding: EdgeInsets.zero,
+            onPressed: _loading ? null : _load,
+            child: const Icon(CupertinoIcons.refresh)),
+      ),
+      child: SafeArea(
+          bottom: false,
+          child: _loading
+              ? const Center(child: CupertinoActivityIndicator())
+              : _error != null
+                  ? Center(child: Text(_error!))
+                  : _rows.isEmpty
+                      ? const Center(
+                          child: Text('暂无播放记录\n在首页打开视频或音频后会显示在这里',
+                              textAlign: TextAlign.center))
+                      : ListView(children: [
+                          const Padding(
+                              padding: EdgeInsets.all(20),
+                              child: Text('当前服务器最近播放 · 最多 200 项',
+                                  style: TextStyle(color: Colors.grey))),
+                          for (final row in _rows)
+                            CupertinoListTile(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 20, vertical: 12),
+                              leading: Icon(
+                                  row['type'] == FileType.VIDEO
+                                      ? CupertinoIcons.play_rectangle
+                                      : CupertinoIcons.music_note,
+                                  color: Get.theme.primaryColor),
+                              title: Text(row['name'] as String,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis),
+                              subtitle: Text(row['path'] as String,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis),
+                              trailing: const CupertinoListTileChevron(),
+                              onTap: () => _open(row),
+                            ),
+                        ])),
+    );
+  }
 }

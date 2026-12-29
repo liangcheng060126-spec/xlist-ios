@@ -85,8 +85,19 @@ class _CacheStoragePageState extends State<CacheStoragePage> {
               '${row['date']} · ${((row['size'] as num) / 1024).toStringAsFixed(1)} KB'),
           leading: const Icon(CupertinoIcons.photo)));
     }
+    final theme = Theme.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final barColor = dark
+        ? const Color.fromARGB(255, 18, 18, 18)
+        : const Color.fromARGB(255, 242, 242, 247);
     return CupertinoPageScaffold(
-        navigationBar: const CupertinoNavigationBar(middle: Text('本地缩略图缓存')),
+        backgroundColor: barColor,
+        navigationBar: CupertinoNavigationBar(
+            backgroundColor: barColor,
+            brightness: dark ? Brightness.dark : Brightness.light,
+            border: Border.all(width: 0, color: Colors.transparent),
+            middle: Text('本地缩略图缓存',
+                style: TextStyle(color: theme.colorScheme.onSurface))),
         child: SafeArea(
             child:
                 ListView(padding: const EdgeInsets.only(bottom: 30), children: [
