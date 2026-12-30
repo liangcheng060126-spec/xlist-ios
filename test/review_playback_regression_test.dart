@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:dio/dio.dart' as dio;
 import 'package:flutter/foundation.dart'
     show debugDefaultTargetPlatformOverride;
 import 'package:fijkplayer/fijkplayer.dart';
@@ -12,13 +13,14 @@ import 'package:get_storage/get_storage.dart';
 import 'package:wakelock/wakelock.dart';
 import 'package:xlist/constants/index.dart';
 import 'package:xlist/database/database.dart';
-import 'package:xlist/database/dao/progress_dao.dart';
-import 'package:xlist/database/entity/progress_entity.dart';
+import 'package:xlist/database/dao/index.dart';
+import 'package:xlist/database/entity/index.dart';
 import 'package:xlist/models/object.dart';
 import 'package:xlist/pages/audio_player/controller.dart';
 import 'package:xlist/pages/video_player/controller.dart';
 import 'package:xlist/services/database_service.dart';
 import 'package:xlist/services/device_info_service.dart';
+import 'package:xlist/services/dio_service.dart';
 import 'package:xlist/services/local_files.dart';
 import 'package:xlist/services/picture_in_picture.dart';
 import 'package:xlist/services/player_notification_service.dart';
@@ -52,10 +54,30 @@ class _Progress extends Fake implements ProgressDao {
   }
 }
 
+class _Recent extends Fake implements RecentDao {
+  @override
+  Future<RecentEntity?> findRecentByServerIdAndPath(
+          int serverId, String path, String name) async =>
+      null;
+  @override
+  Future<int> insertRecent(RecentEntity row) async => 1;
+}
+
+class _Passwords extends Fake implements PasswordManagerDao {
+  @override
+  Future<List<PasswordManagerEntity>?> findPasswordManagerByPath(
+          int serverId, String path) async =>
+      [];
+}
+
 class _Db extends Fake implements XlistDatabase {
   _Db(this.progressDao);
   @override
   final ProgressDao progressDao;
+  @override
+  final RecentDao recentDao = _Recent();
+  @override
+  final PasswordManagerDao passwordManagerDao = _Passwords();
 }
 
 class _Database extends DatabaseService {
@@ -84,8 +106,24 @@ void main() {
     await GetStorage('UserStorage', directory.path).initStorage;
   });
   for (final scenario in [
+    'resume_progress',
+    'resume_paused',
+    'resume_prepared',
+    'resume_completed',
+    'resume_preparing',
+    'resume_pause_failed',
+    'resume_native_start_failed',
+    'resume_error',
+    'resume_remote',
+    'resume_stalled',
+    'resume_failed_retry',
+    'resume_manual_pause',
+    'resume_switch',
+    'resume_background',
+    'resume_cancel_restore',
     'video_initial_background',
     'video_switch_background',
+    'video_late_switch_reply',
     'video_cancel_candidate',
     'video_reacquire',
     'audio_find_close',
@@ -132,7 +170,29 @@ void main() {
         final audio = scenario.startsWith('audio');
         Get.put(PreferencesStorage());
         Get.find<PreferencesStorage>().isAutoPlay.val = false;
-        Get.put(UserStorage());
+        final user = Get.put(UserStorage());
+        final remote = scenario == 'resume_remote';
+        var signature = 'initial';
+        if (remote) {
+          user.serverUrl.val = 'https://alist.example';
+          user.token.val = 'initial-auth';
+          final service = Get.put(DioService());
+          service.dio.interceptors.add(dio.InterceptorsWrapper(
+            onRequest: (options, handler) {
+              handler.resolve(dio.Response(requestOptions: options, data: {
+                'code': 200,
+                'data': options.path.endsWith('/api/me')
+                    ? {'id': 1, 'role': 2, 'permission': 0}
+                    : {
+                        'name': 'one.mp4',
+                        'type': FileType.VIDEO,
+                        'size': 100,
+                        'raw_url': '/one.mp4?sign=$signature',
+                      }
+              }));
+            },
+          ));
+        }
         Get.put(DeviceInfoService());
         final progress = _Progress();
         if (scenario == 'audio_find_close' ||
@@ -157,7 +217,7 @@ void main() {
         final secondFile = 'file:///external/two$fileSuffix';
         final acquired = <String>[], released = <String>[];
         final calls = <MethodCall>[], pipCalls = <MethodCall>[];
-        Completer<void>? acquireGate;
+        Completer<void>? acquireGate, sourceGate;
         final startGate = Completer<void>();
         var resumeAttempted = false;
         var failSource =
@@ -241,6 +301,13 @@ void main() {
             }
             if (scenario == 'av_fallback_timeout') await startGate.future;
           }
+          if (call.method == 'pause' && scenario == 'resume_pause_failed') {
+            throw PlatformException(code: 'pause_failed');
+          }
+          if (call.method == 'start' &&
+              scenario == 'resume_native_start_failed') {
+            throw PlatformException(code: 'start_failed');
+          }
           if (call.method == 'getTrackInfo') return <dynamic>[];
           if (call.method == 'setDataSource') {
             if (failSource)
@@ -250,6 +317,7 @@ void main() {
               'old': FijkState.idle.index,
               'new': FijkState.initialized.index
             });
+            if (sourceGate != null) await sourceGate.future;
           }
           if (call.method == 'pause' || call.method == 'start') {
             await playerEvent({
@@ -268,6 +336,7 @@ void main() {
           if (progress.insertGate?.isCompleted == false)
             progress.insertGate!.complete();
           if (acquireGate?.isCompleted == false) acquireGate!.complete();
+          if (sourceGate?.isCompleted == false) sourceGate!.complete();
           if (!startGate.isCompleted) startGate.complete();
           await tester.pumpWidget(const SizedBox());
           Get.reset();
@@ -285,18 +354,19 @@ void main() {
         Get.to<void>(() => const Scaffold(body: Text('player')), arguments: {
           'path': '',
           'name': 'one.$extension',
-          'localPlayback': true,
+          'localPlayback': !remote,
           'selectedUri': first,
           'fullScreen': false,
-          'objects': [
-            for (final uri in [first, second])
-              ObjectModel.fromJson({
-                'name': '${uri == first ? 'one' : 'two'}.$extension',
-                'raw_url': uri,
-                'type': audio ? FileType.AUDIO : FileType.VIDEO,
-                'size': 100,
-              })
-          ],
+          if (!remote)
+            'objects': [
+              for (final uri in [first, second])
+                ObjectModel.fromJson({
+                  'name': '${uri == first ? 'one' : 'two'}.$extension',
+                  'raw_url': uri,
+                  'type': audio ? FileType.AUDIO : FileType.VIDEO,
+                  'size': 100,
+                })
+            ],
         }, binding: BindingsBuilder(() {
           if (audio) {
             Get.put(AudioPlayerController());
@@ -372,7 +442,178 @@ void main() {
           expect(acquired.last, second);
         } else {
           final controller = Get.find<VideoPlayerController>();
-          if (scenario == 'video_initial_background') {
+          if (scenario.startsWith('resume_')) {
+            Future<void> state(FijkState next) => playerEvent({
+                  'event': 'state_change',
+                  'old': controller.player.state.index,
+                  'new': next.index,
+                });
+            final initial = const {
+                  'resume_paused': FijkState.paused,
+                  'resume_prepared': FijkState.prepared,
+                  'resume_completed': FijkState.completed,
+                  'resume_preparing': FijkState.asyncPreparing,
+                }[scenario] ??
+                FijkState.started;
+            controller.playMode.val = PlayMode.PLAY_PAUSE;
+            await playerEvent({'event': 'prepared', 'duration': 30000});
+            await state(initial);
+            await playerEvent({'event': 'pos', 'pos': 9000});
+            await frames();
+            expect(controller.sourceError.value, isEmpty);
+            final before = calls.length;
+            Iterable<MethodCall> sinceBackground(String method) =>
+                calls.skip(before).where((call) => call.method == method);
+
+            controller.onHidden();
+            controller.onPaused();
+            controller.onPaused();
+            await frames();
+            await controller.audioHandler.play();
+            expect(sinceBackground('start'), isEmpty);
+            expect(sinceBackground('pause'),
+                hasLength(initial == FijkState.started ? 1 : 0));
+            final releasedSource = scenario == 'resume_pause_failed' ||
+                scenario == 'resume_preparing';
+            expect(sinceBackground('reset'), hasLength(releasedSource ? 1 : 0));
+            expect(controller.videoSuspended.value, releasedSource);
+            expect(controller.suspendedDuration.value,
+                const Duration(seconds: 30));
+            expect(controller.isAutoPaused.value,
+                initial == FijkState.started && !releasedSource);
+            expect(await Wakelock.enabled, false);
+            controller.onResumed();
+            controller.onResumed();
+            await frames();
+            expect(controller.controlsRevealToken.value, 1);
+            expect(sinceBackground('setDataSource'), isEmpty);
+            expect(sinceBackground('start'), isEmpty);
+
+            await controller.audioHandler.play();
+            await frames();
+            expect(controller.isAutoPaused.value, false);
+            if (releasedSource) {
+              expect(sinceBackground('start'), isEmpty);
+              expect(sinceBackground('prepareAsync'), hasLength(1));
+              expect(controller.videoSuspended.value, false);
+            } else {
+              expect(sinceBackground('start'), hasLength(1));
+            }
+            if (scenario == 'resume_progress' ||
+                initial == FijkState.paused ||
+                initial == FijkState.prepared ||
+                initial == FijkState.completed) {
+              await playerEvent({'event': 'pos', 'pos': 10000});
+              await frames();
+              await tester.pump(const Duration(seconds: 12));
+              expect(sinceBackground('reset'), isEmpty);
+              expect(sinceBackground('setDataSource'), isEmpty);
+              expect(acquired, [first]);
+            } else if (scenario == 'resume_switch') {
+              await controller.changePlaylist(1);
+              await frames();
+              await tester.pump(const Duration(seconds: 12));
+              expect(controller.currentIndex.value, 1);
+              expect(controller.suspendedDuration.value, Duration.zero);
+              expect(sinceBackground('setDataSource').single.arguments['url'],
+                  secondFile);
+            } else if (scenario == 'resume_manual_pause' ||
+                scenario == 'resume_background') {
+              if (scenario == 'resume_manual_pause') {
+                await controller.player.pause();
+              } else {
+                controller.onPaused();
+              }
+              await frames();
+              await tester.pump(const Duration(seconds: 12));
+              expect(sinceBackground('reset'), isEmpty);
+              expect(sinceBackground('start'), hasLength(1));
+              expect(controller.player.state, FijkState.paused);
+            } else {
+              if (scenario == 'resume_stalled') {
+                await playerEvent({'event': 'freeze', 'value': true});
+                await tester.pump(const Duration(seconds: 11));
+              } else if (!releasedSource &&
+                  scenario != 'resume_native_start_failed') {
+                if (remote) {
+                  signature = 'refreshed';
+                  user.token.val = 'renewed-auth';
+                }
+                if (scenario == 'resume_cancel_restore') {
+                  acquireGate = Completer<void>();
+                }
+                failSource = scenario == 'resume_failed_retry';
+                await state(FijkState.error);
+              }
+              await frames();
+              if (scenario == 'resume_cancel_restore') {
+                expect(controller.isRestoringPlayback.value, true);
+                expect(controller.sourceError.value, isEmpty);
+                controller.onPaused();
+                expect(controller.isRestoringPlayback.value, false);
+                await controller.audioHandler.play();
+                acquireGate!.complete();
+                await frames();
+                expect(controller.videoSuspended.value, true);
+                expect(sinceBackground('setDataSource'), isEmpty);
+                expect(sinceBackground('prepareAsync'), isEmpty);
+                expect(released, ['lease-2']);
+              } else {
+                expect(controller.isRestoringPlayback.value, false);
+                final source = sinceBackground('setDataSource').single;
+                expect(
+                    source.arguments['url'],
+                    remote
+                        ? 'https://alist.example/one.mp4?sign=refreshed'
+                        : firstFile);
+                final options = sinceBackground('setOption');
+                expect(
+                    options.any((call) =>
+                        call.arguments['key'] == 'seek-at-start' &&
+                        call.arguments['long'] == 9000),
+                    true);
+                if (remote) {
+                  expect(
+                      controller.httpHeaders['Authorization'], 'renewed-auth');
+                  expect(
+                      options
+                          .singleWhere(
+                              (call) => call.arguments['key'] == 'headers')
+                          .arguments['str'],
+                      contains('Authorization: renewed-auth'));
+                }
+                if (scenario == 'resume_failed_retry') {
+                  expect(controller.sourceError.value, isNotEmpty);
+                  expect(controller.videoSuspended.value, true);
+                  failSource = false;
+                  await controller.retrySource();
+                  await frames();
+                  expect(sinceBackground('setDataSource'), hasLength(2));
+                  expect(acquired, [first, first, first]);
+                }
+                expect(controller.sourceError.value, isEmpty);
+                expect(controller.videoSuspended.value, false);
+                expect(sinceBackground('prepareAsync'), hasLength(1));
+                if (scenario == 'resume_stalled') {
+                  await tester.pump(const Duration(seconds: 11));
+                  await frames();
+                  expect(controller.sourceError.value, isNotEmpty);
+                  expect(controller.videoSuspended.value, true);
+                  expect(sinceBackground('setDataSource'), hasLength(1));
+                } else {
+                  await state(FijkState.started);
+                  await playerEvent({'event': 'pos', 'pos': 11000});
+                  await frames();
+                  await tester.pump(const Duration(seconds: 11));
+                  expect(controller.sourceError.value, isEmpty);
+                  expect(controller.player.state, FijkState.started);
+                  expect(controller.currentPos.value.inMilliseconds, 11000);
+                  expect(sinceBackground('prepareAsync'), hasLength(1));
+                }
+              }
+            }
+            expect(controller.isRestoringPlayback.value, false);
+          } else if (scenario == 'video_initial_background') {
             expect(
                 calls.where((call) => call.method == 'setDataSource'), isEmpty);
             controller.onPaused();
@@ -389,6 +630,25 @@ void main() {
                     .last
                     .arguments['url'],
                 firstFile);
+          } else if (scenario == 'video_late_switch_reply') {
+            sourceGate = Completer<void>();
+            final switching = controller.changePlaylist(1);
+            await frames();
+            expect(controller.player.state, FijkState.initialized);
+            controller.onHidden();
+            controller.onPaused();
+            await frames();
+            controller.onResumed();
+            sourceGate.complete();
+            await switching;
+            await frames();
+            expect(controller.videoSuspended.value, true);
+            expect(
+                calls.where((call) => call.method == 'prepareAsync'), isEmpty);
+            await controller.player.start();
+            expect(calls.where((call) => call.method == 'prepareAsync'),
+                hasLength(1));
+            expect(controller.currentIndex.value, 1);
           } else if (scenario == 'video_switch_background') {
             progress.findGate = Completer<void>();
             final switching = controller.changePlaylist(1);

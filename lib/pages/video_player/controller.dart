@@ -36,6 +36,8 @@ import 'package:xlist/helper/media_request.dart';
 import 'package:xlist/common/platform_features.dart';
 import 'package:xlist/database/entity/index.dart';
 
+enum _ResumeState { none, retained, watching, verifying }
+
 class VideoPlayerController extends SuperController {
   final object = ObjectModel().obs;
   final userInfo = UserModel().obs; // 用户信息
@@ -250,8 +252,13 @@ class VideoPlayerController extends SuperController {
         _changingDecoder ||
         _changingPlaylist ||
         _background ||
+        videoSuspended.value ||
+        isRestoringPlayback.value ||
         isClosed ||
         object.value.rawUrl == null) return;
+    _cancelResume();
+    final generation = _generation;
+    bool cancelled() => isClosed || _background || generation != _generation;
     _changingDecoder = true;
     final position = currentPos.value;
     final playing = player.state == FijkState.started;
@@ -267,7 +274,7 @@ class VideoPlayerController extends SuperController {
         final resolved = await _resolve(
             ObjectModel.fromJson({...object.value.toJson(), 'raw_url': stable}),
             operation: operation);
-        if (isClosed || _background) return;
+        if (cancelled()) return;
         object.value = resolved;
         operation.publish(resolved.rawUrl, sourceUri: stable);
         boundLease = true;
@@ -279,25 +286,22 @@ class VideoPlayerController extends SuperController {
       _candidateAttempt?.softwareRequested = recovery;
       _commitAttempt();
       await player.reset();
+      if (cancelled()) return;
       _diagnosticStage = PlaybackStage.options;
       await FijkHelper.setFijkOption(player,
           headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
+      if (cancelled()) return;
       await player.setOption(
           FijkOption.playerCategory, 'seek-at-start', position.inMilliseconds);
+      if (cancelled()) return;
       unawaited(_loadCover());
-      _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
-          stage: PlaybackStage.source);
-      _diagnosticStage = PlaybackStage.prepare;
-      _acceptPlayerSignals = true;
-      await player.setDataSource(_playerUrl, autoPlay: playing);
-      _observePlayer(player.value);
-      if (player.value.exception.code != FijkException.ok) {
-        throw player.value.exception;
-      }
-      if (boundLease) await operation.confirm();
+      await _openPlayerSource(autoPlay: playing);
+      if (!cancelled() && boundLease) await operation.confirm();
     } catch (error) {
       await operation.fail();
+      if (cancelled()) return;
       await _localAccess.releaseActive();
+      if (cancelled()) return;
       _sourceFailure(error, 'toast_get_object_fail'.tr);
       SmartDialog.showToast(sourceError.value);
     } finally {
@@ -348,103 +352,273 @@ class VideoPlayerController extends SuperController {
               directory ?? path, candidate.name ?? name));
 
   // 初始化播放器
-  late final FijkPlayer player =
-      ForegroundVideoPlayer(beforeStart: _prepareForegroundPlayback);
+  late final player = ForegroundVideoPlayer(
+    canStart: () => _canStart,
+    beforeStart: _prepareForegroundPlayback,
+    onPause: _onManualPause,
+    onSeek: () => isAutoPaused.value = false,
+    onStartError: _handleResumeFailure,
+  );
   final videoSuspended = false.obs;
+  final isRestoringPlayback = false.obs;
+  final suspendedDuration = Duration.zero.obs;
+  final controlsRevealToken = 0.obs;
   bool _background = false;
+  bool _backgroundHandled = false;
   Future<void>? _suspendJob;
+  int _restoreGeneration = 0;
+  _ResumeState _resumeState = _ResumeState.none;
+  Timer? _resumeTimer;
+  Duration? _resumePosition;
 
-  Future<bool> _prepareForegroundPlayback() async {
-    if (isClosed ||
-        _background ||
-        (pictureInPicture.nativeOwnsPlayback && !_restoringPip)) return false;
-    await _suspendJob;
-    if (isClosed ||
-        _background ||
-        (pictureInPicture.nativeOwnsPlayback && !_restoringPip)) return false;
-    if (videoSuspended.value) {
-      final url = object.value.rawUrl;
-      if (url == null || url.isEmpty) return false;
-      final operation = _localAccess.beginOperation();
-      try {
-        final stable = _localAccess.sourceUri;
-        if (stable != null &&
-            Uri.tryParse(stable)?.scheme == 'xlist-local' &&
-            !_localAccess.hasActiveLease) {
-          final resolved = await _resolve(
-              ObjectModel.fromJson(
-                  {...object.value.toJson(), 'raw_url': stable}),
-              operation: operation);
-          if (isClosed || _background) return false;
-          object.value = resolved;
-          operation.publish(resolved.rawUrl, sourceUri: stable);
-        }
-        await player.reset();
-        await _prepareDisc();
-        if (isClosed || _background) {
-          await _disc.suspend();
-          return false;
-        }
-        _diagnosticStage = PlaybackStage.options;
-        await FijkHelper.setFijkOption(player,
-            headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
-        await player.setOption(FijkOption.playerCategory, 'seek-at-start',
-            currentPos.value.inMilliseconds);
-        _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
-            stage: PlaybackStage.source);
-        _diagnosticStage = PlaybackStage.prepare;
-        _acceptPlayerSignals = true;
-        await player.setDataSource(_playerUrl, autoPlay: false);
-        _observePlayer(player.value);
-        if (player.value.exception.code != FijkException.ok) {
-          throw player.value.exception;
-        }
-        await operation.confirm();
-        if (isClosed || _background) {
-          if (!isClosed) await player.reset();
-          return false;
-        }
-        videoSuspended.value = false;
-        DiagnosticLog.instance.record('video.foreground_restore');
-      } catch (_) {
-        await operation.fail();
-        await _localAccess.releaseActive();
-        rethrow;
-      } finally {
-        await operation.dispose();
+  bool get _canStart =>
+      !isClosed &&
+      !_background &&
+      (!pictureInPicture.nativeOwnsPlayback || _restoringPip);
+
+  bool get _playerFailed =>
+      player.state == FijkState.error ||
+      player.value.exception.code != FijkException.ok;
+
+  void _snapshotDuration() {
+    final duration = player.value.duration;
+    if (duration > Duration.zero) suspendedDuration.value = duration;
+  }
+
+  void _stopWatching() {
+    _resumeTimer?.cancel();
+    _resumeTimer = null;
+    _resumePosition = null;
+    _resumeState = _ResumeState.none;
+  }
+
+  void _cancelResume() {
+    ++_restoreGeneration;
+    _stopWatching();
+    isAutoPaused.value = false;
+    isRestoringPlayback.value = false;
+    player.cancelPendingStart();
+  }
+
+  bool _onManualPause() {
+    if (_pipBusy || isClosed) return false;
+    final preparing =
+        _resumeState == _ResumeState.verifying && !player.isPlayable();
+    _cancelResume();
+    if (preparing) {
+      // start-on-prepared may already be armed, but native pause is still invalid.
+      _acceptPlayerSignals = false;
+      unawaited(_suspendNative(retain: false));
+    }
+    return preparing || (videoSuspended.value && !player.isPlayable());
+  }
+
+  void _watchResume(_ResumeState state) {
+    _resumeState = state;
+    _resumePosition = currentPos.value;
+    _resumeTimer = Timer(const Duration(seconds: 10), () {
+      if (_resumePosition == null && !player.isBuffering) {
+        _stopWatching();
+      } else {
+        _handleResumeFailure(TimeoutException('Video resume stalled'));
       }
+    });
+  }
+
+  bool _handleResumeFailure(Object error) {
+    if (_resumeTimer == null || !_canStart || _pipBusy) return false;
+    final retry = _resumeState == _ResumeState.watching;
+    _stopWatching();
+    _snapshotDuration();
+    _acceptPlayerSignals = false;
+    player.cancelPendingStart();
+    videoSuspended.value = true;
+    if (retry) {
+      // Re-enter the same foreground gate once, even if native start is pending.
+      unawaited(player.start());
+    } else {
+      _sourceFailure(error, '视频恢复失败，请重试');
+      unawaited(_suspendNative(retain: false));
     }
     return true;
   }
 
+  Future<void> _openPlayerSource({required bool autoPlay}) async {
+    final generation = _sourceGeneration;
+    _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
+        stage: PlaybackStage.source);
+    _diagnosticStage = PlaybackStage.prepare;
+    _acceptPlayerSignals = true;
+    // A late setDataSource reply must not auto-start after a background cycle.
+    await player.setDataSource(_playerUrl, autoPlay: false);
+    if (generation != _sourceGeneration || !_canStart) return;
+    if (autoPlay && !_playerFailed) await player.start();
+    if (generation != _sourceGeneration || !_canStart) return;
+    _observePlayer(player.value);
+    if (_playerFailed) throw player.value.exception;
+  }
+
+  Future<bool> _prepareForegroundPlayback() async {
+    final generation = _restoreGeneration;
+    bool current() => generation == _restoreGeneration && _canStart;
+    if (!current()) return false;
+    if (_suspendJob != null) await _suspendJob;
+    if (!current()) return false;
+    isAutoPaused.value = false;
+    if (_resumeState == _ResumeState.retained) {
+      if (!videoSuspended.value && player.isPlayable() && !_playerFailed) {
+        _watchResume(_ResumeState.watching);
+      } else {
+        _stopWatching();
+        videoSuspended.value = true;
+      }
+    }
+    if (!videoSuspended.value) return true;
+    if (object.value.rawUrl?.isNotEmpty != true) return false;
+
+    final pip = _restoringPip;
+    isRestoringPlayback.value = true;
+    _acceptPlayerSignals = false;
+    final operation = _localAccess.beginOperation();
+    try {
+      final failed = _playerFailed;
+      await player.reset();
+      if (!current()) return false;
+      _diagnosticStage = PlaybackStage.source;
+      final stable = _localAccess.sourceUri;
+      if (!isLocalPlayback) {
+        final resolved = await _resolve(object.value);
+        if (!current()) return false;
+        final request = _requestFor(resolved);
+        object.value = resolved;
+        _mediaRequest = request;
+        httpHeaders.value = request.headers;
+      } else if (stable != null &&
+          Uri.tryParse(stable)?.scheme == 'xlist-local' &&
+          (!_localAccess.hasActiveLease || failed && !pip)) {
+        final resolved = await _resolve(
+            ObjectModel.fromJson({...object.value.toJson(), 'raw_url': stable}),
+            operation: operation);
+        if (!current()) return false;
+        object.value = resolved;
+        operation.publish(resolved.rawUrl, sourceUri: stable);
+      }
+      await _prepareDisc();
+      if (!current()) return false;
+      _diagnosticStage = PlaybackStage.options;
+      await FijkHelper.setFijkOption(player,
+          headers: _playerHeaders, hardwareDecode: useHardwareDecode.value);
+      if (!current()) return false;
+      await player.setOption(FijkOption.playerCategory, 'seek-at-start',
+          currentPos.value.inMilliseconds);
+      if (!current()) return false;
+      _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
+          stage: PlaybackStage.source);
+      _diagnosticStage = PlaybackStage.prepare;
+      await player.setDataSource(_playerUrl, autoPlay: false);
+      if (!current()) return false;
+      if (_playerFailed) throw player.value.exception;
+      await operation.confirm();
+      if (!current()) return false;
+      if (_playerFailed) throw player.value.exception;
+      _acceptPlayerSignals = true;
+      _observePlayer(player.value);
+      sourceError.value = '';
+      videoSuspended.value = false;
+      if (!pip && hostPlatform == TargetPlatform.iOS) {
+        _watchResume(_ResumeState.verifying);
+      }
+      DiagnosticLog.instance.record('video.foreground_restore');
+      return true;
+    } catch (error) {
+      await operation.fail();
+      if (!current()) return false;
+      await _localAccess.releaseActive();
+      if (!current()) return false;
+      if (pip) rethrow;
+      _sourceFailure(error, '视频恢复失败，请重试');
+      return false;
+    } finally {
+      if (generation == _restoreGeneration) isRestoringPlayback.value = false;
+      await operation.dispose();
+    }
+  }
+
+  void _logSuspendFailure(Object error) {
+    if (!isClosed) {
+      DiagnosticLog.instance.record('video.background_suspend_failed',
+          {'failure': classifyFailure(error).name});
+    }
+  }
+
+  Future<void> _suspendNative({required bool retain}) {
+    return _suspendJob ??= _pauseOrRelease(retain).whenComplete(() {
+      _suspendJob = null;
+    });
+  }
+
+  Future<void> _pauseOrRelease(bool retain) async {
+    try {
+      if (retain) {
+        _resumeState = _ResumeState.retained;
+        try {
+          if (player.state == FijkState.started) {
+            isAutoPaused.value = true;
+            await player.pauseForBackground();
+          }
+          if (isClosed || (player.isPlayable() && !_playerFailed)) return;
+        } catch (error) {
+          _logSuspendFailure(error);
+        }
+        _stopWatching();
+        isAutoPaused.value = false;
+      }
+      if (isClosed) return;
+      videoSuspended.value = true;
+      _acceptPlayerSignals = false;
+      try {
+        await player.reset();
+        DiagnosticLog.instance.record('video.background_suspend');
+      } catch (error) {
+        _logSuspendFailure(error);
+      } finally {
+        await _disc.suspend();
+      }
+    } finally {
+      await Wakelock.disable().catchError(_logSuspendFailure);
+    }
+  }
+
   Future<void> _suspendVideo() async {
     if (isClosed ||
+        _backgroundHandled ||
         _requestingPip ||
         pictureInPicture.keepPlaying ||
         _pendingSampleCompletion != null) return;
-    _background = true;
+    _backgroundHandled = true;
+    final retain = hostPlatform == TargetPlatform.iOS &&
+        _initialOpened &&
+        !_changingPlaylist &&
+        !_changingDecoder &&
+        !isRestoringPlayback.value &&
+        !videoSuspended.value &&
+        !DiscPlaybackSession.handles(object.value.name ?? currentName.value) &&
+        player.isPlayable() &&
+        !_playerFailed &&
+        sourceError.isEmpty;
+    _snapshotDuration();
+    final retaining =
+        _resumeState == _ResumeState.retained && _suspendJob != null;
+    _cancelResume();
+    if (retaining) _resumeState = _ResumeState.retained;
     _acceptPlayerSignals = false;
     ++_sourceGeneration;
-    cancelFolderChange();
-    ++_generation;
-    isAutoPaused.value = false;
-    if (videoSuspended.value) return;
-    videoSuspended.value = true;
-    _suspendJob = () async {
-      try {
-        await player.reset();
-        await _disc.suspend();
-        await Wakelock.disable();
-        DiagnosticLog.instance.record('video.background_suspend');
-      } catch (error) {
-        if (!isClosed) {
-          DiagnosticLog.instance.record('video.background_suspend_failed',
-              {'failure': classifyFailure(error).name});
-        }
-      }
-    }();
-    await _suspendJob;
-    _suspendJob = null;
+    if (loadingFolder.value) {
+      cancelFolderChange();
+    } else {
+      ++_generation;
+    }
+    await _suspendNative(retain: retain);
   }
 
   bool _restoringPip = false;
@@ -575,6 +749,7 @@ class VideoPlayerController extends SuperController {
 
     // Every active sample failure loses the video surface. Stop live audio
     // before waiting for the foreground, retaining the lease and native intent.
+    _snapshotDuration();
     _acceptPlayerSignals = false;
     videoSuspended.value = true;
     currentPos.value = Duration(milliseconds: positionMs);
@@ -609,7 +784,6 @@ class VideoPlayerController extends SuperController {
           SmartDialog.showToast(PictureInPictureSession.reasonText(reason));
         }
       });
-  Timer? _resumeTimer;
 
   Future<void> enterPictureInPicture([Rect? source]) async {
     if (isClosed ||
@@ -621,8 +795,8 @@ class VideoPlayerController extends SuperController {
                 videoSuspended.value) ||
         _changingPlaylist ||
         _changingDecoder) return;
+    _cancelResume();
     _requestingPip = pictureInPicture.ios;
-    _resumeTimer?.cancel();
     try {
       Rect? resolveSource() {
         final render = fijkViewKey.currentContext?.findRenderObject();
@@ -698,20 +872,24 @@ class VideoPlayerController extends SuperController {
   }
 
   Future<void> retrySource() async {
-    if (isClosed || _pipBusy || isLoading.value) return;
+    if (isClosed ||
+        _background ||
+        _pipBusy ||
+        isLoading.value ||
+        isRestoringPlayback.value) return;
+    _cancelResume();
     isLoading.value = true;
     try {
       if (_initialOpened && videoSuspended.value) {
-        if (await _prepareForegroundPlayback() && !isClosed) {
-          sourceError.value = '';
-          await player.start();
-        }
+        await player.start();
         return;
       }
       await player.reset();
+      if (isClosed || _background) return;
       if (_initialOpened) {
         await changePlaylist(currentIndex.value, retry: true);
       } else {
+        videoSuspended.value = false;
         await _initializePlayback();
       }
     } catch (error) {
@@ -798,6 +976,7 @@ class VideoPlayerController extends SuperController {
               {'name': name, 'type': FileType.VIDEO, 'size': 0});
       final resolved = await _resolve(candidate, operation: operation);
       if (isClosed) return;
+      suspendedDuration.value = Duration.zero;
       object.value = resolved;
       operation.publish(resolved.rawUrl,
           sourceUri: file.isNotEmpty
@@ -826,16 +1005,8 @@ class VideoPlayerController extends SuperController {
       player.removeListener(_fijkValueListener);
       player.addListener(_fijkValueListener);
       unawaited(_loadCover());
-      if (!_background) {
-        _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
-            stage: PlaybackStage.source);
-        _diagnosticStage = PlaybackStage.prepare;
-        _acceptPlayerSignals = true;
-        await player.setDataSource(_playerUrl, autoPlay: isAutoPlay);
-        _observePlayer(player.value);
-        if (player.value.exception.code != FijkException.ok) {
-          throw player.value.exception;
-        }
+      if (!_background && !videoSuspended.value) {
+        await _openPlayerSource(autoPlay: isAutoPlay);
         await operation.confirm();
       }
 
@@ -844,6 +1015,16 @@ class VideoPlayerController extends SuperController {
       _currentPosSubs = player.onCurrentPosUpdate.listen((v) {
         if (pictureInPicture.nativeOwnsPlayback || _pendingPipRestore != null) {
           return;
+        }
+        if (_backgroundHandled) return;
+        final baseline = _resumePosition;
+        if (_resumeTimer != null &&
+            baseline != null &&
+            player.state == FijkState.started &&
+            !player.isBuffering &&
+            v > baseline) {
+          // Keep listening for explicit errors until the observation window ends.
+          _resumePosition = null;
         }
         if (!videoSuspended.value &&
             !_completed &&
@@ -920,13 +1101,21 @@ class VideoPlayerController extends SuperController {
     return {'audio': audio, 'subtitles': subtitles};
   }
 
-  /// todo 切到后台, 播放其他 app 声音源再暂停, 再切回来, 会自动播放, 但是声音消失了
   void _fijkValueListener() async {
     if (isClosed ||
         !_acceptPlayerSignals ||
         pictureInPicture.nativeOwnsPlayback) return;
     final sourceGeneration = _sourceGeneration;
     final value = player.value;
+    if (_playerFailed && !_pipBusy) {
+      if (_resumeState == _ResumeState.retained) {
+        _stopWatching();
+        _acceptPlayerSignals = false;
+        videoSuspended.value = true;
+        return;
+      }
+      if (_handleResumeFailure(value.exception)) return;
+    }
     _observePlayer(value);
     if (value.exception.code != FijkException.ok) {
       if (_pipBusy && !_restoringPip) return;
@@ -936,7 +1125,11 @@ class VideoPlayerController extends SuperController {
       isLoading.value = false;
       return;
     }
-    if (value.state == FijkState.started) _pipCompletedSource = null;
+    if (value.state == FijkState.started) {
+      _pipCompletedSource = null;
+      isAutoPaused.value = false;
+    }
+    if (value.state == FijkState.completed) _stopWatching();
     if (value.state != FijkState.completed &&
         _pipCompletedSource != sourceGeneration) _completed = false;
     unawaited(pictureInPicture.update(
@@ -1120,6 +1313,7 @@ class VideoPlayerController extends SuperController {
         _changingDecoder ||
         _cancelled(_generation) ||
         videoSuspended.value) return false;
+    _cancelResume();
     final generation = ++_generation;
     _switchGeneration = generation;
     bool cancelled() => _cancelled(generation);
@@ -1206,7 +1400,7 @@ class VideoPlayerController extends SuperController {
               : candidate.rawUrl);
       _mediaRequest = request;
       httpHeaders.value = headers;
-      isAutoPaused.value = false;
+      suspendedDuration.value = Duration.zero;
       subtitles.clear();
       audioTracks.clear();
       timedTextTracks.clear();
@@ -1223,15 +1417,7 @@ class VideoPlayerController extends SuperController {
       await player.setOption(FijkOption.playerCategory, 'seek-at-start',
           currentPos.value.inMilliseconds);
       if (cancelled()) return false;
-      _runtime.playback(_attempt, RuntimeEvent.playback_source_ready,
-          stage: PlaybackStage.source);
-      _diagnosticStage = PlaybackStage.prepare;
-      _acceptPlayerSignals = true;
-      await player.setDataSource(_playerUrl, autoPlay: true);
-      _observePlayer(player.value);
-      if (player.value.exception.code != FijkException.ok) {
-        throw player.value.exception;
-      }
+      await _openPlayerSource(autoPlay: true);
       await operation.confirm();
       if (cancelled()) return false;
       if (!isLocalPlayback) {
@@ -1573,16 +1759,29 @@ class VideoPlayerController extends SuperController {
   void onPaused() {
     _runtime.record(RuntimeEvent.lifecycle_background);
     _background = true;
-    _resumeTimer?.cancel();
     unawaited(_suspendVideo());
   }
 
   @override
   void onResumed() {
     _runtime.record(RuntimeEvent.lifecycle_resumed);
-    _resumeTimer?.cancel();
+    final handled = _backgroundHandled;
     _background = false;
+    _backgroundHandled = false;
     pictureInPicture.consumeReturn();
+    if (handled && !isClosed && !_pipBusy && !pictureInPicture.keepPlaying) {
+      if (_resumeState == _ResumeState.retained && _playerFailed) {
+        _stopWatching();
+        videoSuspended.value = true;
+      }
+      _acceptPlayerSignals = !videoSuspended.value;
+      if (sourceError.isEmpty &&
+          (videoSuspended.value ||
+              _resumeState == _ResumeState.retained ||
+              player.state == FijkState.paused)) {
+        ++controlsRevealToken.value;
+      }
+    }
     final pending = _pendingPipRestore;
     if (pending != null) {
       unawaited(_resumePendingPipRestore(pending));
@@ -1604,6 +1803,7 @@ class VideoPlayerController extends SuperController {
 
   @override
   void onClose() {
+    _cancelResume();
     final waiter = _pipRestoreWaiter;
     if (waiter != null && !waiter.isCompleted) waiter.complete();
     _pendingPipRestore = null;
@@ -1616,7 +1816,6 @@ class VideoPlayerController extends SuperController {
     unawaited(_disc.dispose());
 
     _timer?.cancel();
-    _resumeTimer?.cancel();
     unawaited(pictureInPicture.dispose());
     _currentPosSubs?.cancel();
     audioHandler.closeStreamController(player);

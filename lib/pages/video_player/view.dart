@@ -2,7 +2,6 @@ import 'package:get/get.dart';
 import 'package:jiffy/jiffy.dart';
 import 'package:path/path.dart' as p;
 import 'package:flutter/material.dart';
-import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:fijkplayer/fijkplayer.dart';
@@ -53,7 +52,9 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
   /// 构建下拉按钮
   Widget _buildPullDownButton() {
     List<PullDownMenuEntry> items = [];
-    if (controller.pictureInPicture.supported.value) {
+    if (controller.pictureInPicture.supported.value &&
+        !controller.videoSuspended.value &&
+        !controller.isRestoringPlayback.value) {
       items.add(PullDownMenuItem(
           title: '小窗播放',
           onTap: () {
@@ -190,77 +191,68 @@ class VideoPlayerPage extends GetView<VideoPlayerController> {
                               label: const Text('播放可读取部分')),
                         ],
                       ])))
-              : controller.videoSuspended.value &&
-                      !controller.pictureInPicture.presenting.value
-                  ? Center(
-                      child: FilledButton.icon(
-                          onPressed: () async {
-                            try {
-                              await controller.player.start();
-                            } catch (_) {
-                              SmartDialog.showToast('无法恢复播放，请重试');
-                            }
-                          },
-                          icon: const Icon(Icons.play_arrow),
-                          label: const Text('后台已停止加载，点击继续播放')))
-                  : controller.pictureInPicture.presenting.value
-                      ? const SizedBox.shrink()
-                      : Stack(fit: StackFit.expand, children: [
-                          FijkDefaultPanel(
-                            player: player,
-                            buildContext: context,
-                            viewSize: viewSize,
-                            texturePos: texturePos,
-                            subtitles: controller.subtitles.toList(),
-                            subtitleNameList:
-                                controller.subtitleNameList.toList(),
-                            audioTracks: controller.audioTracks.toList(),
-                            timedTextTracks:
-                                controller.timedTextTracks.toList(),
-                            showPlaylist: controller.showPlaylist.value,
-                            onSwitchVideo: controller.switchByGesture,
-                            onEnterPip:
-                                controller.pictureInPicture.supported.value
-                                    ? controller.enterPictureInPicture
-                                    : null,
-                            showTimedText: controller.showTimedText.value,
-                            playerTitle: controller.currentName.value,
+              : controller.pictureInPicture.presenting.value
+                  ? const SizedBox.shrink()
+                  : Stack(fit: StackFit.expand, children: [
+                      FijkDefaultPanel(
+                        player: player,
+                        buildContext: context,
+                        viewSize: viewSize,
+                        texturePos: texturePos,
+                        subtitles: controller.subtitles.toList(),
+                        subtitleNameList: controller.subtitleNameList.toList(),
+                        audioTracks: controller.audioTracks.toList(),
+                        timedTextTracks: controller.timedTextTracks.toList(),
+                        showPlaylist: controller.showPlaylist.value,
+                        onSwitchVideo: controller.switchByGesture,
+                        onEnterPip:
+                            controller.pictureInPicture.supported.value &&
+                                    !controller.videoSuspended.value &&
+                                    !controller.isRestoringPlayback.value
+                                ? controller.enterPictureInPicture
+                                : null,
+                        showTimedText: controller.showTimedText.value,
+                        playerTitle: controller.currentName.value,
+                        suspended: controller.videoSuspended.value,
+                        restoring: controller.isRestoringPlayback.value,
+                        revealToken: controller.controlsRevealToken.value,
+                        fallbackPosition: controller.currentPos.value,
+                        fallbackDuration: controller.suspendedDuration.value,
+                      ),
+                      if (controller.loadingFolder.value)
+                        Center(
+                          child: TextButton.icon(
+                            style: TextButton.styleFrom(
+                                foregroundColor: Colors.white,
+                                backgroundColor: Colors.black54),
+                            onPressed: controller.cancelFolderChange,
+                            icon: const SizedBox.square(
+                                dimension: 16,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2, color: Colors.white)),
+                            label: const Text('正在切换文件夹，点击取消'),
                           ),
-                          if (controller.loadingFolder.value)
-                            Center(
-                              child: TextButton.icon(
-                                style: TextButton.styleFrom(
-                                    foregroundColor: Colors.white,
-                                    backgroundColor: Colors.black54),
-                                onPressed: controller.cancelFolderChange,
-                                icon: const SizedBox.square(
-                                    dimension: 16,
-                                    child: CircularProgressIndicator(
-                                        strokeWidth: 2, color: Colors.white)),
-                                label: const Text('正在切换文件夹，点击取消'),
-                              ),
-                            ),
-                          if (controller.sourceWarning.isNotEmpty)
-                            Positioned(
-                                top: 10,
-                                left: 12,
-                                right: 12,
-                                child: IgnorePointer(
-                                    child: DecoratedBox(
-                                        decoration: BoxDecoration(
-                                            color:
-                                                Colors.black.withOpacity(0.65),
-                                            borderRadius:
-                                                BorderRadius.circular(10)),
-                                        child: Padding(
-                                            padding: const EdgeInsets.all(8),
-                                            child: Text(
-                                                controller.sourceWarning.value,
-                                                style: const TextStyle(
-                                                    color: Colors.amber,
-                                                    fontSize: 12),
-                                                maxLines: 3))))),
-                        ]),
+                        ),
+                      if (controller.sourceWarning.isNotEmpty)
+                        Positioned(
+                            top: 10,
+                            left: 12,
+                            right: 12,
+                            child: IgnorePointer(
+                                child: DecoratedBox(
+                                    decoration: BoxDecoration(
+                                        color: Colors.black.withOpacity(0.65),
+                                        borderRadius:
+                                            BorderRadius.circular(10)),
+                                    child: Padding(
+                                        padding: const EdgeInsets.all(8),
+                                        child: Text(
+                                            controller.sourceWarning.value,
+                                            style: const TextStyle(
+                                                color: Colors.amber,
+                                                fontSize: 12),
+                                            maxLines: 3))))),
+                    ]),
         );
       },
     );

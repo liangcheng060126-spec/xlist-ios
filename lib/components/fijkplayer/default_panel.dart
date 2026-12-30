@@ -35,6 +35,11 @@ class FijkDefaultPanel extends StatefulWidget {
   final bool showTimedText;
   final Future<bool> Function(int)? onSwitchVideo;
   final Future<void> Function(Rect?)? onEnterPip;
+  final bool suspended;
+  final bool restoring;
+  final int revealToken;
+  final Duration fallbackPosition;
+  final Duration fallbackDuration;
 
   const FijkDefaultPanel({
     required this.player,
@@ -50,6 +55,11 @@ class FijkDefaultPanel extends StatefulWidget {
     this.onEnterPip,
     this.showPlaylist = false,
     this.showTimedText = true,
+    this.suspended = false,
+    this.restoring = false,
+    this.revealToken = 0,
+    this.fallbackPosition = Duration.zero,
+    this.fallbackDuration = Duration.zero,
   });
 
   @override
@@ -406,7 +416,9 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
 
     List<Widget> ws = [];
 
-    if (_playerState == FijkState.error) {
+    if (_playerState == FijkState.error &&
+        !widget.restoring &&
+        !widget.suspended) {
       ws.add(ErrorState(
         player: widget.player,
         playerTitle: widget.playerTitle,
@@ -415,9 +427,15 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
       ws.add(_buildSubtitle()); // 字幕
 
       // 抽屉组件 & 手势组件
-      if (_subtitleDrawerState == true && widget.player.value.fullScreen) {
+      if (_subtitleDrawerState == true &&
+          widget.player.value.fullScreen &&
+          !widget.suspended &&
+          !widget.restoring) {
         ws.add(_buildPublicDrawer(_buildSubtitleList()));
-      } else if (_audioDrawerState == true && widget.player.value.fullScreen) {
+      } else if (_audioDrawerState == true &&
+          widget.player.value.fullScreen &&
+          !widget.suspended &&
+          !widget.restoring) {
         ws.add(_buildPublicDrawer(_buildAudioList()));
       } else {
         ws.add(_buildGestureDetector(
@@ -435,6 +453,11 @@ class _FijkDefaultPanelState extends State<FijkDefaultPanel>
           changeSubtitleDrawerState: changeSubtitleDrawerState,
           changeAudioDrawerState: changeAudioDrawerState,
           changePlaylistDrawerState: changePlaylistDrawerState,
+          suspended: widget.suspended,
+          restoring: widget.restoring,
+          revealToken: widget.revealToken,
+          fallbackPosition: widget.fallbackPosition,
+          fallbackDuration: widget.fallbackDuration,
         ));
       }
     }
@@ -465,6 +488,11 @@ class _buildGestureDetector extends StatefulWidget {
   final Function changeSubtitleDrawerState;
   final Function changeAudioDrawerState;
   final Function changePlaylistDrawerState;
+  final bool suspended;
+  final bool restoring;
+  final int revealToken;
+  final Duration fallbackPosition;
+  final Duration fallbackDuration;
 
   _buildGestureDetector({
     Key? key,
@@ -481,6 +509,11 @@ class _buildGestureDetector extends StatefulWidget {
     required this.changeSubtitleDrawerState,
     required this.changeAudioDrawerState,
     required this.changePlaylistDrawerState,
+    this.suspended = false,
+    this.restoring = false,
+    this.revealToken = 0,
+    this.fallbackPosition = Duration.zero,
+    this.fallbackDuration = Duration.zero,
   }) : super(key: key);
 
   @override
@@ -579,6 +612,19 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
   double _speed = speed;
 
   bool _isHorizontalMove = false;
+  bool _playPending = false;
+
+  bool get _controlsLocked => widget.suspended || widget.restoring;
+
+  Duration get _effectiveDuration =>
+      widget.suspended && widget.fallbackDuration > Duration.zero
+          ? widget.fallbackDuration
+          : _duration;
+
+  Duration get _effectivePos =>
+      widget.suspended && widget.fallbackPosition > Duration.zero
+          ? widget.fallbackPosition
+          : _currentPos;
 
   Map<String, double> speedList = {
     "2.0": 2.0,
@@ -604,10 +650,28 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
     setState(() {
       _speed = player.value.speed;
       // 每次重绘的时候，判断是否已经开始播放
-      _hideStuff = !_playing ? false : true;
+      _hideStuff = (!_playing || _controlsLocked) ? false : true;
     });
     // 延时隐藏
-    _startHideTimer();
+    if (_playing && !_controlsLocked) _startHideTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _buildGestureDetector oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final revealChanged = widget.revealToken != oldWidget.revealToken;
+    final enteredSuspended = widget.suspended && !oldWidget.suspended;
+    final enteredRestoring = widget.restoring && !oldWidget.restoring;
+    if (revealChanged || enteredSuspended || enteredRestoring) {
+      _hideTimer?.cancel();
+      if (_hideStuff || !_hideSpeedStu) {
+        setState(() {
+          _hideStuff = false;
+          _hideSpeedStu = true;
+        });
+      }
+      if (_playing && !_controlsLocked) _startHideTimer();
+    }
   }
 
   @override
@@ -694,11 +758,20 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
     if (playing != _playing ||
         prepared != _prepared ||
         exception != _exception) {
+      final wasPlaying = _playing;
       setState(() {
         _playing = playing;
         _prepared = prepared;
         _exception = exception;
+        if (wasPlaying && !playing) {
+          _hideTimer?.cancel();
+          _hideStuff = false;
+          _hideSpeedStu = true;
+        }
       });
+      if (!wasPlaying && playing && !_controlsLocked) {
+        _startHideTimer();
+      }
     }
   }
 
@@ -706,6 +779,7 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
   ///
   /// [detills] 事件
   _onLongPressStart(LongPressStartDetails detills) {
+    if (_controlsLocked) return;
     double clientW = widget.viewSize.width;
     double curTouchPosX = detills.globalPosition.dx;
     final isLeft = (curTouchPosX > (clientW / 2)) ? false : true; // 是否左边
@@ -718,6 +792,7 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
   }
 
   _onLongPressEnd(LongPressEndDetails detills) {
+    if (_controlsLocked) return;
     player.setSpeed(_speed);
     setState(() {
       _hideStuff = true;
@@ -726,6 +801,7 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
   }
 
   _onHorizontalDragStart(detills) {
+    if (_controlsLocked) return;
     setState(() {
       updatePrevDx = detills.globalPosition.dx;
       updatePosX = _currentPos.inMilliseconds;
@@ -733,6 +809,7 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
   }
 
   _onHorizontalDragUpdate(detills) {
+    if (_controlsLocked || updatePrevDx == null || updatePosX == null) return;
     double curDragDx = detills.globalPosition.dx;
     // 确定当前是前进或者后退
     int cdx = curDragDx.toInt();
@@ -774,6 +851,7 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
   }
 
   _onHorizontalDragEnd(detills) {
+    if (_controlsLocked || !_isHorizontalMove) return;
     if (_duration.inMilliseconds != 0) player.seekTo(_dargPos.inMilliseconds);
     this.setState(() {
       _isHorizontalMove = false;
@@ -873,15 +951,23 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
   }
 
   void _playOrPause() {
+    if (widget.restoring || _playPending) return;
     if (_playing == true) {
-      player.pause();
+      unawaited(player.pause().catchError((_) {}));
     } else {
-      player.start();
+      _playPending = true;
+      unawaited(player.start().catchError((_) {
+        if (mounted) _hint('无法恢复播放，请重试');
+      }).whenComplete(() {
+        _playPending = false;
+      }));
     }
   }
 
   void _cancelAndRestartTimer() {
-    if (_hideStuff == true) {
+    final willShow = _hideStuff;
+    _hideTimer?.cancel();
+    if (willShow && _playing && !_controlsLocked) {
       _startHideTimer();
     }
 
@@ -895,7 +981,9 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
 
   void _startHideTimer() {
     _hideTimer?.cancel();
+    if (!_playing || _controlsLocked) return;
     _hideTimer = Timer(const Duration(seconds: 5), () {
+      if (!mounted || !_playing || _controlsLocked) return;
       setState(() {
         _hideStuff = true;
         _hideSpeedStu = true;
@@ -923,15 +1011,18 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
           child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis));
 
   Widget _buildBottomBar(BuildContext context) {
-    final duration = max(0.0, _duration.inMilliseconds.toDouble());
+    final displayDuration = _effectiveDuration;
+    final displayPos = _effectivePos;
+    final duration = max(0.0, displayDuration.inMilliseconds.toDouble());
     final currentValue = (_seekPos >= 0
             ? _seekPos
             : _isHorizontalMove
                 ? _dargPos.inMilliseconds.toDouble()
-                : _currentPos.inMilliseconds.toDouble())
+                : displayPos.inMilliseconds.toDouble())
         .clamp(0.0, duration);
-    final cacheValue =
-        _bufferPos.inMilliseconds.toDouble().clamp(0.0, duration);
+    final cacheValue = _controlsLocked
+        ? 0.0
+        : _bufferPos.inMilliseconds.toDouble().clamp(0.0, duration);
     return LayoutBuilder(builder: (context, constraints) {
       if (_hideStuff) {
         return SizedBox(
@@ -947,18 +1038,24 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
                         : 0)));
       }
       final extras = <Widget>[
-        if (player.value.fullScreen && widget.showSubtitleDrawerBtn)
+        if (!_controlsLocked &&
+            player.value.fullScreen &&
+            widget.showSubtitleDrawerBtn)
           _labelButton('fijkplayer_subtitle'.tr,
               () => widget.changeSubtitleDrawerState(true)),
-        if (player.value.fullScreen && widget.showAudioDrawerBtn)
+        if (!_controlsLocked &&
+            player.value.fullScreen &&
+            widget.showAudioDrawerBtn)
           _labelButton('fijkplayer_audio_track'.tr,
               () => widget.changeAudioDrawerState(true)),
-        if (player.value.fullScreen && widget.showNextEpisodeBtn)
+        if (!_controlsLocked &&
+            player.value.fullScreen &&
+            widget.showNextEpisodeBtn)
           _labelButton('fijkplayer_next'.tr, () async {
             if (await widget.onSwitchVideo?.call(1) != true)
               _hint('已到列表末尾，或正在切换');
           }),
-        if (player.value.fullScreen)
+        if (!_controlsLocked && player.value.fullScreen)
           _labelButton(
               '$_speed X', () => setState(() => _hideSpeedStu = !_hideSpeedStu),
               width: 64),
@@ -990,29 +1087,33 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
                       widget.changePlaylistDrawerState(false);
                     }
                   }),
-                  current: FijkHelper.formatDuration(_currentPos),
-                  total: FijkHelper.formatDuration(_duration),
+                  current: FijkHelper.formatDuration(displayPos),
+                  total: FijkHelper.formatDuration(displayDuration),
                   extras: extras,
-                  slider: NewFijkSlider(
-                      value: currentValue,
-                      cacheValue: cacheValue,
-                      max: duration,
-                      colors: NewFijkSliderColors(
-                          cursorColor: Get.theme.primaryColor,
-                          playedColor: Get.theme.primaryColor),
-                      onChanged: (value) {
-                        _startHideTimer();
-                        setState(() => _seekPos = value);
-                      },
-                      onChangeCancel: () => setState(() => _seekPos = -1),
-                      onChangeEnd: (value) {
-                        if (duration <= 0) return;
-                        player.seekTo(value.toInt());
-                        setState(() {
-                          _currentPos = Duration(milliseconds: value.toInt());
-                          _seekPos = -1;
-                        });
-                      }))));
+                  slider: IgnorePointer(
+                      ignoring: _controlsLocked,
+                      child: NewFijkSlider(
+                          value: currentValue,
+                          cacheValue: cacheValue,
+                          max: duration,
+                          colors: NewFijkSliderColors(
+                              cursorColor: Get.theme.primaryColor,
+                              playedColor: Get.theme.primaryColor),
+                          onChanged: (value) {
+                            if (_controlsLocked) return;
+                            _startHideTimer();
+                            setState(() => _seekPos = value);
+                          },
+                          onChangeCancel: () => setState(() => _seekPos = -1),
+                          onChangeEnd: (value) {
+                            if (_controlsLocked || duration <= 0) return;
+                            player.seekTo(value.toInt());
+                            setState(() {
+                              _currentPos =
+                                  Duration(milliseconds: value.toInt());
+                              _seekPos = -1;
+                            });
+                          })))));
     });
   }
 
@@ -1093,13 +1194,16 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
 
   // 居中播放按钮
   Widget _buildCenterPlayBtn() {
+    final showButton = !widget.restoring &&
+        (widget.suspended ||
+            (_prepared && !_buffering) ||
+            player.state == FijkState.initialized);
     return Container(
       color: Colors.transparent,
       height: double.infinity,
       width: double.infinity,
       child: Center(
-        child: (_prepared && !_buffering) ||
-                player.state == FijkState.initialized
+        child: showButton
             ? AnimatedOpacity(
                 opacity: _hideStuff ? 0.0 : 0.7,
                 duration: Duration(milliseconds: 400),
@@ -1259,7 +1363,7 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
   }
 
   // 播放器控制器 ui
-  Widget _buildGestureDetector() {
+  Widget _buildGestureBody() {
     return Listener(
         onPointerDown: (_) => _pointerCancelled = false,
         onPointerCancel: (_) {
@@ -1389,7 +1493,7 @@ class _buildGestureDetectorState extends State<_buildGestureDetector> {
 
   @override
   Widget build(BuildContext context) {
-    return _buildGestureDetector();
+    return _buildGestureBody();
   }
 }
 

@@ -19,7 +19,9 @@ class _PanelPlayer extends Fake implements FijkPlayer {
   final buffering = StreamController<bool>.broadcast(sync: true);
   Duration position = Duration.zero;
   bool waiting = false;
-  int starts = 0, pauses = 0;
+  int starts = 0, pauses = 0, seeks = 0;
+  Completer<void>? startGate;
+  bool failStart = false;
   @override
   FijkValue get value => values.value;
   @override
@@ -43,6 +45,8 @@ class _PanelPlayer extends Fake implements FijkPlayer {
   @override
   Future<void> start() async {
     starts++;
+    if (startGate != null) await startGate!.future;
+    if (failStart) throw StateError('restore failed');
   }
 
   @override
@@ -51,7 +55,11 @@ class _PanelPlayer extends Fake implements FijkPlayer {
   }
 
   @override
-  Future<void> seekTo(int milliseconds) async => emitPosition(milliseconds);
+  Future<void> seekTo(int milliseconds) async {
+    seeks++;
+    emitPosition(milliseconds);
+  }
+
   void emitPosition(int milliseconds) {
     position = Duration(milliseconds: milliseconds);
     positions.add(position);
@@ -275,5 +283,110 @@ void main() {
     await tester.pump();
     expect(cancelled, isTrue);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'suspended and restoring states use native panel controls and prevent duplicate restore',
+      (tester) async {
+    Get.testMode = true;
+    Get.put(DeviceInfoService());
+    Get.put<PlayerNotificationService>(_Notifications());
+    final player = _PanelPlayer();
+    player.emitState(FijkState.idle, prepared: false);
+    final gate = Completer<void>();
+    player.startGate = gate;
+    var suspended = true;
+    var restoring = false;
+    var revealToken = 0;
+    late StateSetter rebuild;
+    try {
+      await tester.pumpWidget(
+          GetMaterialApp(home: StatefulBuilder(builder: (context, setState) {
+        rebuild = setState;
+        return Scaffold(
+            body: SizedBox(
+                width: 400,
+                height: 300,
+                child: Stack(children: [
+                  FijkDefaultPanel(
+                      player: player,
+                      buildContext: context,
+                      viewSize: const Size(400, 300),
+                      texturePos: const Rect.fromLTWH(0, 0, 400, 300),
+                      playerTitle: 'sample.mkv',
+                      subtitles: const [],
+                      subtitleNameList: const [],
+                      audioTracks: const [],
+                      timedTextTracks: const [],
+                      suspended: suspended,
+                      restoring: restoring,
+                      revealToken: revealToken,
+                      fallbackPosition: const Duration(seconds: 75),
+                      fallbackDuration: const Duration(minutes: 5)),
+                ])));
+      })));
+      await tester.pump();
+      expect(find.text('后台已停止加载，点击继续播放'), findsNothing);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byIcon(CupertinoIcons.play_fill), findsWidgets);
+      expect(find.text('01:15'), findsOneWidget);
+      expect(find.text('05:00'), findsOneWidget);
+
+      // Seeking is ignored while suspended.
+      final sliderRect = tester.getRect(find.byType(NewFijkSlider));
+      await tester.tapAt(sliderRect.center);
+      await tester.pump();
+      expect(player.seeks, 0);
+
+      // Tapping play while a restore is in flight only submits start once.
+      await tester.tap(find.byIcon(CupertinoIcons.play_fill).last);
+      await tester.pump();
+      await tester.tap(find.byIcon(CupertinoIcons.play_fill).last);
+      await tester.pump();
+      expect(player.starts, 1);
+
+      // While restoring, even a transient error state does not replace the panel.
+      rebuild(() => restoring = true);
+      player.emitState(FijkState.error, prepared: false);
+      await tester.pump();
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      // Center button is replaced by spinner; bottom play icon stays non-duplicating.
+      expect(find.byIcon(CupertinoIcons.play_fill), findsOneWidget);
+      await tester.tap(find.byIcon(CupertinoIcons.play_fill));
+      await tester.pump();
+      expect(player.starts, 1);
+
+      // Completing restore switches cleanly back to active playback.
+      gate.complete();
+      await tester.pump();
+      rebuild(() {
+        suspended = false;
+        restoring = false;
+      });
+      player.emitState(FijkState.started, prepared: true);
+      await tester.pump();
+      expect(find.byIcon(CupertinoIcons.pause_fill), findsWidgets);
+
+      // Auto-hide runs while playing, then revealToken restores controls on pause/resume.
+      await tester.pump(const Duration(seconds: 6));
+      player.emitState(FijkState.paused, prepared: true);
+      rebuild(() => revealToken++);
+      await tester.pump();
+      expect(find.byIcon(CupertinoIcons.play_fill), findsWidgets);
+
+      // Async start failure shows an inline hint without throwing.
+      player.startGate = null;
+      player.failStart = true;
+      await tester.tap(find.byIcon(CupertinoIcons.play_fill).last);
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('无法恢复播放，请重试'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 1300));
+      expect(tester.takeException(), isNull);
+    } finally {
+      if (!gate.isCompleted) gate.complete();
+      await tester.pumpWidget(const SizedBox());
+      await player.close();
+      Get.reset();
+    }
   });
 }

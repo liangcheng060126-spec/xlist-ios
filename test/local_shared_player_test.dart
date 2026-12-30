@@ -2,6 +2,7 @@ import 'package:xlist/models/object.dart';
 import 'package:xlist/services/runtime_diagnostics.dart';
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
@@ -611,6 +612,9 @@ void main() {
             reason: 'Background notification play cannot reopen the stream');
         controller.onResumed();
         await tester.pump(const Duration(seconds: 1));
+        expect(find.text('后台已停止加载，点击继续播放'), findsNothing,
+            reason: 'Suspended state uses the native playback panel');
+        expect(find.byIcon(CupertinoIcons.play_fill), findsWidgets);
         expect(calls.where((c) => c.method == 'setDataSource').length, 1,
             reason: 'Returning to the foreground does not prebuffer');
         await controller.player.start();

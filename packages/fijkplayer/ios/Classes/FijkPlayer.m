@@ -27,6 +27,7 @@
 
 #import <Flutter/Flutter.h>
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <IJKMediaPlayer/IJKMediaPlayer.h>
 #import <os/lock.h>
 #import <QuartzCore/QuartzCore.h>
@@ -147,6 +148,8 @@ static inline void publishFrame(_Atomic(CVPixelBufferRef) *slot, CVPixelBufferRe
     FijkPipSubscription *_subscription;
     CVPixelBufferRef _pendingFrame;
     BOOL _scheduled, _pendingSnapshot;
+    uint64_t _lastBufferSerial;
+    uint64_t _offeredFrameSerial;
     BOOL _shutDown;
     BOOL _buffering, _decodeFailed;
     double _speed;
@@ -249,6 +252,10 @@ static int renderType = 0;
                  binaryMessenger:[registrar messenger]];
 
         [_eventChannel setStreamHandler:self];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(applicationDidBecomeActive:)
+                                                     name:UIApplicationDidBecomeActiveNotification
+                                                   object:nil];
     }
 
     return self;
@@ -258,9 +265,26 @@ static int renderType = 0;
     _ijkMediaPlayer.cacheSnapshot = ([_hostOption getIntValue:FIJK_HOST_OPTION_ENABLE_SNAPSHOT defalt:@(0)] > 0);
 }
 
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf applicationDidBecomeActive:notification];
+        });
+        return;
+    }
+    if (_shutDown || !_ijkMediaPlayer || _decodeFailed || (_state != paused && _state != prepared) ||
+        !_textureRegistry || atomic_load(&_vid) < 0 || !(atomic_load(&_sourceEpoch) & 1) ||
+        atomic_load(&_pipEnabled) || atomic_load(&_textureSuppressed) || [self isSeeking]) return;
+    [self republishTexture];
+}
+
 - (void)shutdown {
     if (_shutDown) return;
     _shutDown = YES;
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:UIApplicationDidBecomeActiveNotification
+                                                  object:nil];
     [self clearSource];
     [self handleEvent:IJKMPET_PLAYBACK_STATE_CHANGED
               andArg1:end
@@ -319,6 +343,9 @@ static int renderType = 0;
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:UIApplicationDidBecomeActiveNotification
+                                                  object:nil];
     [self clearFrames];
     os_unfair_lock_lock(&_pipLock);
     CVPixelBufferRef pending = _pendingFrame;
@@ -356,6 +383,7 @@ static int renderType = 0;
     os_unfair_lock_lock(&_pipLock);
     CVPixelBufferRef stale = _pendingFrame;
     _pendingFrame = NULL;
+    _offeredFrameSerial = 0;
     os_unfair_lock_unlock(&_pipLock);
     if (stale) CVPixelBufferRelease(stale);
     void (^previousCompletion)(void) = _seekCompletion;
@@ -406,6 +434,7 @@ static int renderType = 0;
         return nil;
     }
     _subscription = token;
+    _offeredFrameSerial = 0;
     atomic_store(&_pipEnabled, true);
     os_unfair_lock_unlock(&_pipLock);
     [self requestFrame:token];
@@ -450,6 +479,7 @@ static int renderType = 0;
     CVPixelBufferRef pending = _pendingFrame;
     _pendingFrame = NULL;
     _scheduled = NO;
+    _offeredFrameSerial = 0;
     id<FijkPipFrameConsumer> consumer = token.consumer;
     token.consumer = nil;
     token.owner = nil;
@@ -464,20 +494,29 @@ static int renderType = 0;
     unsigned generation = atomic_load(&_seekGeneration);
     if (generation & 1) return;
     unsigned epoch = atomic_load(&_sourceEpoch);
-    CVPixelBufferRef snapshot = [self copyLastBuffer];
+    uint64_t serial = 0;
+    os_unfair_lock_lock(&_snapshotLock);
+    CVPixelBufferRef snapshot = atomic_load(&_lastBuffer);
+    if (snapshot) {
+        CVPixelBufferRetain(snapshot);
+        serial = _lastBufferSerial;
+    }
+    os_unfair_lock_unlock(&_snapshotLock);
     if (!snapshot) return;
-    [self offerFrame:snapshot snapshotFor:token epoch:epoch seekGeneration:generation];
+    [self offerFrame:snapshot snapshotFor:token epoch:epoch seekGeneration:generation serial:serial];
     CVPixelBufferRelease(snapshot);
 }
 
 - (void)offerFrame:(CVPixelBufferRef)frame snapshotFor:(FijkPipSubscription *)token
-             epoch:(unsigned)epoch seekGeneration:(unsigned)generation {
+             epoch:(unsigned)epoch seekGeneration:(unsigned)generation serial:(uint64_t)serial {
     CVPixelBufferRef pending = CVPixelBufferRetain(frame);
     FijkPipSubscription *schedule = nil;
     os_unfair_lock_lock(&_pipLock);
+    BOOL newerOrPausedSnapshot = !token || (token == _subscription && !_pendingFrame && serial >= _offeredFrameSerial);
     if (_subscription && epoch == atomic_load(&_sourceEpoch) && generation == atomic_load(&_seekGeneration) &&
-        (!token || (token == _subscription && !_pendingFrame))) {
+        newerOrPausedSnapshot) {
         if (!token) [_subscription recordSourceFrame];
+        if (serial > _offeredFrameSerial) _offeredFrameSerial = serial;
         CVPixelBufferRef old = _pendingFrame;
         _pendingFrame = pending;
         _pendingSnapshot = token != nil;
@@ -540,14 +579,16 @@ static int renderType = 0;
     publishFrame(&_latestPixelBuffer, pixelbuffer, &_sourceEpoch, epoch);
     if (!(generation & 1)) {
         CVPixelBufferRef snapshot = CVPixelBufferRetain(pixelbuffer);
+        uint64_t serial = 0;
         os_unfair_lock_lock(&_snapshotLock);
         if (generation == atomic_load(&_seekGeneration) && epoch == atomic_load(&_sourceEpoch)) {
+            serial = ++_lastBufferSerial;
             snapshot = atomic_exchange(&_lastBuffer, snapshot);
         }
         os_unfair_lock_unlock(&_snapshotLock);
         if (snapshot) CVPixelBufferRelease(snapshot);
-        if (atomic_load(&_pipEnabled)) {
-            [self offerFrame:pixelbuffer snapshotFor:nil epoch:epoch seekGeneration:generation];
+        if (serial > 0 && atomic_load(&_pipEnabled)) {
+            [self offerFrame:pixelbuffer snapshotFor:nil epoch:epoch seekGeneration:generation serial:serial];
         }
     }
     int64_t texture = atomic_load(&_vid);

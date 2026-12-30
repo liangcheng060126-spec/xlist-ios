@@ -372,8 +372,9 @@ void main() {
     controller.onPaused();
     await frames(tester);
     controller.onResumed();
-    await controller.player.start();
+    final Future<void> resume = controller.player.start();
     await frames(tester);
+    await resume;
     await controller.toggleDecoder();
     await frames(tester);
     expect(calls.where((c) => c.method == 'setDataSource'), hasLength(3));

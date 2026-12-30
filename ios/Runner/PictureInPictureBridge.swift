@@ -112,7 +112,6 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
         var generation = 0
         var armed = false
         var rotation = 0
-        var target = CGSize(width: 864, height: 864)
         var playing = false
         var seeking = false
         var cancelled = false
@@ -195,12 +194,6 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
         }
     }
 
-    func resize(_ target: CGSize) {
-        lock.lock()
-        state.target = target
-        lock.unlock()
-    }
-
     func invalidatePipFrames() {
         lock.lock()
         state.cancelled = true
@@ -268,7 +261,7 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
             state.dropReason = state.seeking ? "seeking" : "gated"
             return false
         }
-        guard input.generation == state.generation, input.target == state.target else {
+        guard input.generation == state.generation else {
             state.dropReason = "stale"
             return false
         }
@@ -310,7 +303,7 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
             formatGeneration = input.generation
         }
         let path = PipFrameConverter.path(frame, rotation: input.rotation)
-        guard let output = converter.convert(frame, path: path, rotation: input.rotation, target: input.target) else {
+        guard let output = converter.convert(frame, path: path, rotation: input.rotation) else {
             drop(converter.poolBusy ? "poolBusy" : "conversion", generation: input.generation)
             completion()
             return
@@ -335,8 +328,7 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
         guard accepts(input), rendererAvailable(input), let renderer = renderer else { return }
         lock.lock()
         defer { lock.unlock() }
-        guard state.armed, !state.cancelled, input.generation == state.generation,
-              input.target == state.target else {
+        guard state.armed, !state.cancelled, input.generation == state.generation else {
             state.dropReason = state.armed ? "stale" : "gated"
             return
         }
@@ -371,9 +363,17 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
         }
         guard let description = format else { return nil }
         let nowPts = CMTimebaseGetTime(clock)
+        let rate = CMTimebaseGetRate(clock)
         var pts = nowPts.isNumeric && nowPts.seconds >= 0 ? nowPts : CMTime(value: input.fallbackPosition, timescale: 1000)
+        if rate.isFinite && rate > 0 {
+            // Add a small constant cushion (~1 vsync) so enqueued frames arrive
+            // slightly ahead of the advancing timebase instead of already late.
+            let leadMs = Int64((20.0 * max(1.0, min(rate, 3.0))).rounded())
+            let ahead = CMTimeAdd(pts, CMTime(value: leadMs, timescale: 1000))
+            if ahead.isNumeric { pts = ahead }
+        }
         if input.lastPts.isNumeric {
-            let step = CMTimebaseGetRate(clock) == 0 ? CMTime.zero : CMTime(value: 1, timescale: 1000)
+            let step = rate == 0 ? CMTime.zero : CMTime(value: 1, timescale: 1000)
             let minimum = CMTimeAdd(input.lastPts, step)
             guard minimum.isNumeric else { return nil }
             if CMTimeCompare(pts, minimum) < 0 { pts = minimum }
@@ -628,7 +628,7 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         let retry = DispatchWorkItem { [weak self] in
             guard let self = self, let pump = self.pump, pump.snapshot.generation == generation,
                   self.subscription?.valid == true else { return }
-            self.synchronize(force: true)
+            self.synchronize(force: true, reanchor: true)
             self.recovery = nil
             if pump.requiresFlush || pump.status == .failed {
                 self.scheduleRecovery(reason: pump.requiresFlush ? "requires_flush" : "decode_failed")
@@ -816,7 +816,7 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         if !retriedClock && now - start >= 3 {
             retriedClock = true
             onDiagnostic?("pip_recovery", "clock_stalled", "recovery")
-            synchronize(force: true)
+            synchronize(force: true, reanchor: true)
         } else if retriedClock && now - start >= 6 {
             onFailure?("PIP_CLOCK_STALLED")
             return false
@@ -824,7 +824,7 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         return true
     }
 
-    private func synchronize(force: Bool = false) {
+    private func synchronize(force: Bool = false, reanchor: Bool = false) {
         guard let token = subscription, token.valid, let clock = timebase, let pump = pump else { return }
         let duration = token.durationMs
         let position = max(0, token.positionMs)
@@ -836,12 +836,13 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         let clockTime = CMTimebaseGetTime(clock)
         let drift = abs(clockTime.seconds - current.seconds)
         let lastPts = pump.snapshot.lastPts
-        // A stopped clock cannot catch up to a queued frame after a backward correction.
-        let pausedRewind = rate == 0 && ((clockTime.isNumeric && CMTimeCompare(current, clockTime) < 0) ||
+        let shouldReanchor = reanchor || !clockAnchored || !drift.isFinite
+        // Flush before moving time backward so queued/displayed frames cannot outrun the clock.
+        let backwardReanchor = shouldReanchor && ((clockTime.isNumeric && CMTimeCompare(current, clockTime) < 0) ||
             (lastPts.isNumeric && CMTimeCompare(current, lastPts) < 0))
         let seekChanged = wasSeeking != token.seeking
         let reset = pip != nil && (seekChanged || lastRotation != token.rotation ||
-            ((pausedRewind || (drift > 1.5 && clockAnchored)) && recovery == nil && !token.seeking))
+            ((backwardReanchor || (drift > 1.5 && clockAnchored)) && recovery == nil && !token.seeking))
         if reset {
             recovery?.cancel()
             recovery = nil
@@ -850,9 +851,10 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         }
         wasSeeking = token.seeking
         lastRotation = token.rotation
-        guard force || reset || changed || !drift.isFinite || drift > 0.35 || !clockAnchored else { return }
+        let needsTimeAnchor = reset || shouldReanchor
+        guard force || needsTimeAnchor || changed else { return }
         let rateResult = CMTimebaseSetRate(clock, rate: rate)
-        let timeResult = CMTimebaseSetTime(clock, time: current)
+        let timeResult: OSStatus = needsTimeAnchor ? CMTimebaseSetTime(clock, time: current) : OSStatus(noErr)
         clockAnchored = timeResult == noErr && rateResult == noErr
         clockSetResult = clockAnchored ? "ok" : "failed"
         wasPlaying = token.playing
@@ -988,10 +990,10 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                     didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
+        // Keep output dimensions locked to the source video so even-rounding
+        // never changes CMVideoFormatDescription aspect ratio and triggers a
+        // PiP render-size oscillation loop.
         renderSize = newRenderSize
-        pump?.resize(CGSize(width: Int(newRenderSize.width), height: Int(newRenderSize.height)))
-        guard newRenderSize.width > 0, newRenderSize.height > 0 else { return }
-        subscription?.requestCurrentFrame()
     }
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
@@ -1002,7 +1004,7 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         let end = min(token.durationMs, Int64.max / 2)
         let position = Int64(max(0, min(Double(end), target)))
         token.seek(toMs: position) { [weak self] in
-            self?.synchronize(force: true)
+            self?.synchronize(force: true, reanchor: true)
             self?.subscription?.requestCurrentFrame()
             completionHandler()
         }
@@ -1033,7 +1035,7 @@ private final class PipFrameConverter {
     private lazy var context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     // Keep the BGRA fallback separate so a busy NV12 pool retains its allocation limit.
     private var pools: [OSType: (width: Int, height: Int, pool: CVPixelBufferPool)] = [:]
-    private let limits = [kCVPixelBufferPoolAllocationThresholdKey as String: 4] as CFDictionary
+    private let limits = [kCVPixelBufferPoolAllocationThresholdKey as String: 6] as CFDictionary
     private var scaled = Data()
     private var workspace = Data()
     private(set) var poolBusy = false
@@ -1080,7 +1082,7 @@ private final class PipFrameConverter {
         return output
     }
 
-    func convert(_ frame: CVPixelBuffer, path: Path, rotation: Int, target: CGSize) -> Output? {
+    func convert(_ frame: CVPixelBuffer, path: Path, rotation: Int) -> Output? {
         poolBusy = false
         let type = CVPixelBufferGetPixelFormatType(frame)
         let swap = rotation == 90 || rotation == 270
@@ -1088,17 +1090,15 @@ private final class PipFrameConverter {
         let height = CVPixelBufferGetHeight(frame)
         guard width > 0, height > 0 else { return nil }
         let oriented = CGSize(width: swap ? height : width, height: swap ? width : height)
-        let validTarget = target.width.isFinite && target.height.isFinite && target.width > 0 && target.height > 0
-        let limit = validTarget ? target : CGSize(width: 864, height: 864)
         let cap: CGFloat = path == .nv12 ? 864 : 1280
-        let scale = path == .copy ? 1 : min(1, min(limit.width, cap) / oriented.width,
-                                              min(limit.height, cap) / oriented.height)
-        let outputWidth = max(1, Int(oriented.width * scale))
-        let outputHeight = max(1, Int(oriented.height * scale))
+        let scale = path == .copy ? 1 : min(1, cap / max(oriented.width, oriented.height))
         if path == .nv12 {
-            return convertBGRA(frame, width: max(2, outputWidth & ~1), height: max(2, outputHeight & ~1),
-                               rotation: rotation)
+            let evenWidth = max(2, Int((oriented.width * scale / 2).rounded()) * 2)
+            let evenHeight = max(2, Int((oriented.height * scale / 2).rounded()) * 2)
+            return convertBGRA(frame, width: evenWidth, height: evenHeight, rotation: rotation)
         }
+        let outputWidth = max(1, Int((oriented.width * scale).rounded()))
+        let outputHeight = max(1, Int((oriented.height * scale).rounded()))
         let outputType = path == .ciFallback ? kCVPixelFormatType_32BGRA : type
         guard let output = allocate(width: outputWidth, height: outputHeight, type: outputType) else { return nil }
         if path == .ciFallback {
@@ -1540,7 +1540,7 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
             let check = DispatchWorkItem { [weak self] in
                 guard let self = self, self.epoch == expectedEpoch, self.state == .active,
                       UIApplication.shared.applicationState == .background else { return }
-                let healthy = self.sample?.healthy ?? (self.layer?.isReadyForDisplay == true && self.item?.status == .readyToPlay)
+                let healthy = self.sample?.healthy ?? (self.item?.status == .readyToPlay && self.item?.error == nil && self.player?.error == nil)
                 self.diagnostic("pip_health", reason: healthy ? "healthy" : "degraded", checkpoint: checkpoint)
             }
             healthChecks.append(check)
