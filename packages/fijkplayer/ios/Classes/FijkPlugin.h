@@ -60,6 +60,15 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)cancel;
 @end
 
+@interface FijkThumbnailExtractor : NSObject
+- (instancetype)initWithURL:(NSString *)url
+                    headers:(NSDictionary<NSString *, NSString *> *)headers
+                 completion:(void (^)(CVPixelBufferRef _Nullable frame, NSInteger rotation))completion
+    NS_SWIFT_NAME(init(url:headers:completion:));
+- (void)start;
+- (void)cancel;
+@end
+
 NS_ASSUME_NONNULL_END
 
 #import <Flutter/Flutter.h>

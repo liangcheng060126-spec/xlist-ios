@@ -366,9 +366,9 @@ private final class PipFramePump: NSObject, FijkPipFrameConsumer {
         let rate = CMTimebaseGetRate(clock)
         var pts = nowPts.isNumeric && nowPts.seconds >= 0 ? nowPts : CMTime(value: input.fallbackPosition, timescale: 1000)
         if rate.isFinite && rate > 0 {
-            // Add a small constant cushion (~1 vsync) so enqueued frames arrive
-            // slightly ahead of the advancing timebase instead of already late.
-            let leadMs = Int64((20.0 * max(1.0, min(rate, 3.0))).rounded())
+            // Leave ~35ms cushion so app-switcher CPU spikes do not make
+            // enqueued frames arrive past due on AVSampleBufferVideoRenderer.
+            let leadMs = Int64((35.0 * max(1.0, min(rate, 2.5))).rounded())
             let ahead = CMTimeAdd(pts, CMTime(value: leadMs, timescale: 1000))
             if ahead.isNumeric { pts = ahead }
         }
@@ -414,8 +414,11 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
     private var rendererSince = CACurrentMediaTime()
     private var lastDuration: Int64 = -1
     private var lastRate: Double = -1
+    private var appliedClockRate: Double = -1
     private var lastRotation = 0
     private var wasSeeking = false
+    private var lastObservedPos: Int64?
+    private var lastObservedPosTime: CFTimeInterval = 0
     private var clockSetResult = "unknown"
     private var clockAnchored = false
     private var positionState = "unknown"
@@ -527,8 +530,14 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
                 guard let self = self, let kind = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber else { return }
                 self.interrupted = kind.uintValue == AVAudioSession.InterruptionType.began.rawValue
                 self.resetMonitoring()
+                if !self.interrupted {
+                    let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
+                    let shouldResume = (options & AVAudioSession.InterruptionOptions.shouldResume.rawValue) != 0
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    if shouldResume && self.wasPlaying { self.subscription?.start() }
+                    self.subscription?.requestCurrentFrame()
+                }
                 self.synchronize(force: true)
-                if !self.interrupted { self.subscription?.requestCurrentFrame() }
             }
         let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(timer, forMode: .common)
@@ -604,6 +613,9 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         pump.flush()
         rendererSince = CACurrentMediaTime()
         displayMissingSince = nil
+        lastObservedPos = nil
+        lastObservedPosTime = 0
+        appliedClockRate = -1
         resetMetrics()
         observeRenderer(generation: pump.snapshot.generation)
     }
@@ -661,6 +673,8 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
     private func resetMonitoring() {
         monitoringSince = CACurrentMediaTime()
         previousPosition = nil
+        lastObservedPos = nil
+        lastObservedPosTime = 0
         previousClock = .nan
         clockStallSince = nil
         retriedClock = false
@@ -835,14 +849,26 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         let changed = lastRate != rate || lastDuration != duration || wasPlaying != token.playing
         let clockTime = CMTimebaseGetTime(clock)
         let drift = abs(clockTime.seconds - current.seconds)
+        let now = CACurrentMediaTime()
+        var largeJump = false
+        if position > 0 {
+            if let previous = lastObservedPos, previous > 0, lastObservedPosTime > 0, rate > 0 {
+                let expected = Double(previous) / 1000.0 + max(0, now - lastObservedPosTime) * rate
+                let actual = Double(position) / 1000.0
+                if abs(actual - expected) > 4.0 { largeJump = true }
+            }
+            lastObservedPos = position
+            lastObservedPosTime = now
+        }
         let lastPts = pump.snapshot.lastPts
         let shouldReanchor = reanchor || !clockAnchored || !drift.isFinite
-        // Flush before moving time backward so queued/displayed frames cannot outrun the clock.
+        // Flush only on explicit seek/rotation, backward re-anchor, or genuine
+        // multi-second timeline jumps—never on temporary position==0 or app-switch drift.
         let backwardReanchor = shouldReanchor && ((clockTime.isNumeric && CMTimeCompare(current, clockTime) < 0) ||
             (lastPts.isNumeric && CMTimeCompare(current, lastPts) < 0))
         let seekChanged = wasSeeking != token.seeking
         let reset = pip != nil && (seekChanged || lastRotation != token.rotation ||
-            ((backwardReanchor || (drift > 1.5 && clockAnchored)) && recovery == nil && !token.seeking))
+            ((backwardReanchor || (largeJump && clockAnchored)) && recovery == nil && !token.seeking))
         if reset {
             recovery?.cancel()
             recovery = nil
@@ -852,19 +878,34 @@ private final class SamplePipPlayback: NSObject, SamplePlayback,
         wasSeeking = token.seeking
         lastRotation = token.rotation
         let needsTimeAnchor = reset || shouldReanchor
-        guard force || needsTimeAnchor || changed else { return }
-        let rateResult = CMTimebaseSetRate(clock, rate: rate)
+        // Gently nudge playback rate (+/-3%) to close progress-bar drift without
+        // flushing the renderer or dropping frames during background app switches.
+        var targetRate = rate
+        if rate > 0 && position > 0 && clockAnchored && !needsTimeAnchor && drift.isFinite {
+            let signedDrift = current.seconds - clockTime.seconds
+            if signedDrift > 0.5 {
+                targetRate = rate * 1.03
+            } else if signedDrift < -0.5 {
+                targetRate = rate * 0.97
+            } else if !changed && abs(signedDrift) > 0.2 && appliedClockRate > 0 && abs(appliedClockRate - rate) > 0.001 {
+                targetRate = appliedClockRate
+            }
+        }
+        let rateChanged = abs(appliedClockRate - targetRate) > 0.001
+        guard force || needsTimeAnchor || changed || rateChanged else { return }
+        let rateResult = CMTimebaseSetRate(clock, rate: targetRate)
         let timeResult: OSStatus = needsTimeAnchor ? CMTimebaseSetTime(clock, time: current) : OSStatus(noErr)
         clockAnchored = timeResult == noErr && rateResult == noErr
         clockSetResult = clockAnchored ? "ok" : "failed"
         wasPlaying = token.playing
         lastRate = rate
+        appliedClockRate = rateResult == noErr ? targetRate : -1
         lastDuration = duration
         if pip != nil, clockAnchored, !token.seeking, recovery == nil, !pump.snapshot.armed {
             pump.arm()
             token.requestCurrentFrame()
         }
-        pip?.invalidatePlaybackState()
+        if force || needsTimeAnchor || changed { pip?.invalidatePlaybackState() }
     }
 
     func diagnostics(checkpoint: String) -> [String: String] {
@@ -1035,7 +1076,7 @@ private final class PipFrameConverter {
     private lazy var context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     // Keep the BGRA fallback separate so a busy NV12 pool retains its allocation limit.
     private var pools: [OSType: (width: Int, height: Int, pool: CVPixelBufferPool)] = [:]
-    private let limits = [kCVPixelBufferPoolAllocationThresholdKey as String: 6] as CFDictionary
+    private let limits = [kCVPixelBufferPoolAllocationThresholdKey as String: 8] as CFDictionary
     private var scaled = Data()
     private var workspace = Data()
     private(set) var poolBusy = false
@@ -1315,6 +1356,7 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
     private var epoch = 0
     private var stoppingData: [String: Any]?
     private var audioActivated = false
+    private var textureSuppressed = false
     private var audioObservers: [NSObjectProtocol] = []
     private var deadline: DispatchTime = .now()
     private var detailedReply = false
@@ -1512,7 +1554,9 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
             object: nil, queue: .main) { [weak self] _ in
                 guard let self = self, self.epoch == expectedEpoch else { return }
                 self.sample?.appTransition()
-                self.sample?.subscription?.suppressTexture(false)
+                let suppress = self.state == .active && self.wantsSample
+                self.textureSuppressed = suppress
+                self.sample?.subscription?.suppressTexture(suppress)
                 if self.state == .active { self.scheduleHealthChecks(expectedEpoch) }
             })
         notifications.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification,
@@ -1520,6 +1564,7 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
                 guard let self = self, self.epoch == expectedEpoch else { return }
                 self.cancelHealthChecks()
                 self.sample?.appTransition()
+                self.textureSuppressed = false
                 self.sample?.subscription?.suppressTexture(false)
             })
         notifications.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification,
@@ -1672,7 +1717,8 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         var result: [String: String] = [
             "engine": wantsSample ? "sampleBuffer" : "avPlayer",
             "reason": reason, "phase": phase, "appState": appState,
-            "checkpoint": checkpoint, "hostReady": hostReady, "textureSuppressed": "no",
+            "checkpoint": checkpoint, "hostReady": hostReady,
+            "textureSuppressed": textureSuppressed ? "yes" : "no",
             "renderer": wantsSample ? "unknown" : "avPlayerLayer",
             "framePath": wantsSample ? "unknown" : "avPlayer",
             "pixelFormat": "unknown", "surface": "unknown", "firstFrameKind": "unknown",
@@ -1773,6 +1819,7 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         pip = nil
         sample?.stop()
         sample = nil
+        textureSuppressed = false
         wantsSample = false
         playbackCompleted = false
         allowFallback = true
@@ -1800,8 +1847,11 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
             return
         }
         state = .active
-        sample?.subscription?.suppressTexture(false)
-        if UIApplication.shared.applicationState == .background { scheduleHealthChecks(epoch) }
+        let inBackground = UIApplication.shared.applicationState == .background
+        let suppress = inBackground && wantsSample
+        textureSuppressed = suppress
+        sample?.subscription?.suppressTexture(suppress)
+        if inBackground { scheduleHealthChecks(epoch) }
         timeout?.cancel(); timeout = nil
         send("state", active: true)
         if detailedReply {
@@ -1824,6 +1874,7 @@ final class PictureInPictureBridge: NSObject, AVPictureInPictureControllerDelega
         if state == .starting { fail("PIP_START_FAILED"); return }
         cancelHealthChecks()
         sample?.setActive(false)
+        textureSuppressed = false
         sample?.subscription?.suppressTexture(false)
         if state == .active && sample?.subscription?.finished == true { playbackCompleted = true }
         if !wantsSample { stoppingData = payload() }

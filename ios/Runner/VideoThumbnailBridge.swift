@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CoreImage
 import UIKit
 import ImageIO
 import Flutter
@@ -14,9 +15,13 @@ final class VideoThumbnailBridge {
     private var jobs: [String: Job] = [:]
     private var waiting: [Job] = []
     private var running = 0
+    private var ijkRunning = 0
+    // Only accessed on the serial files utility queue.
+    private lazy var ciContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     // Accessed only on files; hits do not enumerate/sort the cache directory.
     private var touched: [String: Date] = [:]
     private var lastMaintenance = Date.distantPast
+    private static let ijkFormats: Set<String> = ["mkv", "avi", "flv", "wmv", "rmvb", "webm", "ts", "m2ts", "mpg", "mpeg", "vob"]
     private final class Job {
         let key: String
         var generation = 0
@@ -24,9 +29,12 @@ final class VideoThumbnailBridge {
         let reply: NativeReply
         let publicationLock = NSLock()
         var image = false
+        var ijk = false
         var workspace: URL?
         var download: ThumbnailImageDownload?
         var factory: MediaAssetFactory?
+        var localAccess: MediaAccess?
+        var extractor: FijkThumbnailExtractor?
         var generator: AVAssetImageGenerator?
         var timeout: DispatchWorkItem?
         private var completed = false
@@ -133,22 +141,30 @@ final class VideoThumbnailBridge {
         guard jobs[key] == nil, jobs.count < 24 else { throw NativeFailure("BUSY") }
         let job = Job(key: key, arguments: args, reply: reply)
         job.image = call.method == "generateImage"
+        let declaredFormat = (args["format"] as? String ?? "").lowercased()
+        let urlFormat = (args["url"] as? String).flatMap { URL(string: $0)?.pathExtension.lowercased() } ?? ""
+        let resolvedFormat = declaredFormat.isEmpty ? urlFormat : declaredFormat
+        job.ijk = !job.image && Self.ijkFormats.contains(resolvedFormat)
         job.generation = epoch()
         jobs[key] = job
         waiting.append(job)
         drain()
     }
     private func drain() {
-        while running < 2 && !waiting.isEmpty {
-            let job = waiting.removeFirst()
-            if job.done { continue }
+        while running < 2 {
+            guard let index = waiting.firstIndex(where: { !$0.done && (!$0.ijk || ijkRunning < 1) }) else {
+                waiting.removeAll { $0.done }
+                break
+            }
+            let job = waiting.remove(at: index)
             running += 1
+            if job.ijk { ijkRunning += 1 }
             let timeout = DispatchWorkItem { [weak self, weak job] in
                 guard let self = self, let job = job else { return }
                 self.finish(job, error: NativeFailure("TIMEOUT"))
             }
             job.timeout = timeout
-            DispatchQueue.main.asyncAfter(deadline: .now() + (job.image ? 30 : 12), execute: timeout)
+            DispatchQueue.main.asyncAfter(deadline: .now() + (job.image ? 30 : (job.ijk ? 15 : 12)), execute: timeout)
             prepare(job)
         }
     }
@@ -167,8 +183,12 @@ final class VideoThumbnailBridge {
                     if job.image { self.prepareImage(job, output: output); return }
                     do {
                         let format = (job.arguments["format"] as? String ?? "").lowercased()
-                        guard !["mkv", "avi", "flv", "wmv", "rmvb", "iso"].contains(format) else {
+                        guard format != "iso" else {
                             throw NativeFailure("UNSUPPORTED_FORMAT")
+                        }
+                        if job.ijk {
+                            self.prepareIjkVideo(job, output: output)
+                            return
                         }
                         guard let rawURL = job.arguments["url"] as? String else { throw NativeFailure("INVALID_ARGS") }
                         let factory = try MediaAssetFactory(url: rawURL,
@@ -199,6 +219,72 @@ final class VideoThumbnailBridge {
             } catch {
                 DispatchQueue.main.async { self.finish(job, error: error) }
             }
+        }
+    }
+    private func prepareIjkVideo(_ job: Job, output: URL) {
+        do {
+            guard let rawURL = job.arguments["url"] as? String, let parsed = URL(string: rawURL) else {
+                throw NativeFailure("INVALID_ARGS")
+            }
+            let targetURL: String
+            let headers: [String: String]
+            if parsed.isFileURL || parsed.scheme == "xlist-local" {
+                let localAccessId = job.arguments["localAccessId"] as? String
+                guard let granted = try LocalFilesBridge.shared?.acquireAccess(rawURL, token: localAccessId) else {
+                    throw NativeFailure("ACCESS_FAILED")
+                }
+                job.localAccess = granted
+                targetURL = granted.url.path
+                headers = [:]
+            } else {
+                guard ThumbnailImageDownload.validURL(rawURL) != nil else { throw NativeFailure("INVALID_ARGS") }
+                targetURL = rawURL
+                headers = job.arguments["headers"] as? [String: String] ?? [:]
+            }
+            let extractor = FijkThumbnailExtractor(url: targetURL, headers: headers) { [weak self, weak job] frame, rotation in
+                guard let self = self, let job = job, !job.done else { return }
+                guard let frame = frame else {
+                    self.finish(job, error: NativeFailure("DECODE_FAILED"))
+                    return
+                }
+                self.files.async { [weak self, weak job] in
+                    guard let self = self, let job = job else { return }
+                    let written: Bool = autoreleasepool {
+                        do {
+                            guard !job.done, job.generation == self.epoch() else { return false }
+                            let orientation: Int32
+                            switch rotation {
+                            case 90: orientation = 6
+                            case 180: orientation = 3
+                            case 270: orientation = 8
+                            default: orientation = 1
+                            }
+                            var image = CIImage(cvPixelBuffer: frame)
+                            if orientation != 1 { image = image.oriented(forExifOrientation: orientation) }
+                            let normalized = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+                            let maxSide = max(normalized.extent.width, normalized.extent.height)
+                            let scale = maxSide > 480 ? 480.0 / maxSide : 1.0
+                            let scaled = scale < 1.0 ? normalized.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : normalized
+                            let width = max(1, floor(scaled.extent.width))
+                            let height = max(1, floor(scaled.extent.height))
+                            guard let cgImage = self.ciContext.createCGImage(scaled, from: CGRect(x: 0, y: 0, width: width, height: height)) else {
+                                return false
+                            }
+                            try self.write(cgImage, to: output, job: job)
+                            return true
+                        } catch { return false }
+                    }
+                    DispatchQueue.main.async { [weak self, weak job] in
+                        guard let self = self, let job = job, !job.done else { return }
+                        if written { self.finish(job, output: output.path) }
+                        else { self.finish(job, error: NativeFailure("DECODE_FAILED")) }
+                    }
+                }
+            }
+            job.extractor = extractor
+            extractor.start()
+        } catch {
+            finish(job, error: error)
         }
     }
     private func prepareImage(_ job: Job, output: URL) {
@@ -346,9 +432,14 @@ final class VideoThumbnailBridge {
         if let workspace = job.workspace { files.async { try? FileManager.default.removeItem(at: workspace) } }
         job.workspace = nil
         job.generator?.cancelAllCGImageGeneration(); job.generator = nil
+        job.extractor?.cancel(); job.extractor = nil
+        job.localAccess?.releaseAccess(); job.localAccess = nil
         job.factory?.invalidate(); job.factory = nil
         jobs.removeValue(forKey: job.key)
-        if !queued { running -= 1 }
+        if !queued {
+            running -= 1
+            if job.ijk { ijkRunning -= 1 }
+        }
         if let error = error { job.reply.fail(error) } else { job.reply.send(output) }
         drain()
     }

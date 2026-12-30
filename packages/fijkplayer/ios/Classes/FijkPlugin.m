@@ -28,6 +28,8 @@
 #import <Flutter/Flutter.h>
 #import <IJKMediaPlayer/IJKMediaPlayer.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <os/lock.h>
+#import <stdatomic.h>
 
 typedef NS_ENUM(int, FijkVoUIMode) {
     hideUIWhenPlayable = 0,
@@ -378,6 +380,176 @@ static FijkPlugin *_instance = nil;
                                            (nonnull FlutterEventSink)events {
     [_eventSink setDelegate:events];
     return nil;
+}
+
+@end
+
+// Headless single-frame extractor for containers AVAssetImageGenerator rejects
+// (such as MKV/AVI/FLV/WMV/RMVB). Uses software decode and audio disabled (-an)
+// so it never touches AVAudioSession or steals VideoToolbox sessions from PiP.
+@interface FijkThumbnailExtractor () <IJKMPEventHandler, IJKCVPBViewProtocol>
+@end
+
+@implementation FijkThumbnailExtractor {
+    NSString *_url;
+    NSDictionary<NSString *, NSString *> *_headers;
+    IJKFFMediaPlayer *_player;
+    void (^_completion)(CVPixelBufferRef _Nullable frame, NSInteger rotation);
+    os_unfair_lock _lock;
+    atomic_bool _finished;
+    atomic_int _rotation;
+}
+
++ (dispatch_queue_t)shutdownQueue {
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("io.xlist.ijk.thumb.shutdown", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+- (instancetype)initWithURL:(NSString *)url
+                    headers:(NSDictionary<NSString *, NSString *> *)headers
+                 completion:(void (^)(CVPixelBufferRef _Nullable frame, NSInteger rotation))completion {
+    self = [super init];
+    if (self) {
+        _url = [url copy];
+        _headers = [headers copy] ?: @{};
+        _completion = [completion copy];
+        _lock = OS_UNFAIR_LOCK_INIT;
+        atomic_init(&_finished, false);
+        atomic_init(&_rotation, 0);
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self shutdownPlayer];
+}
+
+- (void)start {
+    if (atomic_load(&_finished)) return;
+    [IJKFFMoviePlayerController setLogLevel:k_IJK_LOG_ERROR];
+    IJKFFMediaPlayer *player = [[IJKFFMediaPlayer alloc] init];
+    [player setOptionValue:@"fcc-bgra" forKey:@"overlay-format" ofCategory:kIJKFFOptionCategoryPlayer];
+    [player setOptionIntValue:1 forKey:@"an" ofCategory:kIJKFFOptionCategoryPlayer];
+    [player setOptionIntValue:1 forKey:@"sn" ofCategory:kIJKFFOptionCategoryPlayer];
+    [player setOptionIntValue:1 forKey:@"start-on-prepared" ofCategory:kIJKFFOptionCategoryPlayer];
+    [player setOptionIntValue:0 forKey:@"videotoolbox" ofCategory:kIJKFFOptionCategoryPlayer];
+    [player setOptionIntValue:0 forKey:@"packet-buffering" ofCategory:kIJKFFOptionCategoryPlayer];
+    [player setOptionIntValue:0 forKey:@"enable-accurate-seek" ofCategory:kIJKFFOptionCategoryPlayer];
+    [player setOptionIntValue:1000 forKey:@"seek-at-start" ofCategory:kIJKFFOptionCategoryPlayer];
+    [player setOptionIntValue:0 forKey:@"reconnect" ofCategory:kIJKFFOptionCategoryFormat];
+    [player setOptionIntValue:10 * 1000 * 1000 forKey:@"timeout" ofCategory:kIJKFFOptionCategoryFormat];
+
+    NSMutableString *requestHeaders = [NSMutableString string];
+    NSCharacterSet *lineBreaks = [NSCharacterSet newlineCharacterSet];
+    for (NSString *rawKey in _headers) {
+        NSString *rawValue = _headers[rawKey];
+        if (![rawKey isKindOfClass:[NSString class]] || ![rawValue isKindOfClass:[NSString class]]) continue;
+        if ([rawKey rangeOfCharacterFromSet:lineBreaks].location != NSNotFound ||
+            [rawValue rangeOfCharacterFromSet:lineBreaks].location != NSNotFound) continue;
+        if ([rawKey.lowercaseString isEqualToString:@"user-agent"]) {
+            [player setOptionValue:rawValue forKey:@"user_agent" ofCategory:kIJKFFOptionCategoryFormat];
+        } else {
+            [requestHeaders appendFormat:@"%@: %@\r\n", rawKey, rawValue];
+        }
+    }
+    if (requestHeaders.length > 0) {
+        [player setOptionValue:requestHeaders forKey:@"headers" ofCategory:kIJKFFOptionCategoryFormat];
+    }
+
+    [player setPlaybackVolume:0.0f];
+    [player setupCVPixelBufferView:self];
+    [player addIJKMPEventHandler:self];
+
+    os_unfair_lock_lock(&_lock);
+    if (atomic_load(&_finished)) {
+        os_unfair_lock_unlock(&_lock);
+        dispatch_async([FijkThumbnailExtractor shutdownQueue], ^{
+            [player shutdown];
+        });
+        return;
+    }
+    _player = player;
+    os_unfair_lock_unlock(&_lock);
+
+    [player setDataSource:_url];
+    [player prepareAsync];
+}
+
+- (void)cancel {
+    atomic_store(&_finished, true);
+    [self shutdownPlayer];
+}
+
+- (void)shutdownPlayer {
+    IJKFFMediaPlayer *player = nil;
+    os_unfair_lock_lock(&_lock);
+    player = _player;
+    _player = nil;
+    _completion = nil;
+    os_unfair_lock_unlock(&_lock);
+    if (!player) return;
+    dispatch_async([FijkThumbnailExtractor shutdownQueue], ^{
+        // Retain self until IJK's internal worker threads finish shutting down.
+        [player shutdown];
+        (void)self;
+    });
+}
+
+- (void)finishWithFrame:(CVPixelBufferRef _Nullable)frame rotation:(NSInteger)rotation {
+    void (^completion)(CVPixelBufferRef _Nullable, NSInteger) = nil;
+    IJKFFMediaPlayer *player = nil;
+    os_unfair_lock_lock(&_lock);
+    completion = _completion;
+    _completion = nil;
+    player = _player;
+    _player = nil;
+    os_unfair_lock_unlock(&_lock);
+    if (player) {
+        dispatch_async([FijkThumbnailExtractor shutdownQueue], ^{
+            [player shutdown];
+            (void)self;
+        });
+    }
+    if (completion) {
+        completion(frame, rotation);
+    }
+    if (frame) {
+        CVPixelBufferRelease(frame);
+    }
+}
+
+- (void)display_pixelbuffer:(CVPixelBufferRef)pixelbuffer {
+    if (!pixelbuffer) return;
+    if (atomic_exchange(&_finished, true)) return;
+    CVPixelBufferRetain(pixelbuffer);
+    NSInteger rotation = atomic_load(&_rotation);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self finishWithFrame:pixelbuffer rotation:rotation];
+    });
+}
+
+- (void)onEvent4Player:(IJKFFMediaPlayer *)player
+              withType:(int)what
+               andArg1:(int)arg1
+               andArg2:(int)arg2
+              andExtra:(void *)extra {
+    if (what == IJKMPET_VIDEO_ROTATION_CHANGED) {
+        int angle = ((arg1 % 360) + 360) % 360;
+        atomic_store(&_rotation, angle % 90 == 0 ? angle : 0);
+        return;
+    }
+    BOOL terminalState = (what == IJKMPET_PLAYBACK_STATE_CHANGED) &&
+                         (arg1 == 6 || arg1 == 7 || arg1 == 8);
+    if (what == IJKMPET_ERROR || terminalState) {
+        if (atomic_exchange(&_finished, true)) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishWithFrame:NULL rotation:0];
+        });
+    }
 }
 
 @end
